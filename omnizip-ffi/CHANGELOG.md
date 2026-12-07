@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Store-only entry option + FFI writer for .pkg archives by @[object]
+
+### Added
+
 - XAR writer handle (`ozip_xar_writer_new` / `add_file` /
   `add_directory` / `add_symlink` / `finish` / `close`) with a
   `store_only` flag for `.pkg`-compatible archives; the flag defaults
