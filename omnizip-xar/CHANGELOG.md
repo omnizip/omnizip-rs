@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `XarWriter::with_store_only`: store every entry verbatim
+  (`application/octet-stream`) for macOS `.pkg` compatibility; the
+  default compressed output is byte-identical to before
+
 ### Other
 
 - Remove TODO boards from git — local-only policy; open work to GitHub issues by @[object]

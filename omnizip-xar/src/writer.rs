@@ -1,10 +1,17 @@
 //! XAR writer — deterministic archives: header + zlib-compressed
 //! quick-xml TOC + SHA-1 TOC checksum + heap of zlib-compressed file
 //! bodies (fixed creation-time from `WriteOptions`, sorted entries).
+//!
+//! [`XarWriter::with_store_only`] switches every file body to XAR
+//! "stored" (`application/octet-stream`, no heap compression) — the
+//! encoding macOS `.pkg` installers require for their top-level
+//! entries. The TOC itself stays zlib-compressed: XAR mandates a
+//! compressed TOC, and the `.pkg` constraint is about the heap
+//! entries, not the TOC.
 #![forbid(unsafe_code)]
 
 use crate::toc::{self, Toc, TocData, TocEntry};
-use crate::{zlib_compress, ENCODING_GZIP, HEADER_SIZE, MAGIC};
+use crate::{zlib_compress, ENCODING_GZIP, ENCODING_NONE, HEADER_SIZE, MAGIC};
 use omnizip_archive_core::write_options::WriteOptions;
 use omnizip_archive_core::{ArchiveError, ArchiveWriter, EntryKind, NewEntry};
 use std::collections::BTreeMap;
@@ -14,6 +21,7 @@ pub struct XarWriter {
     files: BTreeMap<String, (NewEntry, Vec<u8>)>,
     dirs: BTreeMap<String, NewEntry>,
     symlinks: BTreeMap<String, (NewEntry, String)>,
+    store_only: bool,
 }
 
 impl XarWriter {
@@ -23,7 +31,17 @@ impl XarWriter {
             files: BTreeMap::new(),
             dirs: BTreeMap::new(),
             symlinks: BTreeMap::new(),
+            store_only: false,
         }
+    }
+
+    /// Store every file body verbatim (`application/octet-stream`)
+    /// instead of zlib-compressing it. Off by default, so the default
+    /// output is byte-identical to before this option existed.
+    #[must_use]
+    pub const fn with_store_only(mut self, store_only: bool) -> Self {
+        self.store_only = store_only;
+        self
     }
 
     /// Serialize the archive.
@@ -39,6 +57,7 @@ impl XarWriter {
         let mut heap: Vec<u8> = Vec::new();
         let mut entries: Vec<TocEntry> = Vec::new();
         let mut next_id = 1u64;
+        let store_only = self.store_only;
 
         let push_file = |name: &str,
                          body: &[u8],
@@ -47,7 +66,14 @@ impl XarWriter {
                          next_id: &mut u64,
                          mtime: u64,
                          mode: u32| {
-            let archived = zlib_compress(body)?;
+            let (archived, encoding) = if store_only {
+                // Stored: the heap holds the plain bytes and the TOC
+                // declares octet-stream. Checksums below are computed
+                // on `archived`, so they cover exactly these bytes.
+                (body.to_vec(), ENCODING_NONE)
+            } else {
+                (zlib_compress(body)?, ENCODING_GZIP)
+            };
             let offset = 20 + heap.len() as u64;
             heap.extend_from_slice(&archived);
             entries.push(TocEntry {
@@ -63,7 +89,7 @@ impl XarWriter {
                     offset,
                     length: archived.len() as u64,
                     size: body.len() as u64,
-                    encoding: ENCODING_GZIP.into(),
+                    encoding: encoding.into(),
                     archived_checksum: Some(hex(&omnizip_crypto::sha1(&archived))),
                     extracted_checksum: Some(hex(&omnizip_crypto::sha1(body))),
                 }),
@@ -235,8 +261,12 @@ mod tests {
     use omnizip_archive_core::ArchiveReader;
 
     fn build() -> Vec<u8> {
+        build_with(false)
+    }
+
+    fn build_with(store_only: bool) -> Vec<u8> {
         let opts = WriteOptions::deterministic().with_mtime(1_700_000_000);
-        let mut w = XarWriter::new();
+        let mut w = XarWriter::new().with_store_only(store_only);
         w.add_directory(&NewEntry::directory("docs", &opts), &opts)
             .unwrap();
         w.add_file(
@@ -248,6 +278,10 @@ mod tests {
         w.add_symlink(&NewEntry::symlink("docs/link", "readme.txt", &opts), &opts)
             .unwrap();
         w.finish_bytes(&opts).unwrap()
+    }
+
+    fn sha1_hex(bytes: &[u8]) -> String {
+        hex(&omnizip_crypto::sha1(bytes))
     }
 
     #[test]
@@ -268,5 +302,44 @@ mod tests {
     #[test]
     fn deterministic() {
         assert_eq!(build(), build());
+    }
+
+    /// Baseline recorded before the store-only option landed
+    /// (v0.21.117): the default path must stay byte-identical, so a
+    /// store flag can never perturb existing archives.
+    #[test]
+    fn default_output_is_unchanged_by_store_only() {
+        let bytes = build();
+        assert_eq!(bytes.len(), 581);
+        assert_eq!(sha1_hex(&bytes), "553cb09b3cfadf4e229111b87f2b6242a1a3844f");
+    }
+
+    #[test]
+    fn store_only_marks_every_entry_octet_stream() {
+        let bytes = build_with(true);
+        let mut r = XarReader::from_bytes(&bytes).unwrap();
+        for entry in &r.toc.entries {
+            let Some(data) = entry.data.as_ref() else {
+                assert_eq!(entry.kind, "directory");
+                continue;
+            };
+            // Files AND symlinks are stored; nothing is compressed at
+            // the XAR level.
+            assert_eq!(data.encoding, crate::ENCODING_NONE);
+            assert_eq!(data.length, data.size, "stored: heap length == size");
+        }
+
+        // Stored heap bytes are the plain body, so extraction
+        // round-trips byte-identically.
+        let entries = r.entries().unwrap();
+        let readme = entries
+            .iter()
+            .position(|e| e.name == "docs/readme.txt")
+            .unwrap();
+        assert_eq!(
+            r.read_entry(readme).unwrap(),
+            b"xar round trip\n".repeat(30)
+        );
+        assert_ne!(sha1_hex(&bytes), sha1_hex(&build()));
     }
 }

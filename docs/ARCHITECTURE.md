@@ -95,6 +95,24 @@ Any)` to the `Codec` trait is deliberate: type-erased options give
 bad UX (no compile-time checks, runtime panics). Each codec's options
 struct stays concrete at its call site.
 
+## Container creation options
+
+Container writers own their creation options the same way codecs own
+their tunables. XAR is the first writer with an entry-encoding switch:
+`XarWriter::with_store_only(true)` stores every entry verbatim and
+declares `application/octet-stream` in the TOC — macOS `.pkg`
+installers reject any top-level entry compressed at the XAR level
+(issue #739). The TOC itself stays zlib-compressed; the switch applies
+to the heap entries only, and the default (`false`) output is
+byte-identical to the pre-option writer.
+
+The FFI mirrors this as an opaque writer handle
+(`ozip_xar_writer_new(store_only)`, `ozip_xar_writer_add_file` /
+`_add_directory` / `_add_symlink`, `ozip_xar_writer_finish`,
+`ozip_xar_writer_close`): all symbols are additive, and `store_only =
+0` preserves the compressed default, so older gem callers and newer
+dylibs stay compatible in both directions.
+
 ## Error types
 
 Each codec has its own error type (`LzmaError`, `Ppmd7Error`, etc.).
