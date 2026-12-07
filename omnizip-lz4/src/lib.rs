@@ -230,6 +230,19 @@ mod tests {
     }
 
     #[test]
+    fn bogus_size_prefix_is_rejected_without_a_huge_reserve() {
+        // Regression for the lz4_decode fuzz finding oom-c20ac1e9…: the
+        // four-byte LE prefix declares 0xC6D73B0A (~3.3 GiB) of output for
+        // an empty block. The decoder must reject the block, not reserve
+        // the declared length up front.
+        let crash = [0x0A, 0x3B, 0xD7, 0xC6];
+        let err = Lz4FastCodec
+            .decompress(&crash, u32::MAX)
+            .expect_err("bogus size must be rejected");
+        assert!(matches!(err, OmnizipError::DecodeFailed { .. }), "{err:?}");
+    }
+
+    #[test]
     fn fast_and_hc_share_decoder_format() {
         let data = b"The quick brown fox. ".repeat(1000);
         let fast_compressed = Lz4FastCodec

@@ -199,7 +199,16 @@ pub fn compress_block(input: &[u8]) -> Vec<u8> {
 ///
 /// Returns `&'static str` on malformed input.
 pub fn decompress_block(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, &'static str> {
-    let mut out = Vec::with_capacity(expected_len);
+    // Reserve only what the input can actually expand to. In this format
+    // every input byte yields at most ~255 output bytes: literals copy 1:1,
+    // and each match-length extension byte costs one input byte while adding
+    // 255 to the match length; token nibbles contribute a bounded constant.
+    // Valid output therefore never exceeds this bound, so a declared length
+    // above it is bogus — without the cap, a four-byte size prefix could
+    // request gigabytes up front (lz4_decode fuzz target, oom-c20ac1e9…).
+    // The Vec still grows if a stream needs more than this initial reserve.
+    let max_from_input = compressed.len().saturating_mul(255).saturating_add(64);
+    let mut out = Vec::with_capacity(expected_len.min(max_from_input));
     let mut i = 0usize;
 
     while i < compressed.len() {
