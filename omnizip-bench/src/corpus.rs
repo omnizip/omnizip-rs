@@ -324,7 +324,13 @@ fn extract_zip(bytes: &[u8], dest: &Path, spec: &CorpusSpec) -> Result<(), Corpu
             url: spec.url.to_string(),
             reason: format!("zip entry {idx}: {e}"),
         })?;
-        let entry_name = entry.name().to_string();
+        let entry_name = entry
+            .name()
+            .map_err(|e| CorpusError::Download {
+                url: spec.url.to_string(),
+                reason: format!("zip entry {idx} name: {e}"),
+            })?
+            .to_string();
         // Match by suffix so a leading directory is tolerated.
         if let Some(pos) = wanted.iter().position(|w| entry_name.ends_with(w)) {
             let matched = wanted.remove(pos);
@@ -399,5 +405,40 @@ mod tests {
             }
             assert!(!spec.url.is_empty(), "{}: missing download URL", spec.name);
         }
+    }
+
+    /// Guards the corpus downloader across zip crate upgrades: zip 9
+    /// returns entry names as a Result (they were plain strings before),
+    /// so extract_zip has to resolve them and still unpack only the
+    /// wanted files.
+    #[test]
+    fn extract_zip_unpacks_wanted_files() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("corpus/words.txt", opts).unwrap();
+            writer.write_all(b"alpha beta").unwrap();
+            writer.start_file("corpus/unwanted.txt", opts).unwrap();
+            writer.write_all(b"skip me").unwrap();
+            writer.finish().unwrap();
+        }
+        let bytes = buf.into_inner();
+
+        let spec = CorpusSpec {
+            name: "test",
+            description: "test",
+            approx_size: 0,
+            url: "file://test.zip",
+            files: &["words.txt"],
+        };
+        let dir =
+            std::env::temp_dir().join(format!("omnizip-bench-extract-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        extract_zip(&bytes, &dir, &spec).unwrap();
+        assert_eq!(fs::read(dir.join("words.txt")).unwrap(), b"alpha beta");
+        assert!(!dir.join("unwanted.txt").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
