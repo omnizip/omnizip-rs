@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Store-only entry option + FFI writer for .pkg archives by @[object]
+
+### Added
+
 - `XarWriter::with_store_only`: store every entry verbatim
   (`application/octet-stream`) for macOS `.pkg` compatibility; the
   default compressed output is byte-identical to before
