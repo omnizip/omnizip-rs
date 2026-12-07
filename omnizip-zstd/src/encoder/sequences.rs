@@ -97,8 +97,28 @@ const ML_BASE: [u32; 53] = [
     2051, 4099, 8195, 16387, 32771, 65539,
 ];
 
-/// Find the LL code for a given literal length. Returns (code, `extra_bits_value`).
-pub(crate) fn ll_code(lit_len: u32) -> (u8, u32) {
+/// Compile-time LL code table for literal lengths 0..=255. Each entry
+/// is the code the reverse scan below would select, so the two forms
+/// are equal for every input (asserted by `ll_ml_code_tables_match_scan`).
+const LL_CODE_TABLE: [u8; 256] = build_ll_code_table();
+
+const fn build_ll_code_table() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut len = 0usize;
+    while len < 256 {
+        let mut code = LL_BASE.len() - 1;
+        while LL_BASE[code] > len as u32 {
+            code -= 1;
+        }
+        table[len] = code as u8;
+        len += 1;
+    }
+    table
+}
+
+/// Reverse-scan LL code lookup (the reference shape). Used for lengths
+/// above the table and as the table's correctness oracle.
+fn ll_code_scan(lit_len: u32) -> (u8, u32) {
     for code in (0..36).rev() {
         if LL_BASE[code] <= lit_len {
             return (code as u8, lit_len - LL_BASE[code]);
@@ -107,14 +127,57 @@ pub(crate) fn ll_code(lit_len: u32) -> (u8, u32) {
     (0, lit_len)
 }
 
-/// Find the ML code for a given match length. Returns (code, `extra_bits_value`).
-pub(crate) fn ml_code(match_len: u32) -> (u8, u32) {
+/// Find the LL code for a given literal length. Returns (code, `extra_bits_value`).
+pub(crate) fn ll_code(lit_len: u32) -> (u8, u32) {
+    if lit_len < 256 {
+        let code = LL_CODE_TABLE[lit_len as usize];
+        return (code, lit_len - LL_BASE[code as usize]);
+    }
+    ll_code_scan(lit_len)
+}
+
+/// Compile-time ML code table for match lengths 0..=255 (see `LL_CODE_TABLE`).
+const ML_CODE_TABLE: [u8; 256] = build_ml_code_table();
+
+const fn build_ml_code_table() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut len = 0usize;
+    while len < 256 {
+        let mut code = ML_BASE.len() - 1;
+        while code > 0 && ML_BASE[code] > len as u32 {
+            code -= 1;
+        }
+        table[len] = if ML_BASE[code] <= len as u32 {
+            code as u8
+        } else {
+            0
+        };
+        len += 1;
+    }
+    table
+}
+
+/// Reverse-scan ML code lookup (the reference shape). Used for lengths
+/// above the table and as the table's correctness oracle.
+fn ml_code_scan(match_len: u32) -> (u8, u32) {
     for code in (0..53).rev() {
         if ML_BASE[code] <= match_len {
             return (code as u8, match_len - ML_BASE[code]);
         }
     }
     (0, match_len)
+}
+
+/// Find the ML code for a given match length. Returns (code, `extra_bits_value`).
+pub(crate) fn ml_code(match_len: u32) -> (u8, u32) {
+    if match_len < 256 {
+        let code = ML_CODE_TABLE[match_len as usize] as usize;
+        if ML_BASE[code] <= match_len {
+            return (code as u8, match_len - ML_BASE[code]);
+        }
+        return (0, match_len);
+    }
+    ml_code_scan(match_len)
 }
 
 /// Compute the offset base value for a given byte distance.
@@ -988,6 +1051,21 @@ mod tests {
         assert_eq!(ll_code(16), (16, 0));
         assert_eq!(ll_code(17), (16, 1));
         assert_eq!(ll_code(18), (17, 0));
+    }
+
+    #[test]
+    fn ll_ml_code_tables_match_scan() {
+        // The lookup tables must be a pure substitution for the reverse
+        // scan: every length through the table range, the fallback region,
+        // and the 16-bit extra-bits boundaries (LL 35 / ML 52).
+        for len in 0..=2048u32 {
+            assert_eq!(ll_code(len), ll_code_scan(len), "ll_code({len})");
+            assert_eq!(ml_code(len), ml_code_scan(len), "ml_code({len})");
+        }
+        for len in [65_536u32, 65_539, 131_071, 16_777_216, u32::MAX] {
+            assert_eq!(ll_code(len), ll_code_scan(len), "ll_code({len})");
+            assert_eq!(ml_code(len), ml_code_scan(len), "ml_code({len})");
+        }
     }
 
     #[test]
