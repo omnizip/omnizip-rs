@@ -28,6 +28,14 @@
 //! The codecs' contracts carry through: same input + level ⇒ same
 //! bytes, on every machine — the tier swap in the gem cannot
 //! disturb downstream content addressing.
+//!
+//! ## Archive tier
+//!
+//! Whole-archive reads ride an opaque [`ArchHandle`] (`ozip_arch_*`).
+//! XAR creation rides an opaque [`XarWriteHandle`]
+//! (`ozip_xar_writer_*`); its `store_only` flag writes every entry as
+//! `application/octet-stream` for macOS `.pkg` installers, while `0`
+//! keeps the default compressed output.
 
 // The workspace `forbid` cannot be scoped; this crate keeps the
 // strictest enforceable form and allows it ONLY in the `shim`
@@ -39,6 +47,7 @@ use std::cell::RefCell;
 use std::ffi::c_char;
 use std::ffi::CString;
 
+use omnizip_archive_core::ArchiveWriter;
 use omnizip_codecs::level::CompressionLevel;
 use omnizip_codecs::{Codec, OmnizipError};
 
@@ -560,6 +569,295 @@ pub unsafe extern "C" fn ozip_arch_close(handle: *mut ArchHandle) {
     }
 }
 
+// ---- XAR archive creation (store-only .pkg support) ----
+//
+// An opaque writer handle, mirroring the read-side ArchHandle: create,
+// stage entries, finish into a Rust-allocated buffer. The
+// `store_only` flag is the whole reason this surface exists — macOS
+// `.pkg` installers require their top-level XAR entries stored
+// (`application/octet-stream`) rather than zlib-compressed. The flag
+// defaults to 0 in every caller, so building a compressed XAR through
+// the FFI keeps working; the gem only takes this path when the user
+// asked for STORE.
+
+/// An in-progress XAR archive: staged entries plus the deterministic
+/// write options shared by every entry.
+pub struct XarWriteHandle {
+    writer: omnizip_xar::writer::XarWriter,
+    options: omnizip_archive_core::WriteOptions,
+}
+
+/// Create a XAR writer. `store_only != 0` stores every entry verbatim
+/// (`application/octet-stream`); `0` keeps the default zlib heap
+/// compression. Returns NULL only on panic (see [`ozip_last_error`]).
+/// Free with EXACTLY ONE of [`ozip_xar_writer_finish`] (consumes) or
+/// [`ozip_xar_writer_close`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_xar_writer_new(store_only: u32) -> *mut XarWriteHandle {
+    let handle = std::panic::catch_unwind(|| XarWriteHandle {
+        writer: omnizip_xar::writer::XarWriter::new().with_store_only(store_only != 0),
+        options: omnizip_archive_core::WriteOptions::deterministic(),
+    });
+    match handle {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(_) => {
+            set_last_error("xar writer new panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Stage one regular file. `name` is a NUL-terminated UTF-8 path;
+/// `data`/`data_len` is the plain body. Returns 0 on success, -1 on
+/// error (see [`ozip_last_error`]).
+///
+/// # Safety
+///
+/// `handle` must come from [`ozip_xar_writer_new`] and must not have
+/// been finished or closed; `name` must be a readable NUL-terminated
+/// string; `data` must be readable for `data_len` bytes (or NULL when
+/// `data_len` is 0).
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_xar_writer_add_file(
+    handle: *mut XarWriteHandle,
+    name: *const c_char,
+    data: *const u8,
+    data_len: usize,
+) -> i32 {
+    #[allow(unsafe_code)]
+    match unsafe { try_xar_writer_add_file(handle, name, data, data_len) } {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe fn try_xar_writer_add_file(
+    handle: *mut XarWriteHandle,
+    name: *const c_char,
+    data: *const u8,
+    data_len: usize,
+) -> Result<(), ()> {
+    if handle.is_null() {
+        set_last_error("xar writer: null handle".into());
+        return Err(());
+    }
+    let Some(name) = (unsafe { cstr_utf8(name, "entry name") }) else {
+        return Err(());
+    };
+    let body = if data_len == 0 {
+        &[][..]
+    } else {
+        if data.is_null() {
+            set_last_error("xar writer: null data pointer".into());
+            return Err(());
+        }
+        // SAFETY: caller guarantees readability for data_len bytes.
+        unsafe { std::slice::from_raw_parts(data, data_len) }
+    };
+    // SAFETY: handle came from ozip_xar_writer_new and is not finished.
+    let h = unsafe { &mut *handle };
+    let entry = omnizip_archive_core::NewEntry::file(name, &h.options);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        h.writer.add_file(&entry, body, &h.options)
+    }));
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            set_last_error(e.to_string());
+            Err(())
+        }
+        Err(_) => {
+            set_last_error("xar writer add_file panicked".into());
+            Err(())
+        }
+    }
+}
+
+/// Stage one directory. Same contract as [`ozip_xar_writer_add_file`].
+///
+/// # Safety
+///
+/// Same as [`ozip_xar_writer_add_file`], minus `data`.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_xar_writer_add_directory(
+    handle: *mut XarWriteHandle,
+    name: *const c_char,
+) -> i32 {
+    #[allow(unsafe_code)]
+    match unsafe { try_xar_writer_add_directory(handle, name) } {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe fn try_xar_writer_add_directory(
+    handle: *mut XarWriteHandle,
+    name: *const c_char,
+) -> Result<(), ()> {
+    if handle.is_null() {
+        set_last_error("xar writer: null handle".into());
+        return Err(());
+    }
+    let Some(name) = (unsafe { cstr_utf8(name, "directory name") }) else {
+        return Err(());
+    };
+    // SAFETY: handle came from ozip_xar_writer_new and is not finished.
+    let h = unsafe { &mut *handle };
+    let entry = omnizip_archive_core::NewEntry::directory(name, &h.options);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        h.writer.add_directory(&entry, &h.options)
+    }));
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            set_last_error(e.to_string());
+            Err(())
+        }
+        Err(_) => {
+            set_last_error("xar writer add_directory panicked".into());
+            Err(())
+        }
+    }
+}
+
+/// Stage one symlink (`target` is a NUL-terminated UTF-8 string).
+/// Same return contract as [`ozip_xar_writer_add_file`].
+///
+/// # Safety
+///
+/// `handle` must be live-as-above; both strings must be readable
+/// NUL-terminated strings.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_xar_writer_add_symlink(
+    handle: *mut XarWriteHandle,
+    name: *const c_char,
+    target: *const c_char,
+) -> i32 {
+    #[allow(unsafe_code)]
+    match unsafe { try_xar_writer_add_symlink(handle, name, target) } {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe fn try_xar_writer_add_symlink(
+    handle: *mut XarWriteHandle,
+    name: *const c_char,
+    target: *const c_char,
+) -> Result<(), ()> {
+    if handle.is_null() {
+        set_last_error("xar writer: null handle".into());
+        return Err(());
+    }
+    let Some(name) = (unsafe { cstr_utf8(name, "symlink name") }) else {
+        return Err(());
+    };
+    let Some(target) = (unsafe { cstr_utf8(target, "symlink target") }) else {
+        return Err(());
+    };
+    // SAFETY: handle came from ozip_xar_writer_new and is not finished.
+    let h = unsafe { &mut *handle };
+    let entry = omnizip_archive_core::NewEntry::symlink(name, target, &h.options);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        h.writer.add_symlink(&entry, &h.options)
+    }));
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            set_last_error(e.to_string());
+            Err(())
+        }
+        Err(_) => {
+            set_last_error("xar writer add_symlink panicked".into());
+            Err(())
+        }
+    }
+}
+
+/// Serialize the archive and hand the bytes back (free with
+/// [`ozip_free`]). CONSUMES the handle: do not close it afterwards.
+/// Returns NULL on error.
+///
+/// # Safety
+///
+/// `handle` must come from [`ozip_xar_writer_new`] and must not have
+/// been finished or closed; `out_len` must be writable. The returned
+/// buffer must be freed with `ozip_free`.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_xar_writer_finish(
+    handle: *mut XarWriteHandle,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if handle.is_null() {
+        set_last_error("xar writer: null handle".into());
+        return std::ptr::null_mut();
+    }
+    if out_len.is_null() {
+        set_last_error("xar writer: null out_len".into());
+        // SAFETY: ownership transfers back exactly once.
+        drop(unsafe { Box::from_raw(handle) });
+        return std::ptr::null_mut();
+    }
+    // SAFETY: ownership transfers back exactly once; consumed below.
+    let mut h = unsafe { Box::from_raw(handle) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        h.writer.finish_bytes(&h.options)
+    }));
+    match result {
+        Ok(Ok(bytes)) => {
+            // SAFETY: caller-provided writable slot.
+            unsafe { *out_len = bytes.len() };
+            ozip_take(bytes)
+        }
+        Ok(Err(e)) => {
+            set_last_error(e.to_string());
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("xar writer finish panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Abort a writer without producing bytes (freeing it). NULL is a
+/// no-op. [`ozip_xar_writer_finish`] CONSUMES the handle, so a
+/// finished handle must never be passed here (double free).
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_xar_writer_close(handle: *mut XarWriteHandle) {
+    if !handle.is_null() {
+        // SAFETY: ownership transfers back exactly once.
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+/// Read a NUL-terminated UTF-8 string, or set last-error and return
+/// None. `what` names the parameter in the error.
+#[allow(unsafe_code)]
+unsafe fn cstr_utf8<'a>(ptr: *const c_char, what: &str) -> Option<&'a str> {
+    if ptr.is_null() {
+        set_last_error(format!("xar writer: null {what}"));
+        return None;
+    }
+    // SAFETY: caller guarantees NUL termination.
+    match unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str() {
+        Ok(s) => Some(s),
+        Err(_) => {
+            set_last_error(format!("xar writer: {what} is not valid UTF-8"));
+            None
+        }
+    }
+}
+
 /// `ppmd7:o{order}:m{mem}` / `ppmd8:o{order}:m{mem}` — the gem's
 /// PPMd algorithms carry their parameters in the codec name (the FFI
 /// ABI has no params argument); `mem` is bytes.
@@ -1054,6 +1352,150 @@ mod tests {
             });
             assert!(r.is_ok(), "case {case} panicked");
         }
+    }
+
+    #[test]
+    fn xar_writer_store_only_round_trips() {
+        use std::ffi::CStr;
+
+        let body = b"<installer-script/>\n".repeat(50);
+        let distribution = CString::new("Distribution").unwrap();
+        let scripts = CString::new("Scripts").unwrap();
+        let postinstall = CString::new("Scripts/postinstall").unwrap();
+        let link = CString::new("Scripts/link").unwrap();
+
+        let h = unsafe { ozip_xar_writer_new(1) };
+        assert!(!h.is_null(), "writer new failed: {}", unsafe {
+            CStr::from_ptr(ozip_last_error()).to_string_lossy()
+        });
+        assert_eq!(
+            unsafe {
+                ozip_xar_writer_add_file(h, distribution.as_ptr(), body.as_ptr(), body.len())
+            },
+            0,
+            "{}",
+            unsafe { CStr::from_ptr(ozip_last_error()).to_string_lossy() }
+        );
+        assert_eq!(
+            unsafe { ozip_xar_writer_add_directory(h, scripts.as_ptr()) },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                ozip_xar_writer_add_file(h, postinstall.as_ptr(), b"#!/bin/sh\n".as_ptr(), 10)
+            },
+            0
+        );
+        assert_eq!(
+            unsafe { ozip_xar_writer_add_symlink(h, link.as_ptr(), distribution.as_ptr()) },
+            0
+        );
+
+        let mut out_len = 0_usize;
+        let ptr = unsafe { ozip_xar_writer_finish(h, &mut out_len) };
+        assert!(!ptr.is_null(), "writer finish failed: {}", unsafe {
+            CStr::from_ptr(ozip_last_error()).to_string_lossy()
+        });
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, out_len) };
+
+        // Every data-bearing entry is stored, never compressed.
+        let parsed = omnizip_xar::reader::XarReader::from_bytes(bytes).unwrap();
+        let mut files = 0;
+        for entry in &parsed.toc.entries {
+            let Some(data) = entry.data.as_ref() else {
+                continue;
+            };
+            files += 1;
+            assert_eq!(
+                data.encoding,
+                omnizip_xar::ENCODING_NONE,
+                "{} must be stored",
+                entry.name
+            );
+            assert_eq!(data.length, data.size);
+        }
+        assert_eq!(files, 3, "Distribution + postinstall + symlink");
+
+        // The read-side arch handle sees the same bytes.
+        let arch = unsafe { ozip_arch_open(bytes.as_ptr(), bytes.len(), std::ptr::null()) };
+        assert!(!arch.is_null(), "arch open failed: {}", unsafe {
+            CStr::from_ptr(ozip_last_error()).to_string_lossy()
+        });
+        assert_eq!(unsafe { ozip_arch_count(arch) }, 4);
+        let mut read_len = 0_usize;
+        let buf = unsafe { ozip_arch_read_entry(arch, 0, &mut read_len) };
+        assert!(!buf.is_null());
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(buf, read_len) },
+            body.as_slice()
+        );
+        unsafe {
+            ozip_free(buf, read_len);
+            ozip_arch_close(arch);
+            ozip_free(ptr, out_len);
+        }
+    }
+
+    #[test]
+    fn xar_writer_default_still_compresses() {
+        let body = b"compress me\n".repeat(200);
+        let name = CString::new("Payload").unwrap();
+        let h = unsafe { ozip_xar_writer_new(0) };
+        assert!(!h.is_null());
+        assert_eq!(
+            unsafe { ozip_xar_writer_add_file(h, name.as_ptr(), body.as_ptr(), body.len()) },
+            0
+        );
+        let mut out_len = 0_usize;
+        let ptr = unsafe { ozip_xar_writer_finish(h, &mut out_len) };
+        assert!(!ptr.is_null());
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, out_len) };
+        let parsed = omnizip_xar::reader::XarReader::from_bytes(bytes).unwrap();
+        let file = parsed
+            .toc
+            .entries
+            .iter()
+            .find(|e| e.name == "Payload")
+            .unwrap();
+        let data = file.data.as_ref().unwrap();
+        assert_eq!(data.encoding, omnizip_xar::ENCODING_GZIP);
+        assert!(data.length < data.size, "default path compresses");
+        unsafe { ozip_free(ptr, out_len) };
+    }
+
+    #[test]
+    fn xar_writer_rejects_bad_inputs() {
+        use std::ffi::CStr;
+        let name = CString::new("x").unwrap();
+        assert_eq!(
+            unsafe {
+                ozip_xar_writer_add_file(std::ptr::null_mut(), name.as_ptr(), b"x".as_ptr(), 1)
+            },
+            -1
+        );
+        assert!(unsafe { CStr::from_ptr(ozip_last_error()) }
+            .to_string_lossy()
+            .contains("null handle"));
+
+        let h = unsafe { ozip_xar_writer_new(0) };
+        assert!(!h.is_null());
+        // Invalid UTF-8 in the entry name.
+        let bad = [0xFFu8, 0xFE, 0];
+        assert_eq!(
+            unsafe { ozip_xar_writer_add_file(h, bad.as_ptr().cast(), b"x".as_ptr(), 1) },
+            -1
+        );
+        assert!(unsafe { CStr::from_ptr(ozip_last_error()) }
+            .to_string_lossy()
+            .contains("UTF-8"));
+        // Empty data with a NULL pointer is legal (zero-length file).
+        assert_eq!(
+            unsafe { ozip_xar_writer_add_file(h, name.as_ptr(), std::ptr::null(), 0) },
+            0
+        );
+        unsafe { ozip_xar_writer_close(h) };
+        // NULL close is a no-op.
+        unsafe { ozip_xar_writer_close(std::ptr::null_mut()) };
     }
 
     #[test]
