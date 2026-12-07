@@ -18,8 +18,9 @@ members = [
     "tests/fuzz_smoke",
 ]
 exclude = [
-    # Fuzz targets use cargo-fuzz's own build pipeline (no_main, libfuzzer-sys).
-    # Run via `cargo fuzz run <target>` from tests/fuzz/.
+    # Fuzz targets use cargo-fuzz's own build pipeline (no_main, libfuzzer-sys),
+    # so tests/fuzz is its own workspace root: run from the repo root with
+    # `cargo fuzz run --fuzz-dir tests/fuzz <target>`.
     "tests/fuzz",
 ]
 resolver = "2"

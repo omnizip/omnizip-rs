@@ -4,6 +4,17 @@ on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      target:
+        description: "One fuzz target to run (default: every target in the matrix)"
+        required: false
+        type: string
+        default: ""
+      max_total_time:
+        description: "Seconds of fuzzing per target"
+        required: false
+        type: string
+        default: "300"
 
 permissions:
   contents: read
@@ -21,17 +32,33 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
       - run: cargo install cargo-fuzz --locked
+      # tests/fuzz is its own workspace root (excluded from the main one), so
+      # cargo-fuzz is pointed at it from the repo root: running from inside
+      # the directory made cargo look for tests/fuzz/fuzz/Cargo.toml.
       - name: Run ${{ matrix.target }}
-        working-directory: tests/fuzz
-        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=300 -timeout=10
+        if: github.event_name == 'schedule' || inputs.target == '' || inputs.target == matrix.target
+        run: cargo fuzz run --fuzz-dir tests/fuzz ${{ matrix.target }} -- -max_total_time=${{ inputs.max_total_time || 300 }} -timeout=10
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: crash-${{ matrix.target }}
           path: tests/fuzz/artifacts/
           if-no-files-found: ignore
+      # Only a real crash (an artifact under tests/fuzz/artifacts/) files an
+      # issue; a build or toolchain failure just fails the run.
+      - name: Write crash report
+        if: failure() && hashFiles('tests/fuzz/artifacts/**') != ''
+        run: |
+          {
+            echo "The nightly libFuzzer run crashed on \`${{ matrix.target }}\`."
+            echo
+            echo "- Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "- Commit: ${{ github.sha }}"
+            echo "- Artifact: \`crash-${{ matrix.target }}\` attached to the run (tests/fuzz/artifacts/)."
+            echo "- Reproduce locally: \`cargo +nightly fuzz run --fuzz-dir tests/fuzz ${{ matrix.target }} <artifact>\`"
+          } > /tmp/fuzz-report.md
       - name: Open issue on crash
-        if: failure()
+        if: failure() && hashFiles('tests/fuzz/artifacts/**') != ''
         uses: peter-evans/create-issue-from-file@v5
         with:
           title: 'Nightly fuzz crash: ${{ matrix.target }} (${{ github.run_id }})'

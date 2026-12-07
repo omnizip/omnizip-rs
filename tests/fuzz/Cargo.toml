@@ -1,11 +1,26 @@
 [package]
 name = "omnizip-fuzz"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/omnizip/omnizip-rs"
 publish = false
+
+# Excluded from the root workspace (the targets build only under cargo-fuzz's
+# libfuzzer pipeline), so this crate cannot inherit `[workspace.package]` and
+# is its own workspace root.
+[workspace]
+
+# The crate is not laid out the way `cargo fuzz init` generates one (custom
+# package name, targets under targets/), so cargo-fuzz needs this marker to
+# accept the manifest.
+[package.metadata]
+cargo-fuzz = true
+
+[lints.rust]
+# `cfg(fuzzing)` is set by cargo-fuzz's sanitizer build, not by Cargo.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 # cargo-fuzz requires this layout
 [[bin]]
