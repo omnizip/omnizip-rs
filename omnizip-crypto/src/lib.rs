@@ -91,7 +91,6 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &m
 /// HMAC-SHA1 over `data` with `key` (WinZip AE-1 authentication).
 #[must_use]
 pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
-    use digest::KeyInit;
     use hmac::Mac;
     let mut mac = <hmac::Hmac<sha1::Sha1> as Mac>::new_from_slice(key).expect("any key length");
     mac.update(data);
@@ -102,7 +101,6 @@ pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
 /// HMAC-SHA256 over `data` with `key` (WinZip AE-2 authentication).
 #[must_use]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    use digest::KeyInit;
     use hmac::Mac;
     let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("any key length");
     mac.update(data);
