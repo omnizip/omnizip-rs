@@ -2,13 +2,13 @@
 //! start header, plain/encoded next header, metadata parse,
 //! entry→stream mapping, and folder decoding through the coder chain
 //! (Copy / LZMA / LZMA2 / BZip2 / Deflate with delta + BCJ filters),
-//! with solid-folder caching. BCJ2 folders give a clear unsupported
-//! error (same as the Ruby).
+//! with solid-folder caching. Multi-pack folders decode through the
+//! BCJ2 path (Ruby `Bcj2StreamDecompressor`).
 #![forbid(unsafe_code)]
 
 use crate::{
-    method, parse_start_header, parser, property, FileEntry, Folder, StartHeader, StreamInfo,
-    START_HEADER_SIZE,
+    method, parse_start_header, parser, property, CoderInfo, FileEntry, Folder, StartHeader,
+    StreamInfo, START_HEADER_SIZE,
 };
 use omnizip_archive_core::{ArchiveEntry, ArchiveError, ArchiveReader, EntryKind};
 use std::collections::HashMap;
@@ -192,10 +192,9 @@ impl SevenZipReader {
             }
         }
         let num_packs = folder.pack_stream_indices.len();
+        let pack_pos = START_HEADER_SIZE + self.stream_info.pack_pos as usize + byte_offset;
         if num_packs != 1 {
-            return Err(ArchiveError::UnsupportedFeature {
-                reason: "7z: multi-pack-stream folders (BCJ2) are not supported".into(),
-            });
+            return self.decode_bcj2_folder(folder, pack_idx, num_packs, pack_pos);
         }
         let pack_size = self
             .stream_info
@@ -203,7 +202,6 @@ impl SevenZipReader {
             .get(pack_idx)
             .copied()
             .unwrap_or(0) as usize;
-        let pack_pos = START_HEADER_SIZE + self.stream_info.pack_pos as usize + byte_offset;
         let packed = self
             .data
             .get(pack_pos..pack_pos + pack_size)
@@ -216,6 +214,142 @@ impl SevenZipReader {
             self.password.as_deref(),
             folder.uncompressed_size() as usize,
         )?;
+        Ok(decoded)
+    }
+
+    /// Ruby `Bcj2StreamDecompressor`: a multi-pack folder whose coder
+    /// chain ends in the BCJ2 filter. Each of the four BCJ2 inputs is
+    /// either bound to a sub-coder's output (decoded first) or fed
+    /// directly by a pack stream; the four results are then combined
+    /// by the standard BCJ2 decoder.
+    fn decode_bcj2_folder(
+        &self,
+        folder: &Folder,
+        first_pack: usize,
+        num_packs: usize,
+        pack_pos: usize,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let bcj2_idx = folder
+            .coders
+            .iter()
+            .position(|c| c.method_id == method::BCJ2)
+            .ok_or_else(|| {
+                ArchiveError::InvalidArchive("7z: multi-pack folder without a BCJ2 coder".into())
+            })?;
+
+        // Composite in/out stream base index per coder.
+        let mut in_base = Vec::with_capacity(folder.coders.len());
+        let mut out_base = Vec::with_capacity(folder.coders.len());
+        let (mut ins, mut outs) = (0u64, 0u64);
+        for coder in &folder.coders {
+            in_base.push(ins);
+            out_base.push(outs);
+            ins += coder.num_in_streams;
+            outs += coder.num_out_streams;
+        }
+        let bcj2_in_base = in_base[bcj2_idx];
+
+        // Absolute byte positions of each pack stream for this folder.
+        let mut positions = Vec::with_capacity(num_packs);
+        let mut pos = pack_pos;
+        for p in &self.stream_info.pack_sizes[first_pack..first_pack + num_packs] {
+            positions.push(pos);
+            pos += *p as usize;
+        }
+        let pack_bytes = |pack_idx: usize| -> Result<Vec<u8>, ArchiveError> {
+            let size = self.stream_info.pack_sizes[first_pack + pack_idx] as usize;
+            let start = positions[pack_idx];
+            self.data
+                .get(start..start + size)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| ArchiveError::InvalidArchive("7z: packed data out of bounds".into()))
+        };
+        // pack_stream_indices[i] = the unbound input stream of pack
+        // stream i (not necessarily in sorted order).
+        let pack_of_input = |input: u64| -> Option<usize> {
+            folder.pack_stream_indices.iter().position(|&i| i == input)
+        };
+        let bound_output = |input: u64| -> Option<u64> {
+            folder
+                .bind_pairs
+                .iter()
+                .find(|&&(bin, _)| bin == input)
+                .map(|&(_, out)| out)
+        };
+        let coder_of_output = |output: u64| -> Option<usize> {
+            folder.coders.iter().enumerate().position(|(ci, _)| {
+                output >= out_base[ci] && output < out_base[ci] + folder.coders[ci].num_out_streams
+            })
+        };
+        let decode_subcoder = |coder: &CoderInfo,
+                               pack_idx: usize,
+                               unpack_idx: u64|
+         -> Result<Vec<u8>, ArchiveError> {
+            let expected = folder
+                .unpack_sizes
+                .get(unpack_idx as usize)
+                .copied()
+                .unwrap_or(0) as usize;
+            decode_coder(
+                coder,
+                pack_bytes(pack_idx)?,
+                self.password.as_deref(),
+                expected,
+            )
+        };
+
+        let mut streams = omnizip_filters::Bcj2StreamData::default();
+        let mut parts: [Option<Vec<u8>>; 4] = [None, None, None, None];
+        for (i, part) in parts.iter_mut().enumerate() {
+            let input = bcj2_in_base + i as u64;
+            if let Some(output) = bound_output(input) {
+                // Bound: fed by a coder's output — find that coder's own
+                // unbound input stream (its pack stream) and decode.
+                let coder_idx = coder_of_output(output).ok_or_else(|| {
+                    ArchiveError::InvalidArchive("7z: BCJ2 bind pair has no source coder".into())
+                })?;
+                let source_in_base = in_base[coder_idx];
+                let source_num_in = folder.coders[coder_idx].num_in_streams;
+                let pack_idx = (0..source_num_in)
+                    .filter_map(|s| pack_of_input(source_in_base + s))
+                    .next()
+                    .ok_or_else(|| {
+                        ArchiveError::InvalidArchive(
+                            "7z: BCJ2 source coder has no pack stream".into(),
+                        )
+                    })?;
+                *part = Some(decode_subcoder(
+                    &folder.coders[coder_idx],
+                    pack_idx,
+                    output,
+                )?);
+            } else {
+                // Unbound: a direct pack stream (typically the rc stream).
+                let pack_idx = pack_of_input(input).ok_or_else(|| {
+                    ArchiveError::InvalidArchive("7z: BCJ2 unbound input has no pack stream".into())
+                })?;
+                *part = Some(pack_bytes(pack_idx)?);
+            }
+        }
+        let [main, call, jump, rc] = parts;
+        streams.main = main
+            .ok_or_else(|| ArchiveError::InvalidArchive("7z: BCJ2 main stream missing".into()))?;
+        streams.call = call
+            .ok_or_else(|| ArchiveError::InvalidArchive("7z: BCJ2 call stream missing".into()))?;
+        streams.jump = jump
+            .ok_or_else(|| ArchiveError::InvalidArchive("7z: BCJ2 jump stream missing".into()))?;
+        streams.rc =
+            rc.ok_or_else(|| ArchiveError::InvalidArchive("7z: BCJ2 rc stream missing".into()))?;
+
+        let decoded =
+            omnizip_filters::Bcj2Decoder::new(streams).decode(folder.uncompressed_size() as usize);
+        if decoded.len() != folder.uncompressed_size() as usize {
+            return Err(ArchiveError::InvalidArchive(format!(
+                "7z: BCJ2 decoded {} bytes, expected {}",
+                decoded.len(),
+                folder.uncompressed_size()
+            )));
+        }
         Ok(decoded)
     }
 }
