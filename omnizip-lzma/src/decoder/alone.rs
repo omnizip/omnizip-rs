@@ -78,11 +78,11 @@ mod tests {
     #[test]
     #[should_panic(expected = "lc + lp must be")]
     fn header_with_invalid_props_panics_in_decoder_constructor() {
-        // props byte 21 decodes to lc=3, lp=2, pb=0 — invalid since
-        // lc + lp = 5 > 4. The constructor of Lzma1Decoder panics with
+        // props byte 44 decodes to lc=8, lp=4, pb=0 — invalid since
+        // lc + lp = 12 > 8. The constructor of Lzma1Decoder panics with
         // an explicit assertion before decode starts.
         let mut hdr = vec![0u8; HEADER_SIZE];
-        hdr[0] = 21; // lc=3, lp=2, pb=0 → lc+lp=5 > 4
+        hdr[0] = 44; // lc=8, lp=4, pb=0 → lc+lp=12 > 8
         hdr.extend_from_slice(&[0u8; 8]);
         let _ = lzma_alone_decompress(&hdr);
     }

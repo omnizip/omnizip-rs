@@ -112,9 +112,13 @@ impl Lzma1Decoder {
         assert!(lc <= 8, "lc must be 0..=8, got {lc}");
         assert!(lp <= 4, "lp must be 0..=4, got {lp}");
         assert!(pb <= 4, "pb must be 0..=4, got {pb}");
+        // Ruby parity: the Ruby decoder derives lc/lp/pb from the props
+        // byte without an lc+lp cap — the ≤ 4 sum is a compressor-side
+        // convention, and Ruby-toolchain archives (e.g. BCJ2 sub-streams
+        // with lc = 7) decode fine with more literal contexts.
         assert!(
-            lc + lp <= 4,
-            "lc + lp must be ≤ 4 (got {lc} + {lp} = {})",
+            lc + lp <= 8,
+            "lc + lp must be ≤ 8 (got {lc} + {lp} = {})",
             lc + lp,
         );
 
@@ -659,10 +663,13 @@ mod tests {
     #[test]
     fn constructor_validates_parameters() {
         let _ = Lzma1Decoder::new(3, 0, 2, 4096);
+        // lc + lp = 5 is valid (Ruby parity: Ruby-toolchain archives,
+        // e.g. BCJ2 sub-streams, carry lc = 7).
+        let _ = Lzma1Decoder::new(3, 2, 0, 4096);
         assert!(std::panic::catch_unwind(|| Lzma1Decoder::new(9, 0, 0, 4096)).is_err());
         assert!(std::panic::catch_unwind(|| Lzma1Decoder::new(0, 5, 0, 4096)).is_err());
         assert!(std::panic::catch_unwind(|| Lzma1Decoder::new(0, 0, 5, 4096)).is_err());
-        assert!(std::panic::catch_unwind(|| Lzma1Decoder::new(3, 2, 0, 4096)).is_err());
+        assert!(std::panic::catch_unwind(|| Lzma1Decoder::new(8, 4, 0, 4096)).is_err());
     }
 
     #[test]
