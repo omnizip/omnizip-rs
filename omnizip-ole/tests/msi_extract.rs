@@ -1,0 +1,63 @@
+//! MSI database + compressed-cabinet extraction, checked against the
+//! lessmsi NUnit corpus (the Ruby reader's own fixture). Skipped when
+//! the corpus is not checked out.
+
+use omnizip_ole::msi::MsiReader;
+use std::path::PathBuf;
+
+fn corpus_msi() -> Option<PathBuf> {
+    std::env::var_os("OMNIZIP_MSI_CORPUS_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../omnizip/spec/fixtures/lessmsi")
+                .canonicalize()
+                .ok()
+        })
+        .map(|dir| dir.join("MsiInput").join("NUnit-2.5.2.9222.msi"))
+        .filter(|p| p.exists())
+}
+
+#[test]
+fn resolves_install_entries() {
+    let Some(msi) = corpus_msi() else {
+        eprintln!("skip: lessmsi corpus not found");
+        return;
+    };
+    let reader = MsiReader::open(&msi).expect("open");
+    let entries = reader.install_entries();
+
+    assert_eq!(entries.len(), 296);
+    let fit = entries
+        .iter()
+        .find(|e| e.path.ends_with("fit-license.txt"))
+        .expect("fit-license.txt entry");
+    assert_eq!(fit.size, 18_347);
+    assert!(
+        fit.path.starts_with("SourceDir/PFiles/NUnit 2.5.2"),
+        "resolved path: {}",
+        fit.path
+    );
+}
+
+#[test]
+fn extracts_embedded_cabinets() {
+    let Some(msi) = corpus_msi() else {
+        eprintln!("skip: lessmsi corpus not found");
+        return;
+    };
+    let reader = MsiReader::open(&msi).expect("open");
+    let out = std::env::temp_dir().join(format!("ozip-msi-extract-{}", std::process::id()));
+    let written = reader.extract(&msi, &out).expect("extract");
+
+    assert_eq!(written.len(), 296);
+    let fit = out
+        .join("SourceDir")
+        .join("PFiles")
+        .join("NUnit 2.5.2")
+        .join("fit-license.txt");
+    let data = std::fs::read(&fit).expect("fit-license.txt content");
+    assert_eq!(data.len(), 18_347);
+
+    std::fs::remove_dir_all(&out).ok();
+}
