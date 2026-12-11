@@ -1,13 +1,15 @@
 //! MSI read layer — string pool (`\x01!` / `\x05!` streams), the
-//! `_Tables` / `_Columns` catalogs, and typed row decoding. Port of
-//! the Ruby `msi/string_pool.rb` + `table_parser.rb`. Embedded
-//! cabinets (compressed MSIs) need a CAB reader — the task-12
-//! decision records that as a sibling cabriolet-rs concern; this
-//! layer extracts UNCOMPRESSED embedded file streams.
+//! `_Tables` / `_Columns` catalogs, typed row decoding, the
+//! Directory/Component path resolver, and extraction of compressed
+//! MSIs through their embedded (`_Streams` / OLE streams) or external
+//! cabinets (port of the Ruby `msi/{string_pool,table_parser,
+//! directory_resolver,cab_extractor,reader}.rb`).
 #![forbid(unsafe_code)]
 
 use crate::reader::OleReader;
 use omnizip_archive_core::{ArchiveEntry, ArchiveError, ArchiveReader};
+use std::collections::HashMap;
+use std::path::Path;
 
 /// MSI table column.
 #[derive(Clone, Debug)]
@@ -35,6 +37,34 @@ pub enum MsiValue {
     Str(String),
     Int(i64),
     Null,
+}
+
+/// One Media-table row.
+#[derive(Clone, Debug, Default)]
+pub struct MediaRow {
+    /// `DiskId` (media key; cabinets are grouped by it in the Ruby).
+    pub disk_id: String,
+    /// Highest File-table `Sequence` this medium carries.
+    pub last_sequence: u64,
+    /// `#name` for an embedded cabinet, a file name for an external one.
+    pub cabinet: String,
+}
+
+/// A File-table entry resolved to its install path through the
+/// Directory/Component tables.
+#[derive(Clone, Debug, Default)]
+pub struct MsiFileEntry {
+    /// `File.File` — the primary key, also the name the file carries
+    /// inside the cabinet.
+    pub file_key: String,
+    /// `File.Component_`.
+    pub component: String,
+    /// `File.FileSize`.
+    pub size: u64,
+    /// `File.Sequence` (maps to the Media row whose LastSequence covers it).
+    pub sequence: u64,
+    /// Directory-resolved path, long file name (e.g. `Fonts/Marlett.ttf`).
+    pub path: String,
 }
 
 /// Reads an MSI database over an [`OleReader`].
@@ -309,6 +339,326 @@ impl MsiReader {
             })
             .collect()
     }
+
+    fn table(&self, name: &str) -> Option<&Table> {
+        self.tables.iter().find(|t| t.name == name)
+    }
+
+    /// The Media table rows (empty when the MSI carries no cabinets).
+    #[must_use]
+    pub fn media_rows(&self) -> Vec<MediaRow> {
+        let Some(t) = self.table("Media") else {
+            return Vec::new();
+        };
+        let col = |want: &str| {
+            t.columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(want))
+        };
+        let (i_disk, i_last, i_cab) = (col("DiskId"), col("LastSequence"), col("Cabinet"));
+        t.rows
+            .iter()
+            .map(|row| MediaRow {
+                disk_id: cell_string(row, i_disk),
+                last_sequence: cell_int(row, i_last).max(0).unsigned_abs(),
+                cabinet: cell_string(row, i_cab),
+            })
+            .collect()
+    }
+
+    /// Component -> Directory_ mapping from the Component table.
+    #[must_use]
+    pub fn component_dirs(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let Some(t) = self.table("Component") else {
+            return out;
+        };
+        let col = |want: &str| {
+            t.columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(want))
+        };
+        let (i_comp, i_dir) = (col("Component"), col("Directory_"));
+        for row in &t.rows {
+            let comp = cell_string(row, i_comp);
+            let dir = cell_string(row, i_dir);
+            if !comp.is_empty() && !dir.is_empty() {
+                out.insert(comp, dir);
+            }
+        }
+        out
+    }
+
+    /// Directory key -> install path through the self-referential
+    /// Directory table (the Ruby `directory_resolver.rb`).
+    #[must_use]
+    pub fn directory_paths(&self) -> HashMap<String, String> {
+        let mut dirs: HashMap<String, (Option<String>, String)> = HashMap::new();
+        if let Some(t) = self.table("Directory") {
+            let col = |want: &str| {
+                t.columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(want))
+            };
+            let (i_key, i_parent, i_default) =
+                (col("Directory"), col("Directory_Parent"), col("DefaultDir"));
+            for row in &t.rows {
+                let key = cell_string(row, i_key);
+                if key.is_empty() {
+                    continue;
+                }
+                let parent = cell_string(row, i_parent);
+                dirs.insert(
+                    key,
+                    (
+                        if parent.is_empty() {
+                            None
+                        } else {
+                            Some(parent)
+                        },
+                        cell_string(row, i_default),
+                    ),
+                );
+            }
+        }
+
+        let mut paths = HashMap::new();
+        for key in dirs.keys() {
+            let mut visited = Vec::new();
+            paths.insert(key.clone(), resolve_dir_path(&dirs, key, &mut visited));
+        }
+        paths
+    }
+
+    /// The File table resolved to install paths.
+    #[must_use]
+    pub fn install_entries(&self) -> Vec<MsiFileEntry> {
+        let Some(t) = self.table("File") else {
+            return Vec::new();
+        };
+        let col = |want: &str| {
+            t.columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(want))
+        };
+        let (i_key, i_comp, i_size, i_seq, i_name) = (
+            col("File"),
+            col("Component_"),
+            col("FileSize"),
+            col("Sequence"),
+            col("FileName"),
+        );
+        let component_dirs = self.component_dirs();
+        let dir_paths = self.directory_paths();
+        t.rows
+            .iter()
+            .map(|row| {
+                let component = cell_string(row, i_comp);
+                let dir_key = component_dirs.get(&component).cloned().unwrap_or_default();
+                let dir = dir_paths.get(&dir_key).cloned().unwrap_or_default();
+                let display = long_name(&cell_string(row, i_name));
+                let path = if dir.is_empty() {
+                    display
+                } else {
+                    format!("{dir}/{display}")
+                };
+                MsiFileEntry {
+                    file_key: cell_string(row, i_key),
+                    component,
+                    size: cell_int(row, i_size).max(0).unsigned_abs(),
+                    sequence: cell_int(row, i_seq).max(0).unsigned_abs(),
+                    path,
+                }
+            })
+            .collect()
+    }
+
+    /// Extract every file carried by the Media cabinets into
+    /// `output_dir`, at the Directory-resolved install paths. Cabinets
+    /// come from the OLE `_Streams` (embedded, `#name`) or from files
+    /// beside the MSI (external, bare name). Files the File table does
+    /// not know keep their cabinet basename. Returns the written paths.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError`] when a cabinet is unreadable.
+    pub fn extract(
+        &self,
+        msi_path: &Path,
+        output_dir: &Path,
+    ) -> Result<Vec<std::path::PathBuf>, ArchiveError> {
+        let entries = self.install_entries();
+        let by_key: HashMap<&str, &MsiFileEntry> =
+            entries.iter().map(|e| (e.file_key.as_str(), e)).collect();
+        std::fs::create_dir_all(output_dir)
+            .map_err(|e| ArchiveError::InvalidArchive(format!("msi: create dir: {e}")))?;
+
+        let mut written = Vec::new();
+        for media in self.media_rows() {
+            if media.cabinet.is_empty() {
+                continue;
+            }
+            let Some(data) = self.cabinet_data(&media.cabinet, msi_path) else {
+                continue;
+            };
+            let cab = cabriolet::Cabinet::parse(data)
+                .map_err(|e| ArchiveError::InvalidArchive(format!("msi: cabinet: {e}")))?;
+            for idx in 0..cab.files.len() {
+                let key = basename(&cab.files[idx].name);
+                let content = cab
+                    .extract_file(idx)
+                    .map_err(|e| ArchiveError::InvalidArchive(format!("msi: cab stream: {e}")))?;
+                let rel = by_key.get(key.as_str()).map(|e| e.path.clone());
+                let Some(target) = safe_join(output_dir, rel.as_deref().unwrap_or(&key)) else {
+                    continue;
+                };
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        ArchiveError::InvalidArchive(format!("msi: create dir: {e}"))
+                    })?;
+                }
+                std::fs::write(&target, &content).map_err(|e| {
+                    ArchiveError::InvalidArchive(format!("msi: write {}: {e}", target.display()))
+                })?;
+                written.push(target);
+            }
+        }
+        Ok(written)
+    }
+
+    /// Cabinet bytes for a Media row: embedded (`#name` — decoded
+    /// stream name, prefix-byte encodings, or plain name, CAB-signature
+    /// checked) or external (`cabinet` file beside the MSI).
+    fn cabinet_data(&self, cabinet: &str, msi_path: &Path) -> Option<Vec<u8>> {
+        if let Some(name) = cabinet.strip_prefix('#') {
+            let mut candidates = Vec::new();
+            if let Some(data) = self.read_named(name) {
+                candidates.push(data);
+            }
+            for probe in [name, cabinet] {
+                if let Ok(data) = self.ole.read_stream(probe) {
+                    candidates.push(data);
+                }
+            }
+            candidates.into_iter().find(|d| is_cab(d))
+        } else {
+            let path = msi_path.parent()?.join(cabinet);
+            std::fs::read(path).ok().filter(|d| is_cab(d))
+        }
+    }
+}
+
+/// The long name of an MSI `FileName` (`short|long` or plain).
+fn long_name(raw: &str) -> String {
+    raw.split('|').next_back().unwrap_or(raw).to_string()
+}
+
+/// File name inside a cabinet: last path component under either
+/// separator (the Ruby matches by `File.basename`).
+fn basename(name: &str) -> String {
+    name.rsplit(['/', '\\']).next().unwrap_or(name).to_string()
+}
+
+/// Join an install path under `base`, refusing traversal and absolute
+/// components so an MSI cannot write outside the output directory.
+fn safe_join(base: &Path, rel: &str) -> Option<std::path::PathBuf> {
+    let mut out = base.to_path_buf();
+    let mut any = false;
+    for comp in rel.split(['/', '\\']) {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." || comp.contains(':') {
+            return None;
+        }
+        out.push(comp);
+        any = true;
+    }
+    any.then_some(out)
+}
+
+fn is_cab(data: &[u8]) -> bool {
+    data.len() >= 4 && &data[0..4] == b"MSCF"
+}
+
+/// `Directory.DefaultDir`: `Source|Target` or a single name.
+fn parse_default_dir(raw: &str) -> (String, String) {
+    match raw.split_once('|') {
+        Some((source, target)) => (
+            source.to_string(),
+            if target.is_empty() {
+                source.to_string()
+            } else {
+                target.to_string()
+            },
+        ),
+        None => (raw.to_string(), raw.to_string()),
+    }
+}
+
+/// The Ruby `normalize_root_name`.
+fn normalize_root_name(name: &str) -> String {
+    match name {
+        "TARGETDIR" | "SOURCEDIR" => "SourceDir".to_string(),
+        "ProgramFilesFolder" => "Program Files".to_string(),
+        "ProgramFiles64Folder" => "Program Files (x86)".to_string(),
+        "WindowsFolder" => "Windows".to_string(),
+        "SystemFolder" | "System64Folder" => "System".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Walk the parent chain for one directory key (cycle-safe).
+fn resolve_dir_path(
+    dirs: &HashMap<String, (Option<String>, String)>,
+    key: &str,
+    visited: &mut Vec<String>,
+) -> String {
+    if visited.iter().any(|k| k == key) {
+        return String::new();
+    }
+    let Some((parent, default_dir)) = dirs.get(key) else {
+        return String::new();
+    };
+    visited.push(key.to_string());
+    let (source, target) = parse_default_dir(default_dir);
+    let name = if target.is_empty() { source } else { target };
+    match parent.as_deref() {
+        None | Some("") => normalize_root_name(&name),
+        Some(p) if p == key => normalize_root_name(&name),
+        Some(p) => {
+            let parent_path = resolve_dir_path(dirs, p, visited);
+            if parent_path.is_empty() {
+                normalize_root_name(&name)
+            } else {
+                format!("{parent_path}/{name}")
+            }
+        }
+    }
+}
+
+fn cell_string(row: &[MsiValue], idx: Option<usize>) -> String {
+    match idx
+        .and_then(|i| row.get(i))
+        .cloned()
+        .unwrap_or(MsiValue::Null)
+    {
+        MsiValue::Str(s) => s,
+        MsiValue::Int(i) => i.to_string(),
+        MsiValue::Null => String::new(),
+    }
+}
+
+fn cell_int(row: &[MsiValue], idx: Option<usize>) -> i64 {
+    match idx
+        .and_then(|i| row.get(i))
+        .cloned()
+        .unwrap_or(MsiValue::Null)
+    {
+        MsiValue::Int(i) => i,
+        MsiValue::Str(s) => s.parse().unwrap_or(0),
+        MsiValue::Null => 0,
+    }
 }
 
 fn to_string(v: &MsiValue) -> String {
@@ -374,6 +724,11 @@ fn column_type(raw: u16) -> (&'static str, usize) {
     }
 }
 
+/// Decode one table stream. MSI stores table data **column-major**:
+/// every value of column 1 for all rows, then column 2, and so on
+/// (the Ruby `table_parser.rb` reads it the same way). Integers mask
+/// the nullable high bit (0x7FFF / 0x7FFF_FFFF); strings are 1-based
+/// pool references (0 = null).
 fn parse_rows(
     data: &[u8],
     columns: &[Column],
@@ -383,19 +738,19 @@ fn parse_rows(
     if total == 0 {
         return Vec::new();
     }
-    let mut rows = Vec::new();
+    let num_rows = data.len() / total;
+    let mut rows = vec![Vec::with_capacity(columns.len()); num_rows];
     let mut off = 0usize;
-    while off + total <= data.len() {
-        let mut row = Vec::with_capacity(columns.len());
-        for col in columns {
+    for col in columns {
+        for row in &mut rows {
             let cell = match col.kind.as_str() {
                 "i2" => {
-                    let v = i16::from_le_bytes([data[off], data[off + 1]]);
-                    MsiValue::Int(i64::from(v))
+                    let v = u16::from_le_bytes([data[off], data[off + 1]]);
+                    MsiValue::Int(i64::from(v & 0x7FFF))
                 }
                 "i4" => {
                     let b: [u8; 4] = data[off..off + 4].try_into().unwrap_or([0; 4]);
-                    MsiValue::Int(i64::from(i32::from_le_bytes(b)))
+                    MsiValue::Int(i64::from(u32::from_le_bytes(b) & 0x7FFF_FFFF))
                 }
                 _ => {
                     let idx = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
@@ -409,7 +764,6 @@ fn parse_rows(
             row.push(cell);
             off += col.width;
         }
-        rows.push(row);
     }
     rows
 }
