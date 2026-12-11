@@ -569,6 +569,159 @@ pub unsafe extern "C" fn ozip_arch_close(handle: *mut ArchHandle) {
     }
 }
 
+// ---- MSI install-level surface (`ozip_msi_*`) ----
+//
+// The whole-archive surface above lists an MSI's OLE *streams*; this
+// surface lists the installer's *files* — File-table entries resolved
+// through the Directory/Component tables to their install paths — and
+// extracts them from the embedded/external cabinets. This is the
+// engine behind the Ruby `Formats::Msi` reader's tier.
+
+/// An opened MSI: the parsed database plus its resolved install
+/// entries.
+pub struct MsiHandle {
+    reader: omnizip_ole::msi::MsiReader,
+    entries: Vec<omnizip_ole::msi::MsiFileEntry>,
+    last_path: CString,
+}
+
+/// Open an MSI from raw bytes. Returns NULL on error
+/// ([`ozip_last_error`]). Free with [`ozip_msi_close`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_msi_open(data: *const u8, len: usize) -> *mut MsiHandle {
+    if data.is_null() {
+        set_last_error("msi data pointer is null".into());
+        return std::ptr::null_mut();
+    }
+    // SAFETY: caller guarantees readability for `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    let result = std::panic::catch_unwind(|| {
+        let reader =
+            omnizip_ole::msi::MsiReader::from_bytes(bytes).map_err(|e| format!("msi open: {e}"))?;
+        let entries = reader.install_entries();
+        Ok::<_, String>(MsiHandle {
+            reader,
+            entries,
+            last_path: CString::new("ok").expect("static"),
+        })
+    });
+    match result {
+        Ok(Ok(h)) => Box::into_raw(Box::new(h)),
+        Ok(Err(msg)) => {
+            set_last_error(msg);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("msi open panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Number of install entries (File-table rows). 0 on NULL handle.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_msi_count(handle: *const MsiHandle) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: handle came from ozip_msi_open and was not closed.
+    (unsafe { &*handle }).entries.len()
+}
+
+/// Install path of entry `index` (NUL-terminated, valid until the next
+/// call on this handle). NULL on out-of-range index.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_msi_entry_path(
+    handle: *mut MsiHandle,
+    index: usize,
+) -> *const c_char {
+    if handle.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: handle came from ozip_msi_open and was not closed.
+    let h = unsafe { &mut *handle };
+    match h.entries.get(index) {
+        Some(e) => {
+            h.last_path = CString::new(e.path.clone())
+                .unwrap_or_else(|_| CString::new("bad path").expect("static"));
+            h.last_path.as_ptr()
+        }
+        None => std::ptr::null(),
+    }
+}
+
+/// Install size of entry `index` (File.FileSize). 0 on out-of-range.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_msi_entry_size(handle: *const MsiHandle, index: usize) -> u64 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: handle from ozip_msi_open.
+    (unsafe { &*handle })
+        .entries
+        .get(index)
+        .map(|e| e.size)
+        .unwrap_or(0)
+}
+
+/// Extract every file from the Media cabinets into `output_dir`, at
+/// the resolved install paths. `msi_path` (nullable) locates EXTERNAL
+/// cabinets next to the MSI; embedded-only packages pass NULL.
+/// Returns the number of files written, or -1 on error
+/// ([`ozip_last_error`]).
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_msi_extract_to_dir(
+    handle: *const MsiHandle,
+    output_dir: *const c_char,
+    msi_path: *const c_char,
+) -> isize {
+    if handle.is_null() || output_dir.is_null() {
+        set_last_error("msi extract: null handle or output dir".into());
+        return -1;
+    }
+    // SAFETY: handle from ozip_msi_open; CStr pointers are NUL-
+    // terminated per the documented contract.
+    let result = unsafe {
+        let h = &*handle;
+        let dir = std::ffi::CStr::from_ptr(output_dir)
+            .to_string_lossy()
+            .into_owned();
+        let msi = if msi_path.is_null() {
+            String::new()
+        } else {
+            std::ffi::CStr::from_ptr(msi_path)
+                .to_string_lossy()
+                .into_owned()
+        };
+        h.reader
+            .extract(std::path::Path::new(&msi), std::path::Path::new(&dir))
+            .map(|written| written.len())
+            .map_err(|e| format!("msi extract: {e}"))
+    };
+    match result {
+        Ok(count) => isize::try_from(count).unwrap_or(isize::MAX),
+        Err(msg) => {
+            set_last_error(msg);
+            -1
+        }
+    }
+}
+
+/// Close an MSI handle (freeing it). NULL is a no-op.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_msi_close(handle: *mut MsiHandle) {
+    if !handle.is_null() {
+        // SAFETY: ownership transfers back exactly once.
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
 // ---- XAR archive creation (store-only .pkg support) ----
 //
 // An opaque writer handle, mirroring the read-side ArchHandle: create,
