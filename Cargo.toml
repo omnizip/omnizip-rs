@@ -26,7 +26,7 @@ exclude = [
 resolver = "2"
 
 [workspace.package]
-version = "0.21.119"
+version = "0.21.120"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT OR Apache-2.0"
@@ -44,29 +44,29 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 
 [workspace.dependencies]
-omnizip-codecs = { path = "omnizip-codecs", version = "0.21.119" }
-omnizip-ppmd = { path = "omnizip-ppmd", version = "0.21.119" }
-omnizip-tar = { path = "omnizip-tar", version = "0.21.119" }
-omnizip-cpio = { path = "omnizip-cpio", version = "0.21.119" }
-omnizip-sevenzip = { path = "omnizip-sevenzip", version = "0.21.119" }
-omnizip-rar = { path = "omnizip-rar", version = "0.21.119" }
-omnizip-iso = { path = "omnizip-iso", version = "0.21.119" }
-omnizip-rpm = { path = "omnizip-rpm", version = "0.21.119" }
-omnizip-xar = { path = "omnizip-xar", version = "0.21.119" }
-omnizip-ole = { path = "omnizip-ole", version = "0.21.119" }
-omnizip-lzma = { path = "omnizip-lzma", version = "0.21.119" }
-omnizip-bzip2 = { path = "omnizip-bzip2", version = "0.21.119" }
-omnizip-zstd = { path = "omnizip-zstd", version = "0.21.119" }
-omnizip-lz4 = { path = "omnizip-lz4", version = "0.21.119" }
-omnizip-deflate = { path = "omnizip-deflate", version = "0.21.119" }
-omnizip-deflate64 = { path = "omnizip-deflate64", version = "0.21.119" }
-omnizip-libdeflate = { path = "omnizip-libdeflate", version = "0.21.119" }
-omnizip-archive-core = { path = "omnizip-archive-core", version = "0.21.119" }
-omnizip-zip = { path = "omnizip-zip", version = "0.21.119" }
-omnizip-checksum = { path = "omnizip-checksum", version = "0.21.119" }
-omnizip-par2 = { path = "omnizip-par2", version = "0.21.119" }
-omnizip-crypto = { path = "omnizip-crypto", version = "0.21.119" }
-omnizip-filters = { path = "omnizip-filters", version = "0.21.119" }
+omnizip-codecs = { path = "omnizip-codecs", version = "0.21.120" }
+omnizip-ppmd = { path = "omnizip-ppmd", version = "0.21.120" }
+omnizip-tar = { path = "omnizip-tar", version = "0.21.120" }
+omnizip-cpio = { path = "omnizip-cpio", version = "0.21.120" }
+omnizip-sevenzip = { path = "omnizip-sevenzip", version = "0.21.120" }
+omnizip-rar = { path = "omnizip-rar", version = "0.21.120" }
+omnizip-iso = { path = "omnizip-iso", version = "0.21.120" }
+omnizip-rpm = { path = "omnizip-rpm", version = "0.21.120" }
+omnizip-xar = { path = "omnizip-xar", version = "0.21.120" }
+omnizip-ole = { path = "omnizip-ole", version = "0.21.120" }
+omnizip-lzma = { path = "omnizip-lzma", version = "0.21.120" }
+omnizip-bzip2 = { path = "omnizip-bzip2", version = "0.21.120" }
+omnizip-zstd = { path = "omnizip-zstd", version = "0.21.120" }
+omnizip-lz4 = { path = "omnizip-lz4", version = "0.21.120" }
+omnizip-deflate = { path = "omnizip-deflate", version = "0.21.120" }
+omnizip-deflate64 = { path = "omnizip-deflate64", version = "0.21.120" }
+omnizip-libdeflate = { path = "omnizip-libdeflate", version = "0.21.120" }
+omnizip-archive-core = { path = "omnizip-archive-core", version = "0.21.120" }
+omnizip-zip = { path = "omnizip-zip", version = "0.21.120" }
+omnizip-checksum = { path = "omnizip-checksum", version = "0.21.120" }
+omnizip-par2 = { path = "omnizip-par2", version = "0.21.120" }
+omnizip-crypto = { path = "omnizip-crypto", version = "0.21.120" }
+omnizip-filters = { path = "omnizip-filters", version = "0.21.120" }
 # Dev-only: used for cross-compat tests, not in the hot path.
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame"] }
 snap = "1.1"
