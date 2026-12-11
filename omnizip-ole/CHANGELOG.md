@@ -9,4 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Full extraction — column-major tables, directory resolver, cabinets ([#765](https://github.com/omnizip/omnizip-rs/pull/765)) by @[object]
+
+### Other
+
 - Remove TODO boards from git — local-only policy; open work to GitHub issues by @[object]
