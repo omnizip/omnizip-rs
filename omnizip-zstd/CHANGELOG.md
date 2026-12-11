@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Table-drive the LL/ML code lookups below 256 by @[object]
+
+### Other
+
 - Entropy-model table selection for large blocks ([#710](https://github.com/omnizip/omnizip-rs/pull/710)) by @[object]
 
 ### Other
