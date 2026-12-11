@@ -323,6 +323,173 @@ fn write_le_32(bytes: &mut [u8], value: u32) {
     bytes[3] = b3;
 }
 
+// ---- standard 7z wire format ----------------------------------------------
+//
+// [`Bcj2Filter`] above is the in-house length-prefixed wire format. 7z
+// archives carry BCJ2 folders in the LZMA SDK wire format instead: the
+// call/jump streams hold raw big-endian addresses and converted-branch
+// decisions come from a dedicated range-coded stream. The decoder below
+// is a line-by-line translation of the Ruby `Omnizip::Filters::Bcj2Decoder`
+// (which follows the 7-Zip SDK `Bcj2Dec_Decode` loop).
+
+/// Range-coder constants of the standard BCJ2 stream format.
+const BCJ2_TOP_VALUE: u32 = 1 << 24;
+const BCJ2_BIT_MODEL_TOTAL_BITS: u32 = 11;
+const BCJ2_BIT_MODEL_TOTAL: u32 = 1 << BCJ2_BIT_MODEL_TOTAL_BITS;
+const BCJ2_MOVE_BITS: u32 = 5;
+/// Probability models: index 0 for JCC, 1 for E9, 2 + `prev_byte` for E8.
+const BCJ2_NUM_PROBS: usize = 2 + 256;
+const BCJ2_INITIAL_PROB: u32 = BCJ2_BIT_MODEL_TOTAL >> 1;
+
+/// The four BCJ2 streams as they appear in a 7z folder: the filtered
+/// main stream, the CALL and JMP address streams, and the range-coded
+/// conversion decisions.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Bcj2StreamData {
+    pub main: Vec<u8>,
+    pub call: Vec<u8>,
+    pub jump: Vec<u8>,
+    pub rc: Vec<u8>,
+}
+
+/// Standard 7z BCJ2 decoder: E8/E9/0F-8x opcodes are conditionally
+/// converted, with the condition bits range-coded from the rc stream
+/// and addresses read big-endian from the call/jump streams.
+#[derive(Debug, Clone)]
+pub struct Bcj2Decoder {
+    streams: Bcj2StreamData,
+}
+
+impl Bcj2Decoder {
+    #[must_use]
+    pub fn new(streams: Bcj2StreamData) -> Self {
+        Self { streams }
+    }
+
+    /// Decode into the original x86 bytes. `expected_size` only sizes
+    /// the allocation; the caller validates the result length.
+    #[must_use]
+    pub fn decode(&self, expected_size: usize) -> Vec<u8> {
+        let main = &self.streams.main;
+        let call = &self.streams.call;
+        let jump = &self.streams.jump;
+        let rc = &self.streams.rc;
+
+        let mut out = Vec::with_capacity(expected_size);
+        let mut probs = [BCJ2_INITIAL_PROB; BCJ2_NUM_PROBS];
+
+        let mut call_pos = 0usize;
+        let mut jump_pos = 0usize;
+        let mut rc_pos = 0usize;
+        let mut range: u32 = 0xFFFF_FFFF;
+        let mut code: u32 = 0;
+        for _ in 0..5 {
+            if rc_pos >= rc.len() {
+                break;
+            }
+            code = (code << 8) | u32::from(rc[rc_pos]);
+            rc_pos += 1;
+        }
+
+        let mut prev_byte = 0u32;
+        let mut main_pos = 0usize;
+        while main_pos < main.len() {
+            let byte = main[main_pos];
+            let is_jcc = byte == 0x0F
+                && main_pos + 1 < main.len()
+                && (0x80..=0x8F).contains(&main[main_pos + 1]);
+            if byte != 0xE8 && byte != 0xE9 && !is_jcc {
+                out.push(byte);
+                main_pos += 1;
+                prev_byte = u32::from(byte);
+                continue;
+            }
+
+            // The opcode bytes go to the output before the range-coded
+            // decision (matches the SDK). `last_opcode_byte` is the
+            // context byte Ruby tracks for the "not converted" outcome.
+            let mut last_opcode_byte = byte;
+            let prob_idx;
+            let is_call;
+            if is_jcc {
+                out.push(0x0F);
+                main_pos += 1;
+                let second = main[main_pos];
+                out.push(second);
+                main_pos += 1;
+                prob_idx = 0;
+                is_call = false;
+                last_opcode_byte = second;
+            } else {
+                out.push(byte);
+                main_pos += 1;
+                if byte == 0xE8 {
+                    prob_idx = 2 + prev_byte as usize;
+                    is_call = true;
+                } else {
+                    prob_idx = 1;
+                    is_call = false;
+                }
+            }
+
+            if range < BCJ2_TOP_VALUE {
+                range <<= 8;
+                let rc_byte = if rc_pos < rc.len() { rc[rc_pos] } else { 0 };
+                code = (code << 8) | u32::from(rc_byte);
+                if rc_pos < rc.len() {
+                    rc_pos += 1;
+                }
+            }
+
+            let prob = probs[prob_idx];
+            let bound = (range >> BCJ2_BIT_MODEL_TOTAL_BITS) * prob;
+
+            if code < bound {
+                range = bound;
+                probs[prob_idx] = prob + ((BCJ2_BIT_MODEL_TOTAL - prob) >> BCJ2_MOVE_BITS);
+                prev_byte = u32::from(last_opcode_byte);
+            } else {
+                range -= bound;
+                code -= bound;
+                probs[prob_idx] = prob - (prob >> BCJ2_MOVE_BITS);
+
+                // Read the 4 address bytes from the call (E8) or jump
+                // (E9/JCC) stream, zero-padded past the stream end.
+                let mut addr = if is_call {
+                    read_be_address(call, &mut call_pos)
+                } else {
+                    read_be_address(jump, &mut jump_pos)
+                };
+
+                // Absolute target -> relative offset (ip is already past
+                // the opcode bytes at this point).
+                let ip = position_as_u32(out.len());
+                addr = addr.wrapping_sub(ip.wrapping_add(4));
+                out.extend_from_slice(&addr.to_le_bytes());
+                prev_byte = addr >> 24;
+            }
+        }
+        out
+    }
+}
+
+/// Read 4 big-endian address bytes, zero-padded past the stream end,
+/// advancing `pos` by what was consumed.
+fn read_be_address(stream: &[u8], pos: &mut usize) -> u32 {
+    let mut addr: u32 = 0;
+    for shift in [24, 16, 8, 0] {
+        let b = if *pos < stream.len() {
+            let b = stream[*pos];
+            *pos += 1;
+            b
+        } else {
+            0
+        };
+        addr |= u32::from(b) << shift;
+    }
+    addr
+}
+
 #[cfg(test)]
 #[allow(clippy::cast_possible_truncation)]
 mod tests {

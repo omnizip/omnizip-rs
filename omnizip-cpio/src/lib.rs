@@ -22,6 +22,8 @@ pub enum CpioFormat {
 
 const MAGIC_NEWC: &[u8; 6] = b"070701";
 const MAGIC_CRC: &[u8; 6] = b"070702";
+/// Old portable ASCII (odc) magic.
+const MAGIC_ODC: &[u8; 6] = b"070707";
 
 const HEADER_SIZE: usize = 110;
 

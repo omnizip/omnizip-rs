@@ -256,7 +256,14 @@ jobs:
 
       - name: Run tests
         shell: bash
+        env:
+          EXCAVATE_TESTSUITE_DIR: ${{ github.workspace }}/../excavate-testsuite
         run: |
+          # Corpus fixtures for container-format conformance tests; the
+          # tests skip when the clone fails, so a corpus outage must not
+          # block codec CI.
+          git clone --depth 1 https://github.com/omnizip/excavate-testsuite ../excavate-testsuite \
+            || echo "corpus clone failed; corpus tests will skip"
           for crate in ${{ matrix.group.crates }}; do
             echo "::group::cargo test -p $crate"
             cargo test -p "$crate" --verbose

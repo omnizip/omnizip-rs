@@ -95,8 +95,7 @@ impl Ensemble {
                     (self.candidates[0].codec.id(), self.candidates[0].fast_level)
                 }
             }
-            (ContentType::Text | ContentType::Structured, Goal::Balanced)
-            | (ContentType::Text | ContentType::Structured, Goal::MaxRatio) => {
+            (ContentType::Text | ContentType::Structured, Goal::Balanced | Goal::MaxRatio) => {
                 if let Some(c) = find(CodecId::BROTLI) {
                     let lvl = if goal == Goal::MaxRatio {
                         c.max_ratio_level
