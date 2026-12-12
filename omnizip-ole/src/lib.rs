@@ -50,6 +50,9 @@ pub struct CfbHeader {
     /// First DIFAT-chain sector (offset 0x44; FREESECT/0 when the
     /// header slots carry the whole DIFAT).
     pub first_difat_sector: u32,
+    /// DIFAT-chain sector count (offset 0x48); 0 means the header
+    /// slots carry the whole DIFAT regardless of the chain head.
+    pub num_difat_sectors: u32,
 }
 
 impl CfbHeader {
@@ -107,6 +110,7 @@ pub fn parse_header(data: &[u8]) -> Result<CfbHeader, omnizip_archive_core::Arch
         // The extended DIFAT chain head (0 when the header slots are
         // the whole DIFAT, i.e. files up to ~6 MB of FAT coverage).
         first_difat_sector: u32le(0x44),
+        num_difat_sectors: u32le(0x48),
         difat,
     })
 }

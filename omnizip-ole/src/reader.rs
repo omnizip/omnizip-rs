@@ -58,10 +58,14 @@ impl OleReader {
         }
         let mut difat_next = header.first_difat_sector;
         let mut visited = std::collections::HashSet::new();
-        // The chain head is ENDOFCHAIN (0xFFFFFFFE) when the header
-        // slots carry the whole DIFAT; FREESECT (0xFFFFFFFF) means the
-        // same for writers that leave the field unset.
-        while difat_next != fat::ENDOFCHAIN && difat_next != fat::FREESECT {
+        // Walk only when the header says the chain exists: ENDOFCHAIN /
+        // FREESECT mean "no chain", and a count of 0 overrides even a
+        // nonzero head (writers have left 0 there — older omnizip-ole
+        // among them).
+        while header.num_difat_sectors > 0
+            && difat_next != fat::ENDOFCHAIN
+            && difat_next != fat::FREESECT
+        {
             if !visited.insert(difat_next) || fat_sectors > header.num_fat_sectors as usize + 1 {
                 return Err(ArchiveError::InvalidArchive(
                     "ole: DIFAT chain loops or exceeds the FAT count".into(),
