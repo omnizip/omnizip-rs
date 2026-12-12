@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- MS-CFB sector offsets + extended DIFAT + single-pass MSI extraction ([#772](https://github.com/omnizip/omnizip-rs/pull/772)) by @[object]
+
+### Other
+
 - Full extraction — column-major tables, directory resolver, cabinets ([#765](https://github.com/omnizip/omnizip-rs/pull/765)) by @[object]
 
 ### Other
