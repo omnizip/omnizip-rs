@@ -61,3 +61,27 @@ fn extracts_embedded_cabinets() {
 
     std::fs::remove_dir_all(&out).ok();
 }
+
+#[test]
+fn opens_large_compound_files_via_the_difat_chain() {
+    // Apple's 40 MB MSI exceeds the 109 header DIFAT slots; without
+    // following the extended DIFAT chain the FAT truncates and the
+    // directory chain loops.
+    let msi = std::env::var_os("OMNIZIP_MSI_CORPUS_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../omnizip/spec/fixtures/lessmsi")
+                .canonicalize()
+                .ok()
+        })
+        .map(|dir| dir.join("MsiInput").join("AppleMobileDeviceSupport64.msi"))
+        .filter(|p| p.exists());
+    let Some(msi) = msi else {
+        eprintln!("skip: lessmsi corpus not found");
+        return;
+    };
+    let reader = MsiReader::open(&msi).expect("open");
+    let entries = reader.install_entries();
+    assert_eq!(entries.len(), 499);
+}

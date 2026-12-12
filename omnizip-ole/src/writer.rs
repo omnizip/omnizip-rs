@@ -305,6 +305,11 @@ impl OleWriter {
         out[0x38..0x3C].copy_from_slice(&MINI_CUTOFF.to_le_bytes());
         out[0x3C..0x40].copy_from_slice(&minifat_start.to_le_bytes());
         out[0x40..0x44].copy_from_slice(&(minifat_sectors as u32).to_le_bytes());
+        // No extended DIFAT: the chain head must be ENDOFCHAIN and the
+        // count 0 (MS-CFB); leaving 0 sends a spec-following reader
+        // walking sector 0 as a DIFAT sector.
+        out[0x44..0x48].copy_from_slice(&fat::ENDOFCHAIN.to_le_bytes());
+        out[0x48..0x4C].copy_from_slice(&0u32.to_le_bytes());
         // DIFAT: fat sector ids, then free.
         for (i, slot) in fat[0..fat_sectors * (SECTOR_SIZE / 4)]
             .chunks(SECTOR_SIZE / 4)

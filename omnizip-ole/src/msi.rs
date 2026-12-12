@@ -503,11 +503,14 @@ impl MsiReader {
             };
             let cab = cabriolet::Cabinet::parse(data)
                 .map_err(|e| ArchiveError::InvalidArchive(format!("msi: cabinet: {e}")))?;
-            for idx in 0..cab.files.len() {
+            // One decode per folder (extract_all): the per-file API
+            // re-decodes the whole folder on every call and made
+            // multi-file folders quadratic.
+            let contents = cab
+                .extract_all()
+                .map_err(|e| ArchiveError::InvalidArchive(format!("msi: cab stream: {e}")))?;
+            for (idx, content) in contents {
                 let key = basename(&cab.files[idx].name);
-                let content = cab
-                    .extract_file(idx)
-                    .map_err(|e| ArchiveError::InvalidArchive(format!("msi: cab stream: {e}")))?;
                 let rel = by_key.get(key.as_str()).map(|e| e.path.clone());
                 let Some(target) = safe_join(output_dir, rel.as_deref().unwrap_or(&key)) else {
                     continue;

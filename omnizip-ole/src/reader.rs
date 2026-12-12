@@ -33,8 +33,15 @@ impl OleReader {
         let header = parse_header(data)?;
         let sector = header.sector_size();
 
-        // FAT sectors from the (first 109 slots of the) DIFAT.
+        // FAT sectors: the first 109 come from the header's DIFAT
+        // slots; larger compound files continue the DIFAT as a chain
+        // of sectors (header offset 0x44 → each DIFAT sector holds
+        // `entries_per_sector - 1` FAT sector ids plus the next DIFAT
+        // sector in its final slot). Apple's 40 MB MSIs exceed the
+        // header slots and loop the FAT without following the chain.
+        let entries_per_difat = sector / 4 - 1;
         let mut fat = Vec::new();
+        let mut fat_sectors = 0usize;
         for &fs in header.difat.iter() {
             if fs == fat::FREESECT {
                 continue;
@@ -47,6 +54,46 @@ impl OleReader {
                 s.chunks_exact(4)
                     .map(|c| u32::from_le_bytes(c.try_into().expect("4"))),
             );
+            fat_sectors += 1;
+        }
+        let mut difat_next = header.first_difat_sector;
+        let mut visited = std::collections::HashSet::new();
+        // Walk only when the header says the chain exists: ENDOFCHAIN /
+        // FREESECT mean "no chain", and a count of 0 overrides even a
+        // nonzero head (writers have left 0 there — older omnizip-ole
+        // among them).
+        while header.num_difat_sectors > 0
+            && difat_next != fat::ENDOFCHAIN
+            && difat_next != fat::FREESECT
+        {
+            if !visited.insert(difat_next) || fat_sectors > header.num_fat_sectors as usize + 1 {
+                return Err(ArchiveError::InvalidArchive(
+                    "ole: DIFAT chain loops or exceeds the FAT count".into(),
+                ));
+            }
+            let off = header.sector_offset(difat_next);
+            let s = data.get(off..off + sector).ok_or_else(|| {
+                ArchiveError::InvalidArchive("ole: DIFAT sector out of bounds".into())
+            })?;
+            let slots = s
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().expect("4")))
+                .collect::<Vec<_>>();
+            for &fs in &slots[..entries_per_difat] {
+                if fs == fat::FREESECT {
+                    continue;
+                }
+                let off = header.sector_offset(fs);
+                let s = data.get(off..off + sector).ok_or_else(|| {
+                    ArchiveError::InvalidArchive("ole: FAT sector out of bounds".into())
+                })?;
+                fat.extend(
+                    s.chunks_exact(4)
+                        .map(|c| u32::from_le_bytes(c.try_into().expect("4"))),
+                );
+                fat_sectors += 1;
+            }
+            difat_next = slots[entries_per_difat];
         }
 
         // Directory chain.

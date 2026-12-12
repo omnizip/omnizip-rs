@@ -16,7 +16,7 @@ path = "src/lib.rs"
 [dependencies]
 omnizip-archive-core = { path = "../omnizip-archive-core", version = "0.21.121" }
 # Embedded/external cabinet extraction for compressed MSIs.
-cabriolet = "0.1.1"
+cabriolet = "0.1.2"
 
 [lints]
 workspace = true
