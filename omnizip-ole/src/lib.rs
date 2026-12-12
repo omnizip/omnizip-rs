@@ -47,6 +47,9 @@ pub struct CfbHeader {
     pub num_minifat_sectors: u32,
     /// First 109 DIFAT entries.
     pub difat: [u32; 109],
+    /// First DIFAT-chain sector (offset 0x44; FREESECT/0 when the
+    /// header slots carry the whole DIFAT).
+    pub first_difat_sector: u32,
 }
 
 impl CfbHeader {
@@ -63,8 +66,13 @@ impl CfbHeader {
     /// Byte offset of sector `n` (sector ids are 0-based after the
     /// 512-byte header).
     #[must_use]
+    /// Byte offset of sector `n`: MS-CFB places it at
+    /// `(n + 1) << sector_shift` — the header occupies one full sector
+    /// unit, so only 512-byte sectors coincide with `512 + n * size`
+    /// (4096-byte-sector files — Apple's 40 MB MSIs — read garbage
+    /// with the naive formula).
     pub fn sector_offset(&self, n: u32) -> usize {
-        512 + n as usize * self.sector_size()
+        (n as usize + 1) * self.sector_size()
     }
 }
 
@@ -96,6 +104,9 @@ pub fn parse_header(data: &[u8]) -> Result<CfbHeader, omnizip_archive_core::Arch
         mini_stream_cutoff: u32le(0x38),
         first_minifat_sector: u32le(0x3C),
         num_minifat_sectors: u32le(0x40),
+        // The extended DIFAT chain head (0 when the header slots are
+        // the whole DIFAT, i.e. files up to ~6 MB of FAT coverage).
+        first_difat_sector: u32le(0x44),
         difat,
     })
 }
