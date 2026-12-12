@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- MSI install-level surface (ozip_msi_*) ([#770](https://github.com/omnizip/omnizip-rs/pull/770)) by @[object]
+
 ### Added
 
 - Store-only entry option + FFI writer for .pkg archives by @[object]
