@@ -37,7 +37,7 @@ jobs:
       - name: Commit + PR
         run: |
           git config user.name "omnizip-ci"
-          git config user.email "ci@omnizip.invalid"
+          git config user.email "omnizip@ribose.com"
           git checkout -b chore/rr-fixtures-$(date +%Y%m%d%H%M%S)
           git add omnizip-rar/tests/fixtures/rr
           git commit -m "test(rar): RAR5 recovery-record fixtures (task 55 unblock)
