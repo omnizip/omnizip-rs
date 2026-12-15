@@ -136,6 +136,26 @@ impl PpmModel {
         Self::with_node_budget(max_order, nodes)
     }
 
+    /// [`with_memory_budget`] tightened to what a known input length
+    /// can actually use.
+    ///
+    /// Each input byte walks one context path of at most `max_order`
+    /// nodes in `add_to_all_suffixes`, so an `input_len`-byte input
+    /// creates at most `2 + input_len * max_order` nodes. A per-chunk
+    /// encoder with a large budget should not pay for an arena the
+    /// chunk can never fill.
+    #[must_use]
+    pub fn with_memory_budget_for_input(
+        max_order: usize,
+        max_bytes: usize,
+        input_len: usize,
+    ) -> Self {
+        let order = max_order.clamp(1, 16);
+        let budget_nodes = max_bytes / BYTES_PER_NODE;
+        let reachable = 2usize.saturating_add(input_len.saturating_mul(order));
+        Self::with_node_budget(order, budget_nodes.min(reachable))
+    }
+
     pub fn reset(&mut self) {
         self.tree.reset();
         self.head = 0;
