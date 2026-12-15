@@ -217,6 +217,34 @@ impl LzmaCompressor {
         }
     }
 
+    /// Construct a reusable LZMA compressor with explicit options
+    /// (e.g. a `dict_size` sized to the caller's chunks).
+    #[must_use]
+    pub fn with_options(opts: LzmaOptions) -> Self {
+        Self { opts }
+    }
+
+    /// The persistent options used by the next `compress` call.
+    #[must_use]
+    pub fn options(&self) -> &LzmaOptions {
+        &self.opts
+    }
+
+    /// Mutable access to the persistent options. Fields that [`compress`]
+    /// does not re-derive from its level argument — `lc`, `lp`, `pb`,
+    /// `dict_size`, `use_bt4`, `reset_mode` — stay as set here across
+    /// calls.
+    ///
+    /// [`compress`]: Self::compress
+    pub fn options_mut(&mut self) -> &mut LzmaOptions {
+        &mut self.opts
+    }
+
+    /// Replace the persistent options.
+    pub fn set_options(&mut self, opts: LzmaOptions) {
+        self.opts = opts;
+    }
+
     /// Set the reset mode for batch workloads. Use [`ResetMode::ReuseState`]
     /// or [`ResetMode::Warm`] to skip probability-model reset between calls.
     ///
@@ -231,7 +259,10 @@ impl LzmaCompressor {
     }
 
     /// Compress `input` at the given level, reusing internal state
-    /// across calls.
+    /// across calls: the level re-derives only the parser fields
+    /// (`use_optimal_parser`, `max_chain_length`, `nice_match`); the
+    /// other `LzmaOptions` fields come from [`options_mut`](Self::options_mut)
+    /// / [`set_options`](Self::set_options).
     pub fn compress(
         &mut self,
         input: &[u8],
@@ -243,6 +274,19 @@ impl LzmaCompressor {
         self.opts.use_optimal_parser = use_optimal;
         self.opts.max_chain_length = max_chain_length;
         self.opts.nice_match = nice_match;
+        xz_compress_with_options(input, &self.opts).map_err(map_encode_error)
+    }
+
+    /// Compress `input` with `options` applied verbatim: every field
+    /// (including `use_optimal_parser`, `max_chain_length` and
+    /// `dict_size`) is honoured as given — nothing is re-derived from a
+    /// level. The given options also become the persistent options.
+    pub fn compress_with_options(
+        &mut self,
+        input: &[u8],
+        options: &LzmaOptions,
+    ) -> Result<Vec<u8>, OmnizipError> {
+        self.opts = *options;
         xz_compress_with_options(input, &self.opts).map_err(map_encode_error)
     }
 }
@@ -330,6 +374,76 @@ mod tests {
             let d = xz_decompress(&c).expect("decode");
             assert_eq!(d.as_slice(), input.as_bytes());
         }
+    }
+
+    #[test]
+    fn options_dict_size_reaches_the_encoder() {
+        // A unique repeat 8 KiB back fits the default (16 MiB) dictionary
+        // but not a 4 KiB one — sized-down options must change the stream.
+        let mut state: u32 = 0x1234_5678;
+        let mut input: Vec<u8> = (0..8192)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 24) as u8
+            })
+            .collect();
+        let head = input[..100].to_vec();
+        input.extend_from_slice(&head);
+
+        let mut default_comp = LzmaCompressor::new();
+        let out_default = default_comp
+            .compress(&input, CompressionLevel::new(1))
+            .expect("compress");
+
+        let mut small = LzmaCompressor::new();
+        small.options_mut().dict_size = 4096;
+        let out_small = small
+            .compress(&input, CompressionLevel::new(1))
+            .expect("compress");
+
+        assert_ne!(out_default, out_small, "dict_size must reach the encoder");
+        assert_eq!(xz_decompress(&out_small).expect("decode"), input);
+    }
+
+    #[test]
+    fn compress_with_options_applies_everything_verbatim() {
+        let mut input: Vec<u8> = (0..4096u32).map(|i| ((i * 101) % 253) as u8).collect();
+        input.extend_from_slice(&input[..64].to_vec());
+        let mut opts = LzmaOptions::default();
+        opts.lc = 1;
+        opts.lp = 1;
+        opts.pb = 1;
+        opts.dict_size = 1 << 16;
+        opts.use_optimal_parser = true;
+
+        let mut comp = LzmaCompressor::with_options(opts);
+        let via_comp = comp.compress_with_options(&input, &opts).expect("compress");
+        let direct = xz_compress_with_options(&input, &opts).expect("direct");
+        assert_eq!(via_comp, direct);
+        assert_eq!(xz_decompress(&via_comp).expect("decode"), input);
+        let stored = comp.options();
+        assert_eq!(stored.lc, 1);
+        assert_eq!(stored.lp, 1);
+        assert_eq!(stored.pb, 1);
+        assert_eq!(stored.dict_size, 1 << 16);
+        assert!(stored.use_optimal_parser);
+    }
+
+    #[test]
+    fn set_options_persists_across_level_calls() {
+        let mut comp = LzmaCompressor::new();
+        let mut opts = *comp.options();
+        opts.lc = 1;
+        opts.dict_size = 1 << 17;
+        comp.set_options(opts);
+        let c = comp
+            .compress(b"the quick brown fox", CompressionLevel::new(3))
+            .expect("compress");
+        assert_eq!(xz_decompress(&c).expect("decode"), b"the quick brown fox");
+        assert_eq!(comp.options().lc, 1);
+        assert_eq!(comp.options().dict_size, 1 << 17);
     }
 }
 
