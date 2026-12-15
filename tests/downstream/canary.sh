@@ -62,7 +62,7 @@ if ! git ls-remote --quiet --exit-code origin "refs/heads/$BRANCH" >/dev/null; t
     git checkout --quiet -b "$BRANCH" 2>/dev/null || git checkout --quiet "$BRANCH"
     printf '%s\n' "$HEAD" > tests/downstream/limnifs-ref.txt
     git add tests/downstream/limnifs-ref.txt
-    git -c user.name="omnizip-ci" -c user.email="ci@omnizip.invalid" \
+    git -c user.name="omnizip-ci" -c user.email="omnizip@ribose.com" \
         commit --quiet -m "ci(downstream): bump limnifs pin to ${HEAD:0:10}
 
 Canary run green: the full LimniFS suite passes at limnifs@$HEAD
