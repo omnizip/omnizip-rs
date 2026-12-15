@@ -193,6 +193,17 @@ pub fn decode_sequences_section(
 
         // (c) Read ML extra bits, then LL extra bits (C: mlBits before llBits).
         let match_length = ml_e.base_val + bs.read_bits(u32::from(ml_e.nb_add_bits));
+        // C's ZSTD_decodeSequence reloads the container between the ML and LL
+        // extra reads when this sequence's extra bits could exhaust it:
+        // `totalBits >= STREAM_ACCUMULATOR_MIN_64 - (LLFSELog + MLFSELog + OffFSELog)`
+        // (57 - (9 + 9 + 8) = 31). Without the reload a large OF extra read
+        // (e.g. 21 bits) runs past the 64-bit window and the LL extra bits
+        // read stale data.
+        let total_bits =
+            u32::from(ll_e.nb_add_bits) + u32::from(ml_e.nb_add_bits) + u32::from(of_e.nb_add_bits);
+        if total_bits >= 31 {
+            bs.reload();
+        }
         let literal_length = ll_e.base_val + bs.read_bits(u32::from(ll_e.nb_add_bits));
 
         // (d) State updates — order LL, ML, OF. Skipped for the last
@@ -733,5 +744,77 @@ mod tests {
     fn ml_predef_entry_0_has_base_val_3() {
         // ML base starts at 3 (MATCH_LEN_MIN).
         assert_eq!(crate::predef_tables::ML_PREDEF[0].base_val, 3);
+    }
+
+    /// Regression for the missing mid-sequence bitstream reload
+    /// (omnizip-rs#778). C's `ZSTD_decodeSequence` reloads the container
+    /// between the ML and LL extra-bit reads when the sequence's extra
+    /// bits could exhaust the 64-bit window:
+    /// `totalBits >= STREAM_ACCUMULATOR_MIN_64 - (LLFSELog + MLFSELog + OffFSELog)`
+    /// (`57 - 26 = 31`). Without it a sequence carrying a 21-bit offset
+    /// extra plus a 15-bit literal extra runs past the window, the state
+    /// update reads zeros, and the next sequence decodes a wrong OF symbol.
+    #[test]
+    fn large_extra_bits_sequence_round_trips() {
+        use crate::encoder::match_finder::RawSequence;
+        use crate::encoder::sequences::encode_section;
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+        }
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let n = 1400usize;
+        let mut seqs = Vec::with_capacity(n);
+        for _ in 0..n {
+            let r = rng.next();
+            seqs.push(RawSequence {
+                literal_length: (r % 100) as u32,
+                match_length: 4 + ((r >> 8) % 50) as u32,
+                offset: 1 + ((r >> 16) % 2000) as u32,
+            });
+        }
+        for k in 0..6 {
+            let idx = ((rng.next() as usize) % (n - 1)).max(1);
+            seqs[idx] = match k % 3 {
+                0 => RawSequence {
+                    literal_length: 40000 + (rng.next() % 20000) as u32,
+                    match_length: 100 + (rng.next() % 500) as u32,
+                    offset: 500000 + (rng.next() % 1500000) as u32,
+                },
+                1 => RawSequence {
+                    literal_length: 10,
+                    match_length: 500 + (rng.next() % 2000) as u32,
+                    offset: 2500000 + (rng.next() % 1500000) as u32,
+                },
+                _ => RawSequence {
+                    literal_length: 30000 + (rng.next() % 30000) as u32,
+                    match_length: 10,
+                    offset: 100000 + (rng.next() % 500000) as u32,
+                },
+            };
+        }
+
+        let mut out = Vec::new();
+        let mut tables = None;
+        let initial = [1u32, 4, 8];
+        encode_section(&mut out, &seqs, initial, &mut tables).expect("encode");
+        let mut state = SeqTableState::default();
+        let mut ex = SequenceExecutor::new();
+        ex.repeat_offsets = initial;
+        let sec = decode_sequences_section(&out, &mut state, &mut ex).expect("decode");
+        assert_eq!(sec.sequences.len(), seqs.len());
+        for (i, (dec, enc)) in sec.sequences.iter().zip(seqs.iter()).enumerate() {
+            assert_eq!(
+                (dec.literal_length, dec.match_length, dec.offset),
+                (enc.literal_length, enc.match_length, enc.offset),
+                "sequence {i}"
+            );
+        }
     }
 }
