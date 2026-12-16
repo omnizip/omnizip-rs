@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 pub struct Rar4Writer {
     files: BTreeMap<String, (NewEntry, Vec<u8>)>,
     dirs: BTreeMap<String, NewEntry>,
+    /// Entry insertion order: (name, is_dir).
+    order: Vec<(String, bool)>,
 }
 
 impl Rar4Writer {
@@ -21,6 +23,7 @@ impl Rar4Writer {
         Self {
             files: BTreeMap::new(),
             dirs: BTreeMap::new(),
+            order: Vec::new(),
         }
     }
 
@@ -33,13 +36,17 @@ impl Rar4Writer {
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC_RAR4);
         write_main_block(&mut out)?;
-        for (name, entry) in &self.dirs {
-            let mode = 0o040_000 | (entry.mode & 0o7777);
-            write_file_block(&mut out, name, &[], true, entry.mtime, mode)?;
-        }
-        for (name, (entry, data)) in &self.files {
-            let mode = 0o100_000 | (entry.mode & 0o7777);
-            write_file_block(&mut out, name, data, false, entry.mtime, mode)?;
+        for (name, is_dir) in &self.order {
+            if *is_dir {
+                let Some(entry) = self.dirs.get(name) else {
+                    continue;
+                };
+                let mode = 0o040_000 | (entry.mode & 0o7777);
+                write_file_block(&mut out, name, &[], true, entry.mtime, mode)?;
+            } else if let Some((entry, data)) = self.files.get(name) {
+                let mode = 0o100_000 | (entry.mode & 0o7777);
+                write_file_block(&mut out, name, data, false, entry.mtime, mode)?;
+            }
         }
         write_end_block(&mut out)?;
         Ok(out)
@@ -59,6 +66,9 @@ impl ArchiveWriter for Rar4Writer {
         data: &[u8],
         _options: &WriteOptions,
     ) -> Result<(), ArchiveError> {
+        if !self.files.contains_key(&entry.name) {
+            self.order.push((entry.name.clone(), false));
+        }
         self.files
             .insert(entry.name.clone(), (entry.clone(), data.to_vec()));
         Ok(())
@@ -69,6 +79,9 @@ impl ArchiveWriter for Rar4Writer {
         entry: &NewEntry,
         _options: &WriteOptions,
     ) -> Result<(), ArchiveError> {
+        if !self.dirs.contains_key(&entry.name) {
+            self.order.push((entry.name.clone(), true));
+        }
         self.dirs.insert(entry.name.clone(), entry.clone());
         Ok(())
     }
