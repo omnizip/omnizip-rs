@@ -487,6 +487,24 @@ impl MsiReader {
         msi_path: &Path,
         output_dir: &Path,
     ) -> Result<Vec<std::path::PathBuf>, ArchiveError> {
+        self.extract_with_key_aliases(msi_path, output_dir, false)
+    }
+
+    /// Like [`Self::extract`], and when `key_aliases` is true also
+    /// creates a hard link (or copy) beside each installed file under
+    /// its File-table key basename — the cabinet's name for it, which
+    /// raw-cabinet consumers (Fontist formulas) expect (Ruby omnizip#162).
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError`] when a cabinet is unreadable or a link/copy
+    /// cannot be created.
+    pub fn extract_with_key_aliases(
+        &self,
+        msi_path: &Path,
+        output_dir: &Path,
+        key_aliases: bool,
+    ) -> Result<Vec<std::path::PathBuf>, ArchiveError> {
         let entries = self.install_entries();
         let by_key: HashMap<&str, &MsiFileEntry> =
             entries.iter().map(|e| (e.file_key.as_str(), e)).collect();
@@ -511,7 +529,8 @@ impl MsiReader {
                 .map_err(|e| ArchiveError::InvalidArchive(format!("msi: cab stream: {e}")))?;
             for (idx, content) in contents {
                 let key = basename(&cab.files[idx].name);
-                let rel = by_key.get(key.as_str()).map(|e| e.path.clone());
+                let matched = by_key.get(key.as_str()).copied();
+                let rel = matched.map(|e| e.path.clone());
                 let Some(target) = safe_join(output_dir, rel.as_deref().unwrap_or(&key)) else {
                     continue;
                 };
@@ -523,6 +542,11 @@ impl MsiReader {
                 std::fs::write(&target, &content).map_err(|e| {
                     ArchiveError::InvalidArchive(format!("msi: write {}: {e}", target.display()))
                 })?;
+                if key_aliases {
+                    if let Some(entry) = matched {
+                        link_file_key_alias(entry, &target)?;
+                    }
+                }
                 written.push(target);
             }
         }
@@ -549,6 +573,30 @@ impl MsiReader {
             std::fs::read(path).ok().filter(|d| is_cab(d))
         }
     }
+}
+
+/// Link `target` under the File-table key basename in the same
+/// directory (Ruby `link_file_key_alias`); a copy when hard links are
+/// unsupported.
+fn link_file_key_alias(entry: &MsiFileEntry, target: &Path) -> Result<(), ArchiveError> {
+    let key_name = basename(&entry.file_key);
+    let target_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if key_name.is_empty() || key_name.eq_ignore_ascii_case(target_name) {
+        return Ok(());
+    }
+    let Some(parent) = target.parent() else {
+        return Ok(());
+    };
+    let key_path = parent.join(&key_name);
+    if key_path.exists() {
+        return Ok(());
+    }
+    if std::fs::hard_link(target, &key_path).is_err() {
+        std::fs::copy(target, &key_path).map_err(|e| {
+            ArchiveError::InvalidArchive(format!("msi: key alias {}: {e}", key_path.display()))
+        })?;
+    }
+    Ok(())
 }
 
 /// The long name of an MSI `FileName` (`short|long` or plain).

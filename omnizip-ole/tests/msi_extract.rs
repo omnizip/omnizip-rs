@@ -85,3 +85,40 @@ fn opens_large_compound_files_via_the_difat_chain() {
     let entries = reader.install_entries();
     assert_eq!(entries.len(), 499);
 }
+
+#[test]
+fn extracts_key_aliases_when_requested() {
+    let Some(msi) = corpus_msi() else {
+        eprintln!("skip: lessmsi corpus not found");
+        return;
+    };
+    let reader = MsiReader::open(&msi).expect("open");
+    let entries = reader.install_entries();
+    let entry = entries
+        .iter()
+        .find(|e| {
+            let key = e.file_key.rsplit(['/', '\\']).next().unwrap_or(&e.file_key);
+            let installed = e.path.rsplit('/').next().unwrap_or(&e.path);
+            !key.is_empty() && !key.eq_ignore_ascii_case(installed)
+        })
+        .expect("an entry whose File key differs from its install name");
+    let out = std::env::temp_dir().join(format!("ozip-msi-aliases-{}", std::process::id()));
+    reader
+        .extract_with_key_aliases(&msi, &out, true)
+        .expect("extract with aliases");
+
+    let installed = out.join(&entry.path);
+    let key_name = entry
+        .file_key
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&entry.file_key);
+    let alias = installed.parent().expect("installed parent").join(key_name);
+    assert!(alias.exists(), "missing key alias {}", alias.display());
+    assert_eq!(
+        std::fs::read(&alias).expect("alias content"),
+        std::fs::read(&installed).expect("installed content")
+    );
+
+    std::fs::remove_dir_all(&out).ok();
+}
