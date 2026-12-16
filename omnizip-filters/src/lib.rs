@@ -49,6 +49,7 @@ pub mod bcj_powerpc;
 pub mod bcj_sparc;
 pub mod bcj_x86;
 pub mod delta;
+pub mod ruby_compat;
 pub mod shuffle;
 
 pub use bcj2::{Bcj2Decoder, Bcj2Filter, Bcj2StreamData};
@@ -60,6 +61,7 @@ pub use bcj_powerpc::BcjPowerPcFilter;
 pub use bcj_sparc::BcjSparcFilter;
 pub use bcj_x86::BcjX86Filter;
 pub use delta::DeltaFilter;
+pub use ruby_compat::XzDeltaFilter;
 pub use shuffle::{BitShuffle, ByteShuffle};
 
 use omnizip_codecs::{Codec, CodecId, CompressionLevel, OmnizipError};

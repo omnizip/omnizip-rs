@@ -67,7 +67,7 @@ fn emit_lzma2_chunk(
     options: &LzmaOptions,
 ) -> Result<(), LzmaError> {
     let prev_byte = if offset > 0 { input[offset - 1] } else { 0 };
-    let mut encoder = crate::encoder::Lzma1Encoder::new(lc, lp, pb)
+    let mut encoder = crate::encoder::Lzma1Encoder::with_dict_size(lc, lp, pb, options.dict_size)
         .with_base_pos(offset as u32)
         .with_base_prev_byte(prev_byte)
         .without_eopm();

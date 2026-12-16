@@ -79,6 +79,7 @@ pub struct Lzma1Decoder {
     length_coder: LengthDecoder,
     rep_length_coder: LengthDecoder,
     distance_coder: DistanceDecoder,
+    dict_size: u64,
 }
 
 /// Per-decode configuration. Owned by [`Lzma1Decoder::decode`] so the
@@ -99,16 +100,15 @@ impl Lzma1Decoder {
     /// validates `lc ∈ [0, 8]`, `lp ∈ [0, 4]`, `pb ∈ [0, 4]`; the Rust
     /// port asserts the same ranges.
     ///
-    /// `dict_size` is currently unused — the decoder uses a growing
-    /// `Vec<u8>` rather than the Ruby's pre-allocated ring. It's kept
-    /// for API compatibility with the decoder interface
-    /// continuation that switches back to a circular buffer.
+    /// The decoder uses a growing `Vec<u8>` for output while enforcing
+    /// the declared dictionary window: a match whose distance does not
+    /// fit `dict_size` (or the bytes decoded so far) is rejected.
     ///
     /// # Panics
     ///
     /// Panics if any parameter is out of range.
     #[must_use]
-    pub fn new(lc: u32, lp: u32, pb: u32, _dict_size: u32) -> Self {
+    pub fn new(lc: u32, lp: u32, pb: u32, dict_size: u32) -> Self {
         assert!(lc <= 8, "lc must be 0..=8, got {lc}");
         assert!(lp <= 4, "lp must be 0..=4, got {lp}");
         assert!(pb <= 4, "pb must be 0..=4, got {pb}");
@@ -159,6 +159,7 @@ impl Lzma1Decoder {
             length_coder: LengthDecoder::new(pos_states),
             rep_length_coder: LengthDecoder::new(pos_states),
             distance_coder: DistanceDecoder::new(NUM_LEN_TO_POS_STATES as usize),
+            dict_size: u64::from(dict_size),
         }
     }
 
@@ -520,16 +521,14 @@ impl Lzma1Decoder {
             return Ok(true);
         }
 
-        // Validate distance against output size.
+        // Validate distance against the retained dictionary window.
         let dist_us = usize::try_from(distance).map_err(|_| LzmaError::Corrupt {
             reason: format!("match distance {distance} exceeds usize"),
         })?;
-        if dist_us >= output.len() {
+        let holds = (output.len() as u64).min(self.dict_size);
+        if u64::from(distance) >= holds {
             return Err(LzmaError::Corrupt {
-                reason: format!(
-                    "invalid distance {distance} (bytes_written: {})",
-                    output.len()
-                ),
+                reason: format!("Invalid distance: {distance} (dictionary holds {holds} bytes)"),
             });
         }
 
@@ -613,14 +612,15 @@ impl Lzma1Decoder {
         let dist_us = usize::try_from(distance).map_err(|_| LzmaError::Corrupt {
             reason: format!("rep distance {distance} exceeds usize"),
         })?;
-        if dist_us >= output.len() {
+        let holds = (output.len() as u64).min(self.dict_size);
+        if u64::from(distance) >= holds {
             return Err(LzmaError::Corrupt {
                 reason: format!(
-                    "invalid rep distance {distance} (bytes_written: {})",
-                    output.len()
+                    "Invalid rep distance: {distance} (dictionary holds {holds} bytes)"
                 ),
             });
         }
+        let _ = dist_us;
 
         let length = Self::clamp_length(length, output.len(), cfg);
         Self::copy_match(output, dist_us, length);

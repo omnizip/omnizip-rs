@@ -358,12 +358,23 @@ pub struct Bcj2StreamData {
 #[derive(Debug, Clone)]
 pub struct Bcj2Decoder {
     streams: Bcj2StreamData,
+    start_ip: u32,
 }
 
 impl Bcj2Decoder {
     #[must_use]
     pub fn new(streams: Bcj2StreamData) -> Self {
-        Self { streams }
+        Self {
+            streams,
+            start_ip: 0,
+        }
+    }
+
+    /// Construct a decoder whose initial instruction pointer is
+    /// `start_ip` (the Ruby `Bcj2Decoder.new(streams, position)` API).
+    #[must_use]
+    pub fn new_at(streams: Bcj2StreamData, start_ip: u32) -> Self {
+        Self { streams, start_ip }
     }
 
     /// Decode into the original x86 bytes. `expected_size` only sizes
@@ -463,7 +474,7 @@ impl Bcj2Decoder {
 
                 // Absolute target -> relative offset (ip is already past
                 // the opcode bytes at this point).
-                let ip = position_as_u32(out.len());
+                let ip = self.start_ip.wrapping_add(position_as_u32(out.len()));
                 addr = addr.wrapping_sub(ip.wrapping_add(4));
                 out.extend_from_slice(&addr.to_le_bytes());
                 prev_byte = addr >> 24;

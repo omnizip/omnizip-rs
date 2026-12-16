@@ -225,11 +225,19 @@ impl Crc32 {
 
 impl Checksum for Crc32 {
     fn update(&mut self, data: &[u8]) {
-        self.raw = !omnizip_codecs::checksum::crc32_iso_hdlc_update(self.raw, data);
+        self.raw = crc32_update_raw(self.raw, data);
     }
     fn finish(&self) -> Digest {
         Digest::U32(!self.raw)
     }
+}
+
+/// Continue a CRC-32/ISO-HDLC computation from a raw state (the value
+/// before the final XOR, initialized to `0xFFFF_FFFF`). This is the
+/// Ruby `Checksums::Crc32#update` raw-value contract.
+#[must_use]
+pub fn crc32_update_raw(state: u32, data: &[u8]) -> u32 {
+    !omnizip_codecs::checksum::crc32_iso_hdlc_update(state, data)
 }
 
 fn crc32_checksum() -> Box<dyn Checksum> {

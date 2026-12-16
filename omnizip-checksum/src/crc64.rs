@@ -81,15 +81,25 @@ impl Default for Crc64Xz {
 
 impl Checksum for Crc64Xz {
     fn update(&mut self, data: &[u8]) {
-        let t = reflected_table();
-        for &b in data {
-            let idx = ((self.raw ^ u64::from(b)) & 0xFF) as usize;
-            self.raw = (self.raw >> 8) ^ t[idx];
-        }
+        self.raw = crc64_xz_update_raw(self.raw, data);
     }
     fn finish(&self) -> Digest {
         Digest::U64(!self.raw)
     }
+}
+
+/// Continue a CRC-64/XZ computation from a raw state (the value before
+/// the final XOR, initialized to `u64::MAX`). This is the Ruby
+/// `Checksums::Crc64#update` raw-value contract.
+#[must_use]
+pub fn crc64_xz_update_raw(state: u64, data: &[u8]) -> u64 {
+    let t = reflected_table();
+    let mut raw = state;
+    for &b in data {
+        let idx = ((raw ^ u64::from(b)) & 0xFF) as usize;
+        raw = (raw >> 8) ^ t[idx];
+    }
+    raw
 }
 
 /// CRC-64/ECMA-182 (non-reflected).
