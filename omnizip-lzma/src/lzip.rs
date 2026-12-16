@@ -99,28 +99,64 @@ fn decode_one_member(input: &[u8], output: &mut Vec<u8>) -> Result<usize, LzmaEr
     }
     let dict_size = decode_dict_size(input[5]);
 
-    // v0 has an 8-byte trailer (data_size only, no member_size, no CRC32).
+    // v0 has a 12-byte trailer (CRC32 + data_size, no member_size);
     // v1 has a 20-byte trailer (CRC32 + data_size + member_size).
-    let trailer_size = if version == 0 { 8 } else { LZIP_TRAILER_SIZE };
+    let trailer_size = if version == 0 {
+        LZIP_V0_TRAILER_SIZE
+    } else {
+        LZIP_TRAILER_SIZE
+    };
 
-    // For v1, scan for a member boundary where member_size matches.
-    // For v0, treat the entire remaining input as one member.
+    // v0 has no member_size field: locate the trailer from the LZMA1
+    // stream's EOPM boundary, verify CRC32 + data_size, and return the
+    // exact member length (so concatenated members and trailing bytes
+    // are handled like the reference decoder).
     if version == 0 {
-        let trailer = &input[input.len() - trailer_size..];
-        let data_size = u64::from_le_bytes([
-            trailer[0], trailer[1], trailer[2], trailer[3], trailer[4], trailer[5], trailer[6],
-            trailer[7],
-        ]);
-        let compressed = &input[LZIP_HEADER_SIZE..input.len() - trailer_size];
+        let compressed = &input[LZIP_HEADER_SIZE..];
         if compressed.is_empty() {
             return Err(LzmaError::Corrupt {
                 reason: "lzip member has no LZMA1 data".into(),
             });
         }
         let mut decoder = Lzma1Decoder::new(LZIP_LC, LZIP_LP, LZIP_PB, dict_size);
-        let member_output = decoder.decode(compressed, Some(data_size), true)?;
+        let (member_output, consumed) = decoder.decode_with_consumed(compressed, None, true)?;
+        let trailer_start = LZIP_HEADER_SIZE + consumed;
+        let trailer_end = trailer_start + trailer_size;
+        if trailer_end > input.len() {
+            return Err(LzmaError::Corrupt {
+                reason: "lzip v0 trailer truncated".into(),
+            });
+        }
+        let trailer = &input[trailer_start..trailer_end];
+        let stored_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        let actual_crc = crate::crc32::crc32(&member_output);
+        if stored_crc != actual_crc {
+            return Err(LzmaError::Corrupt {
+                reason: format!(
+                    "lzip CRC32 mismatch: calculated 0x{actual_crc:08X}, stored 0x{stored_crc:08X}"
+                ),
+            });
+        }
+        let data_size = u64::from_le_bytes([
+            trailer[4],
+            trailer[5],
+            trailer[6],
+            trailer[7],
+            trailer[8],
+            trailer[9],
+            trailer[10],
+            trailer[11],
+        ]);
+        if member_output.len() as u64 != data_size {
+            return Err(LzmaError::Corrupt {
+                reason: format!(
+                    "lzip uncompressed size mismatch: decoded {}, stored {data_size}",
+                    member_output.len()
+                ),
+            });
+        }
         output.extend_from_slice(&member_output);
-        return Ok(input.len());
+        return Ok(trailer_end);
     }
 
     // v1: try each candidate member_size from min to input.len().
@@ -158,6 +194,15 @@ fn decode_one_member(input: &[u8], output: &mut Vec<u8>) -> Result<usize, LzmaEr
         }
         let mut decoder = Lzma1Decoder::new(LZIP_LC, LZIP_LP, LZIP_PB, dict_size);
         let member_output = decoder.decode(compressed, Some(data_size), true)?;
+        let stored_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        let actual_crc = crate::crc32::crc32(&member_output);
+        if stored_crc != actual_crc {
+            return Err(LzmaError::Corrupt {
+                reason: format!(
+                    "lzip CRC32 mismatch: calculated 0x{actual_crc:08X}, stored 0x{stored_crc:08X}"
+                ),
+            });
+        }
         output.extend_from_slice(&member_output);
         return Ok(member_end);
     }
@@ -237,6 +282,38 @@ mod tests {
     #[test]
     fn dict_size_code_12_is_128k() {
         assert_eq!(decode_dict_size(12), 131_072);
+    }
+
+    #[test]
+    fn fixture_v0_trailing_and_multimember() {
+        let expected = b"Hello\nWorld!\n";
+        for name in [
+            "good-1-v0.lz",
+            "good-1-v0-trailing-1.lz",
+            "good-2-v0-v1.lz",
+            "good-2-v1-v0.lz",
+            "good-2-v1-v1.lz",
+        ] {
+            let path = format!(
+                "{}/../tests/fixtures/lzma/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let data = std::fs::read(&path).expect("fixture readable");
+            let out = lzip_decompress(&data).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(out.as_slice(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_v0_footer_and_bad_crc() {
+        for name in ["bad-1-v0-uncomp-size.lz", "bad-1-v1-crc32.lz"] {
+            let path = format!(
+                "{}/../tests/fixtures/lzma/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let data = std::fs::read(&path).expect("fixture readable");
+            assert!(lzip_decompress(&data).is_err(), "{name}");
+        }
     }
 
     #[test]
