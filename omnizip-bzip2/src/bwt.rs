@@ -11,8 +11,9 @@
 //! The Ruby reference sorts rotations with a naive O(n^2) per-comparison
 //! routine. That is correct but quadratic; for production use the forward
 //! transform here builds the suffix array with the Manber-Myers prefix-
-//! doubling algorithm (O(n log^2 n)), which is `unsafe`-free and produces
-//! the same lexicographic ordering as the naive sort.
+//! doubling algorithm (O(n log n) with a counting-sort radix pass per
+//! round), which is `unsafe`-free and produces the same lexicographic
+//! ordering as the naive sort.
 
 /// Forward BWT.
 ///
@@ -86,40 +87,75 @@ pub fn bwt_decode(last_column: &[u8], primary_index: u32) -> Result<Vec<u8>, Str
 
 /// Build the suffix array of `data` treating it as a cyclic string (i.e.
 /// sorting rotations, not suffixes). Uses Manber-Myers prefix doubling:
-/// O(n log^2 n) comparisons, each O(1).
+/// O(n log n) time with an LSD counting sort on the (rank, rank+k) pair
+/// per round.
 fn build_suffix_array(data: &[u8]) -> Vec<usize> {
     let n = data.len();
     // rank[i] = lexicographic rank of rotation starting at i, at the current
     // doubling step. Initialised from the first byte of each rotation.
-    let mut rank: Vec<u64> = data.iter().map(|&b| u64::from(b)).collect();
+    let mut rank: Vec<u32> = data.iter().map(|&b| u32::from(b)).collect();
     let mut sa: Vec<usize> = (0..n).collect();
-    let mut tmp = vec![0u64; n];
+    let mut tmp = vec![0u32; n];
+    let mut sorted = vec![0usize; n];
+    let mut count = vec![0usize; n.max(256) + 1];
 
     let mut k = 1usize;
     while k < n {
-        // Sort by (rank[i], rank[(i+k) % n]).
-        let r = &rank;
-        sa.sort_by(|&a, &b| {
-            let ra = r[a];
-            let rb = r[b];
-            let rka = r[(a + k) % n];
-            let rkb = r[(b + k) % n];
-            (ra, rka).cmp(&(rb, rkb))
-        });
+        // Sort by (rank[i], rank[(i+k) % n]) with two stable counting
+        // passes: the second key first, then the first key.
+        count.fill(0);
+        for &i in &sa {
+            let j = i + k;
+            let j = if j >= n { j - n } else { j };
+            count[rank[j] as usize] += 1;
+        }
+        let mut total = 0;
+        for c in &mut count {
+            let v = *c;
+            *c = total;
+            total += v;
+        }
+        for &i in &sa {
+            let j = i + k;
+            let j = if j >= n { j - n } else { j };
+            let key = rank[j] as usize;
+            sorted[count[key]] = i;
+            count[key] += 1;
+        }
+
+        count.fill(0);
+        for &i in &sorted {
+            count[rank[i] as usize] += 1;
+        }
+        let mut total = 0;
+        for c in &mut count {
+            let v = *c;
+            *c = total;
+            total += v;
+        }
+        for &i in &sorted {
+            let key = rank[i] as usize;
+            sa[count[key]] = i;
+            count[key] += 1;
+        }
 
         // Recompute ranks.
         tmp[sa[0]] = 0;
         for i in 1..n {
             let prev = sa[i - 1];
             let cur = sa[i];
-            let prev_key = (rank[prev], rank[(prev + k) % n]);
-            let cur_key = (rank[cur], rank[(cur + k) % n]);
-            tmp[cur] = tmp[prev] + u64::from(cur_key != prev_key);
+            let pj = prev + k;
+            let pj = if pj >= n { pj - n } else { pj };
+            let cj = cur + k;
+            let cj = if cj >= n { cj - n } else { cj };
+            let prev_key = (rank[prev], rank[pj]);
+            let cur_key = (rank[cur], rank[cj]);
+            tmp[cur] = tmp[prev] + u32::from(cur_key != prev_key);
         }
         rank.copy_from_slice(&tmp);
 
         // If every rotation has a unique rank, the sort is complete.
-        if rank[sa[n - 1]] == (n - 1) as u64 {
+        if rank[sa[n - 1]] == (n - 1) as u32 {
             break;
         }
         k *= 2;
@@ -226,5 +262,31 @@ mod tests {
     fn rejects_bad_primary_index() {
         let enc = vec![1u8, 2, 3];
         assert!(bwt_decode(&enc, 5).is_err());
+    }
+
+    #[test]
+    fn matches_naive_rotation_sort() {
+        for data in [
+            b"banana".as_slice(),
+            b"mississippi",
+            b"abracadabra",
+            b"aaaa",
+            b"abab",
+            b"cabacaba",
+        ] {
+            let n = data.len();
+            let mut rotations: Vec<usize> = (0..n).collect();
+            let rot = |start: usize| (0..n).map(move |i| data[(start + i) % n]);
+            rotations.sort_by(|&a, &b| rot(a).cmp(rot(b)));
+
+            let (last_col, primary) = bwt_encode(data);
+            let expected: Vec<u8> = rotations.iter().map(|&s| data[(s + n - 1) % n]).collect();
+            assert_eq!(last_col, expected, "last column for {data:?}");
+            let chosen = rotations[primary as usize];
+            assert!(
+                rot(chosen).eq(rot(0)),
+                "primary index must point at rotation 0's row for {data:?}"
+            );
+        }
     }
 }
