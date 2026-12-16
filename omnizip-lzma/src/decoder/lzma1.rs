@@ -265,9 +265,28 @@ impl Lzma1Decoder {
         uncompressed_size: Option<u64>,
         allow_eopm: bool,
     ) -> Result<Vec<u8>, LzmaError> {
+        self.decode_with_consumed(input, uncompressed_size, allow_eopm)
+            .map(|(output, _consumed)| output)
+    }
+
+    /// Like [`decode`](Self::decode) but also reports how many input
+    /// bytes the range decoder consumed. EOPM-terminated containers
+    /// without a member-size field (lzip v0) need the exact stream
+    /// boundary to locate the trailer that follows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LzmaError::Corrupt`] on truncation, invalid distance,
+    /// EOPM-where-not-allowed, or a known-size mismatch.
+    pub fn decode_with_consumed(
+        &mut self,
+        input: &[u8],
+        uncompressed_size: Option<u64>,
+        allow_eopm: bool,
+    ) -> Result<(Vec<u8>, usize), LzmaError> {
         // Special-case: empty input.
         if let Some(0) = uncompressed_size {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
 
         let cfg = DecodeConfig {
@@ -283,6 +302,7 @@ impl Lzma1Decoder {
         let mut output: Vec<u8> = Vec::new();
 
         self.run_decode_loop(&mut range_decoder, &mut output, cfg)?;
+        let consumed = range_decoder.position();
 
         // Verify final size if known.
         if let Some(target) = cfg.uncompressed_size {
@@ -294,7 +314,7 @@ impl Lzma1Decoder {
             }
         }
 
-        Ok(output)
+        Ok((output, consumed))
     }
 
     /// The inner decode loop, shared by [`Self::decode`] (standalone)
