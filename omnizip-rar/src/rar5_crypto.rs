@@ -234,7 +234,7 @@ pub fn encrypt_entry(password: &[u8], info: &CryptInfo, plain: &[u8]) -> Vec<u8>
     let pad = 16 - (plain.len() % 16);
     let mut buf = Vec::with_capacity(plain.len() + pad);
     buf.extend_from_slice(plain);
-    buf.extend(std::iter::repeat_n(pad as u8, pad));
+    buf.extend(std::iter::repeat(pad as u8).take(pad));
     let mut cipher = omnizip_crypto::AesCbc256::new(&keys.aes_key, &info.iv);
     cipher.encrypt(&mut buf);
     buf
