@@ -1420,6 +1420,194 @@ unsafe fn par2_cstr<'a>(ptr: *const c_char, what: &str) -> Option<&'a str> {
     }
 }
 
+// ---- RAR4 writer surface (`ozip_rar4_writer_*`) ----
+
+/// An in-progress RAR4 STORE archive.
+pub struct Rar4WriteHandle {
+    writer: omnizip_rar::rar3_writer::Rar4Writer,
+    options: omnizip_archive_core::WriteOptions,
+}
+
+/// Create a RAR4 STORE writer handle. Returns NULL only on panic.
+///
+/// # Safety
+/// Free with EXACTLY ONE of [`ozip_rar4_writer_finish`] (consumes) or
+/// [`ozip_rar4_writer_close`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_rar4_writer_new() -> *mut Rar4WriteHandle {
+    let handle = std::panic::catch_unwind(|| Rar4WriteHandle {
+        writer: omnizip_rar::rar3_writer::Rar4Writer::new(),
+        options: omnizip_archive_core::WriteOptions::deterministic(),
+    });
+    match handle {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(_) => {
+            set_last_error("rar4 writer new panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Stage one regular file with its mtime (unix seconds) and Unix
+/// permission mode. Returns 0 on success, -1 on error.
+///
+/// # Safety
+/// `handle` from [`ozip_rar4_writer_new`], live; `name` NUL-terminated
+/// UTF-8; `data` readable for `data_len` bytes (or NULL when 0).
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_rar4_writer_add_file(
+    handle: *mut Rar4WriteHandle,
+    name: *const c_char,
+    data: *const u8,
+    data_len: usize,
+    mtime: u64,
+    mode: u32,
+) -> i32 {
+    #[allow(unsafe_code)]
+    match unsafe { try_rar4_writer_add(handle, name, data, data_len, mtime, mode, false) } {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
+/// Stage one directory entry. Same contract as
+/// [`ozip_rar4_writer_add_file`] minus `data`.
+///
+/// # Safety
+/// Same as [`ozip_rar4_writer_add_file`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_rar4_writer_add_directory(
+    handle: *mut Rar4WriteHandle,
+    name: *const c_char,
+    mtime: u64,
+    mode: u32,
+) -> i32 {
+    #[allow(unsafe_code)]
+    match unsafe { try_rar4_writer_add(handle, name, std::ptr::null(), 0, mtime, mode, true) } {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
+#[allow(unsafe_code)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_rar4_writer_add(
+    handle: *mut Rar4WriteHandle,
+    name: *const c_char,
+    data: *const u8,
+    data_len: usize,
+    mtime: u64,
+    mode: u32,
+    is_dir: bool,
+) -> Result<(), ()> {
+    if handle.is_null() {
+        set_last_error("rar4 writer: null handle".into());
+        return Err(());
+    }
+    if name.is_null() {
+        set_last_error("rar4 writer: null entry name".into());
+        return Err(());
+    }
+    // SAFETY: caller guarantees NUL termination and UTF-8.
+    let name = match (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() {
+        Ok(s) => s,
+        Err(_) => {
+            set_last_error("rar4 writer: entry name is not valid UTF-8".into());
+            return Err(());
+        }
+    };
+    let body = if data_len == 0 || data.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: caller guarantees readability for data_len bytes.
+        unsafe { std::slice::from_raw_parts(data, data_len) }
+    };
+    // SAFETY: live handle from ozip_rar4_writer_new.
+    let h = unsafe { &mut *handle };
+    let mut entry = if is_dir {
+        omnizip_archive_core::NewEntry::directory(name, &h.options)
+    } else {
+        omnizip_archive_core::NewEntry::file(name, &h.options)
+    };
+    entry.mtime = mtime;
+    entry.mode = mode & 0o7777;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if is_dir {
+            h.writer.add_directory(&entry, &h.options)
+        } else {
+            h.writer.add_file(&entry, body, &h.options)
+        }
+    }));
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            set_last_error(e.to_string());
+            Err(())
+        }
+        Err(_) => {
+            set_last_error("rar4 writer add panicked".into());
+            Err(())
+        }
+    }
+}
+
+/// Serialize a RAR4 archive, consuming the handle. Returns NULL on
+/// error. Free the returned buffer with [`ozip_free`].
+///
+/// # Safety
+/// `handle` from [`ozip_rar4_writer_new`], live; `out_len` writable.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_rar4_writer_finish(
+    handle: *mut Rar4WriteHandle,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if handle.is_null() || out_len.is_null() {
+        set_last_error("rar4 writer finish: null handle or out_len".into());
+        if !handle.is_null() {
+            // SAFETY: ownership transfers back exactly once.
+            drop(unsafe { Box::from_raw(handle) });
+        }
+        return std::ptr::null_mut();
+    }
+    // SAFETY: ownership moves into the Box.
+    let mut h = unsafe { Box::from_raw(handle) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        h.writer.finish_bytes(&h.options)
+    }));
+    match result {
+        Ok(Ok(bytes)) => {
+            // SAFETY: writable out_len.
+            unsafe { *out_len = bytes.len() };
+            ozip_take(bytes)
+        }
+        Ok(Err(e)) => {
+            set_last_error(e.to_string());
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("rar4 writer finish panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Close a RAR4 writer without producing bytes. NULL is a no-op.
+///
+/// # Safety
+/// `handle` from [`ozip_rar4_writer_new`], not already finished.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_rar4_writer_close(handle: *mut Rar4WriteHandle) {
+    if !handle.is_null() {
+        // SAFETY: ownership transfers back exactly once.
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
 // ---- RAR5 writer surface (`ozip_rar5_writer_*`) ----
 
 /// An in-progress RAR5 archive: the Rust writer plus deterministic
