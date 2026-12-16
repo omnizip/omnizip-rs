@@ -345,4 +345,23 @@ mod tests {
             .expect("decompress empty");
         assert!(decompressed.is_empty());
     }
+
+    /// Nightly-fuzz artifact `crash-bd732f6...` (deflate_round_trip):
+    /// level-6 compress of these bytes must decode back.
+    #[test]
+    fn round_trip_fuzz_artifact_bd732f6() {
+        #[rustfmt::skip]
+        let input: &[u8] = &[
+            0x01,0x00,0x08,0x00,0x7e,0x00,0x4f,0x00,0xff,0xfe,0xfa,0x00,0x87,0xff,0x00,0x28,
+            0x00,0x00,0x7a,0x00,0x4f,0x78,0x00,0x00,0xff,0x00,0xfb,0x7a,0xff,0x3b,0x80,0xfe,
+            0x51,
+        ];
+        let compressed = LibdeflateCodec
+            .compress(input, CompressionLevel::new(6))
+            .expect("compress");
+        let decompressed = LibdeflateCodec
+            .decompress(&compressed, input.len() as u32)
+            .expect("decompress");
+        assert_eq!(decompressed, input);
+    }
 }

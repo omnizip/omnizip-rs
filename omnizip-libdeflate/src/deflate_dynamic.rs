@@ -105,7 +105,13 @@ fn emit_dynamic_block(writer: &mut BitWriter, tokens: &[Lz77Token], bfinal: bool
         }
     }
 
-    // Build canonical Huffman tables.
+    // Build canonical Huffman tables. An empty distance alphabet is
+    // illegal in a dynamic block even when no match is emitted (an
+    // all-zero HDIST table is rejected by decoders), so force one
+    // dummy distance code the way zlib's trees.c does.
+    if dist_freqs.iter().all(|&f| f == 0) {
+        dist_freqs[0] = 1;
+    }
     let mut lit_lengths = [0u8; 286];
     let mut dist_lengths = [0u8; 30];
     build_huffman_lengths(&lit_freqs, MAX_CODE_LEN, &mut lit_lengths);
