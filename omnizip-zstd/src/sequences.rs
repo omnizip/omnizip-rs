@@ -553,6 +553,19 @@ impl SequenceExecutor {
         sequences: &[Sequence],
         output: &mut Vec<u8>,
     ) -> Result<usize, ZstdError> {
+        self.execute_limited(literals, sequences, output, usize::MAX)
+    }
+
+    /// [`execute`](Self::execute) with a cap on the bytes this block may
+    /// append. Fails before copying a match that would push the block
+    /// past `max_new_bytes` (RFC 8878 Block_Maximum_Size).
+    pub fn execute_limited(
+        &mut self,
+        literals: &[u8],
+        sequences: &[Sequence],
+        output: &mut Vec<u8>,
+        max_new_bytes: usize,
+    ) -> Result<usize, ZstdError> {
         let start_len = output.len();
         let mut lit_pos = 0usize;
 
@@ -573,6 +586,12 @@ impl SequenceExecutor {
                 let take = ll.min(literals.len().saturating_sub(lit_pos));
                 output.extend_from_slice(&literals[lit_pos..lit_pos + take]);
                 lit_pos += take;
+            }
+
+            if output.len() - start_len > max_new_bytes {
+                return Err(ZstdError::Corrupt {
+                    reason: format!("block output exceeds Block_Maximum_Size ({max_new_bytes})"),
+                });
             }
 
             // 2. Validate the resolved offset against the current output.
@@ -597,6 +616,11 @@ impl SequenceExecutor {
             // 3. Copy match_length bytes from `distance` back. May
             //    overlap (RLE-style).
             let ml = seq.match_length as usize;
+            if ml > max_new_bytes.saturating_sub(output.len() - start_len) {
+                return Err(ZstdError::Corrupt {
+                    reason: format!("block output exceeds Block_Maximum_Size ({max_new_bytes})"),
+                });
+            }
             let src_start = output.len() - distance_us;
             output.reserve(ml);
             for i in 0..ml {
@@ -608,6 +632,11 @@ impl SequenceExecutor {
         // 4. Append remaining literals (the last sequence has no match).
         if lit_pos < literals.len() {
             output.extend_from_slice(&literals[lit_pos..]);
+        }
+        if output.len() - start_len > max_new_bytes {
+            return Err(ZstdError::Corrupt {
+                reason: format!("block output exceeds Block_Maximum_Size ({max_new_bytes})"),
+            });
         }
 
         Ok(output.len() - start_len)
