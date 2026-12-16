@@ -223,6 +223,36 @@ mod tests {
     }
 
     #[test]
+    fn decodes_length_code_285_fixture() {
+        // 7-Zip oracle: literal 'A' followed by a 65_538-byte match
+        // encoded with length code 285 (16 extra bits over base 3).
+        let stream = [0x73, 0x1c, 0xfd, 0xff, 0x07, 0x00];
+        let out = Deflate64Codec
+            .decompress(&stream, 65_539)
+            .expect("length 285 decodes");
+        assert_eq!(out.len(), 65_539);
+        assert!(out.iter().all(|&b| b == b'A'));
+    }
+
+    #[test]
+    fn malformed_wire_streams_match_ruby_errors() {
+        let cases: [(&[u8], &str); 5] = [
+            (b"\x07", "block type 3"),
+            (b"\x03", "truncated Deflate64 stream"),
+            (b"\x01\x01\x00\x00\x00", "LEN/NLEN"),
+            (&[0x03, 0x02, 0x00], "distance 1 exceeds"),
+            (&[0x73, 0x1c, 0x03, 0x00], "invalid Deflate64 length code 286"),
+        ];
+        for (stream, needle) in cases {
+            let err = Deflate64Codec.decompress(stream, 0).expect_err(needle);
+            assert!(
+                err.to_string().contains(needle),
+                "expected {needle:?} in {err}"
+            );
+        }
+    }
+
+    #[test]
     fn level_range_accepted() {
         let data = b"round and round and round we go. ".repeat(50);
         for lvl in MIN_LEVEL..=MAX_LEVEL {
