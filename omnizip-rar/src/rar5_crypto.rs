@@ -213,3 +213,50 @@ pub fn decrypt_headers(
     cipher.decrypt(&mut buf);
     Ok(buf)
 }
+
+/// 12-byte password check value (`psw_check` + SHA-256 prefix) for a
+/// CRYPT record with flag 0x0001.
+#[must_use]
+pub fn make_check(password: &[u8], salt: &[u8; 16], kdf_count: u8) -> [u8; 12] {
+    let keys = derive(password, salt, kdf_count);
+    let digest = omnizip_crypto::sha256(&keys.psw_check);
+    let mut out = [0u8; 12];
+    out[..8].copy_from_slice(&keys.psw_check);
+    out[8..].copy_from_slice(&digest[..4]);
+    out
+}
+
+/// Encrypt an entry data area: PKCS#7 padding then AES-256-CBC with
+/// the CRYPT record's IV, matching unrar's RAR5 file encryption.
+#[must_use]
+pub fn encrypt_entry(password: &[u8], info: &CryptInfo, plain: &[u8]) -> Vec<u8> {
+    let keys = derive(password, &info.salt, info.kdf_count);
+    let pad = 16 - (plain.len() % 16);
+    let mut buf = Vec::with_capacity(plain.len() + pad);
+    buf.extend_from_slice(plain);
+    buf.extend(std::iter::repeat_n(pad as u8, pad));
+    let mut cipher = omnizip_crypto::AesCbc256::new(&keys.aes_key, &info.iv);
+    cipher.encrypt(&mut buf);
+    buf
+}
+
+/// Serialize a CRYPT extra-area record (`size vint ‖ type 0x01 ‖
+/// version, flags, kdf_count, salt, iv, [check]`).
+#[must_use]
+pub fn encode_crypt_record(info: &CryptInfo) -> Vec<u8> {
+    let mut body = Vec::new();
+    crate::write_vint(&mut body, 0); // version 0 = AES-256
+    crate::write_vint(&mut body, info.flags);
+    body.push(info.kdf_count);
+    body.extend_from_slice(&info.salt);
+    body.extend_from_slice(&info.iv);
+    if let Some(check) = &info.check {
+        body.extend_from_slice(check);
+    }
+    let mut record = Vec::new();
+    let size = 1 + body.len(); // type vint (0x01 is one byte) + body
+    crate::write_vint(&mut record, size as u64);
+    crate::write_vint(&mut record, 0x01);
+    record.extend_from_slice(&body);
+    record
+}

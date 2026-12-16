@@ -436,7 +436,8 @@ fn walk_dir(
 }
 
 /// `ozip c ARCHIVE INPUTS...` — create a deterministic archive.
-/// `-p` (encryption) and `--volume` (multi-volume split) apply to 7z.
+/// `-p` (encryption) and `--volume` (multi-volume split) apply to 7z
+/// and RAR5.
 pub fn create(
     archive: &Path,
     inputs: &[PathBuf],
@@ -465,8 +466,10 @@ pub(crate) fn create_with_threads(
         return Err("create needs at least one input file or directory".into());
     }
     let output = infer_output(archive, format)?;
-    if (password.is_some() || volume.is_some()) && !matches!(output, OutputFormat::SevenZip) {
-        return Err("-p/--volume are only supported for 7z output".into());
+    if (password.is_some() || volume.is_some())
+        && !matches!(output, OutputFormat::SevenZip | OutputFormat::Rar5)
+    {
+        return Err("-p/--volume are only supported for 7z and RAR5 output".into());
     }
     let level = level.unwrap_or(6);
     let options = WriteOptions::deterministic();
@@ -615,6 +618,9 @@ pub(crate) fn create_with_threads(
         }
         OutputFormat::Rar5 => {
             let mut w = omnizip_rar::rar5::Rar5Writer::new();
+            if let Some(pw) = password {
+                w = w.with_password(pw);
+            }
             for s in &staged {
                 match s.entry.kind {
                     EntryKind::Symlink(_) => {
@@ -627,6 +633,16 @@ pub(crate) fn create_with_threads(
                         .add_file(&s.entry, &s.data, &options)
                         .map_err(|e| e.to_string())?,
                 }
+            }
+            if let Some(volume_size) = volume {
+                let parts = w
+                    .finish_volumes(&options, volume_size)
+                    .map_err(|e| e.to_string())?;
+                for (i, part) in parts.iter().enumerate() {
+                    let name = omnizip_rar::rar5::volume_path(archive, i + 1, "part");
+                    std::fs::write(&name, part).map_err(|e| format!("{}: {e}", name.display()))?;
+                }
+                return Ok(());
             }
             w.finish_bytes(&options).map_err(|e| e.to_string())?
         }
@@ -1318,41 +1334,7 @@ fn two_paths(files: &[&String], sub: &str) -> Result<[String; 2], String> {
 }
 
 fn load_par2(path: &str) -> Result<omnizip_par2::RecoverySet, String> {
-    let p = Path::new(path);
-    let mut volumes: Vec<Vec<u8>> = vec![std::fs::read(p).map_err(|e| format!("{path}: {e}"))?];
-    if let (Some(dir), Some(file_name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) {
-        let stem = file_name.strip_suffix(".par2").unwrap_or(file_name);
-        let base = stem.split(".vol").next().unwrap_or(stem);
-        let mut siblings: Vec<std::path::PathBuf> =
-            std::fs::read_dir(if dir.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                dir
-            })
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.path())
-                    .filter(|cand| {
-                        cand != p
-                            && cand.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                                n.ends_with(".par2")
-                                    && (n == format!("{base}.par2")
-                                        || (n.starts_with(&format!("{base}.vol"))
-                                            && n.ends_with(".par2")))
-                            })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        siblings.sort();
-        for sibling in siblings {
-            if let Ok(data) = std::fs::read(&sibling) {
-                volumes.push(data);
-            }
-        }
-    }
-    let refs: Vec<&[u8]> = volumes.iter().map(Vec::as_slice).collect();
-    omnizip_par2::packet::assemble_volumes(&refs).map_err(|e| e.to_string())
+    omnizip_par2::verify::load_path(Path::new(path)).map_err(|e| e.to_string())
 }
 
 /// `ozip convert` argument handling. Unambiguous arity rule:

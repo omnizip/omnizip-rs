@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "PAR2 parity archives — packets, MD5/CRC64 slice verification, Reed-Solomon recovery over GF(2^16) on omnizip-archive-core"
+description = "PAR 2.0 parity archives — standard packets, MD5/CRC32 slice verification, Reed-Solomon recovery over GF(2^16) on omnizip-archive-core"
 keywords = ["compression", "par2", "parity", "reedsolomon"]
 categories = ["compression"]
 

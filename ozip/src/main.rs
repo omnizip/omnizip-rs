@@ -44,11 +44,11 @@ fn usage(codecs: &[CodecSpec]) {
     println!("    -o FILE  output name (single input only)");
     println!("    -f FMT   container format override (tar, tar.gz, zip, cpio, ...)");
     println!("    -C DIR   extraction directory (ozip x)");
-    println!("    -p PASS  archive password (7z encrypted streams/headers)");
+    println!("    -p PASS  archive password (7z and RAR5)");
     println!("    --password-prompt          read the password from stdin");
     println!("    --password-file PATH       first line of PATH is the password");
     println!("    --password-env VAR         password from environment variable VAR");
-    println!("    --volume N  split 7z output into N-byte .001/.002 parts (ozip c)");
+    println!("    --volume N  split 7z (.001/.002) or RAR5 (.partN.rar) output (ozip c)");
     println!("    --threads N  parallel zip creation (byte-identical output)");
     println!();
     println!("CODECS:");

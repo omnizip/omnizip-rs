@@ -569,6 +569,1161 @@ pub unsafe extern "C" fn ozip_arch_close(handle: *mut ArchHandle) {
     }
 }
 
+/// Extract every entry of the opened archive under `output_dir`
+/// through the shared security boundary (path sanitization, symlink
+/// guards, decompression budget). Returns 0 on success, -1 on error.
+///
+/// # Safety
+///
+/// `handle` must come from [`ozip_arch_open`] and not have been
+/// closed; `output_dir` must be a readable NUL-terminated UTF-8 path.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_arch_extract_to(
+    handle: *mut ArchHandle,
+    output_dir: *const c_char,
+) -> i32 {
+    #[allow(unsafe_code)]
+    match unsafe { try_arch_extract_to(handle, output_dir) } {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe fn try_arch_extract_to(
+    handle: *mut ArchHandle,
+    output_dir: *const c_char,
+) -> Result<(), ()> {
+    if handle.is_null() {
+        set_last_error("arch extract: null handle".into());
+        return Err(());
+    }
+    if output_dir.is_null() {
+        set_last_error("arch extract: null output dir".into());
+        return Err(());
+    }
+    // SAFETY: caller guarantees NUL termination.
+    let Ok(dir) = (unsafe { std::ffi::CStr::from_ptr(output_dir) }).to_str() else {
+        set_last_error("arch extract: output dir is not valid UTF-8".into());
+        return Err(());
+    };
+    // SAFETY: handle came from ozip_arch_open and is live.
+    let h = unsafe { &mut *handle };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let path = std::path::Path::new(dir);
+        std::fs::create_dir_all(path)
+            .map_err(|e| format!("arch extract: create dir {}: {e}", path.display()))?;
+        let policy = omnizip_archive_core::security::SecurityPolicy::default();
+        h.reader
+            .extract_to(path, &policy)
+            .map_err(|e| e.to_string())
+    }));
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(msg)) => {
+            set_last_error(msg);
+            Err(())
+        }
+        Err(_) => {
+            set_last_error("arch extract panicked".into());
+            Err(())
+        }
+    }
+}
+
+// ---- PAR2 recovery-set surface (`ozip_par2_*`) ----
+//
+// Handles mirror the XAR writer pattern: stage data, finish into
+// files (paths returned NUL-separated), or iterate verification /
+// repair results through getters.
+
+/// An in-progress PAR2 recovery set: staged (name, data) pairs plus
+/// creation options.
+pub struct Par2WriteHandle {
+    files: Vec<(String, Vec<u8>)>,
+    block_size: u64,
+    recovery_count: u32,
+}
+
+/// Create a PAR2 writer handle. Returns NULL only on panic.
+///
+/// # Safety
+///
+/// Free with EXACTLY ONE of [`ozip_par2_writer_finish_files`]
+/// (consumes) or [`ozip_par2_writer_close`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_writer_new(
+    block_size: u64,
+    recovery_count: u32,
+) -> *mut Par2WriteHandle {
+    let handle = std::panic::catch_unwind(|| Par2WriteHandle {
+        files: Vec::new(),
+        block_size,
+        recovery_count,
+    });
+    match handle {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(_) => {
+            set_last_error("par2 writer new panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Stage one file. `name` is the NUL-terminated in-set file name;
+/// `data`/`data_len` is the file body. Returns 0 on success, -1 on
+/// error.
+///
+/// # Safety
+///
+/// `handle` must come from [`ozip_par2_writer_new`] and be live;
+/// `name` must be a readable NUL-terminated string; `data` must be
+/// readable for `data_len` bytes (or NULL when 0).
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_writer_add_file(
+    handle: *mut Par2WriteHandle,
+    name: *const c_char,
+    data: *const u8,
+    data_len: usize,
+) -> i32 {
+    #[allow(unsafe_code)]
+    match unsafe { try_par2_writer_add_file(handle, name, data, data_len) } {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe fn try_par2_writer_add_file(
+    handle: *mut Par2WriteHandle,
+    name: *const c_char,
+    data: *const u8,
+    data_len: usize,
+) -> Result<(), ()> {
+    if handle.is_null() {
+        set_last_error("par2 writer: null handle".into());
+        return Err(());
+    }
+    let Some(name) = (unsafe { par2_cstr(name, "entry name") }) else {
+        return Err(());
+    };
+    let body = if data_len == 0 {
+        &[][..]
+    } else {
+        if data.is_null() {
+            set_last_error("par2 writer: null data pointer".into());
+            return Err(());
+        }
+        // SAFETY: caller guarantees readability for data_len bytes.
+        unsafe { std::slice::from_raw_parts(data, data_len) }
+    };
+    // SAFETY: handle came from ozip_par2_writer_new and is live.
+    let h = unsafe { &mut *handle };
+    h.files.push((name.to_string(), body.to_vec()));
+    Ok(())
+}
+
+/// Serialize the recovery set to `base_path`.par2 and its
+/// `.volXX+YY.par2` volumes, consuming the handle. Returns a
+/// NUL-separated path list (free with [`ozip_free`]) and writes its
+/// byte length to `out_len`; NULL on error.
+///
+/// # Safety
+///
+/// `handle` must come from [`ozip_par2_writer_new`] and be live;
+/// `base_path` is a NUL-terminated UTF-8 stem without `.par2`;
+/// `out_len` must be writable.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_writer_finish_files(
+    handle: *mut Par2WriteHandle,
+    base_path: *const c_char,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if handle.is_null() {
+        set_last_error("par2 writer: null handle".into());
+        return std::ptr::null_mut();
+    }
+    if out_len.is_null() {
+        set_last_error("par2 writer: null out_len".into());
+        // SAFETY: ownership transfers back exactly once.
+        drop(unsafe { Box::from_raw(handle) });
+        return std::ptr::null_mut();
+    }
+    if base_path.is_null() {
+        set_last_error("par2 writer: null base path".into());
+        // SAFETY: ownership transfers back exactly once.
+        drop(unsafe { Box::from_raw(handle) });
+        return std::ptr::null_mut();
+    }
+    // SAFETY: caller guarantees NUL termination; ownership moves in.
+    let base = match (unsafe { std::ffi::CStr::from_ptr(base_path) }).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            set_last_error("par2 writer: base path is not valid UTF-8".into());
+            // SAFETY: ownership transfers back exactly once.
+            drop(unsafe { Box::from_raw(handle) });
+            return std::ptr::null_mut();
+        }
+    };
+    // SAFETY: ownership transfers back exactly once; consumed below.
+    let h = unsafe { Box::from_raw(handle) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.block_size == 0 || h.block_size % 4 != 0 {
+            return Err("par2: block size must be positive and a multiple of 4".to_string());
+        }
+        let options = omnizip_par2::verify::CreateOptions {
+            block_size: usize::try_from(h.block_size)
+                .map_err(|_| "par2: block size too large".to_string())?,
+            recovery_count: h.recovery_count,
+            set_id: [0; 16],
+        };
+        let paths =
+            omnizip_par2::verify::create_files(std::path::Path::new(&base), &h.files, &options)
+                .map_err(|e| e.to_string())?;
+        let mut joined = Vec::new();
+        for (i, p) in paths.iter().enumerate() {
+            if i > 0 {
+                joined.push(0);
+            }
+            joined.extend_from_slice(p.to_string_lossy().as_bytes());
+        }
+        Ok::<Vec<u8>, String>(joined)
+    }));
+    match result {
+        Ok(Ok(bytes)) => {
+            // SAFETY: caller-provided writable slot.
+            unsafe { *out_len = bytes.len() };
+            ozip_take(bytes)
+        }
+        Ok(Err(msg)) => {
+            set_last_error(msg);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("par2 writer finish panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Abort a PAR2 writer without writing anything. NULL is a no-op.
+///
+/// # Safety
+///
+/// `handle` must come from [`ozip_par2_writer_new`] and not have
+/// been finished (double-free guard).
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_writer_close(handle: *mut Par2WriteHandle) {
+    if !handle.is_null() {
+        // SAFETY: ownership transfers back exactly once.
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+/// An opened PAR2 verification report.
+pub struct Par2VerifyHandle {
+    report: omnizip_par2::verify::VerifyReport,
+    last_name: CString,
+}
+
+/// Verify a PAR2 set on disk (`par2_path` is the `.par2` index or a
+/// volume path). Returns NULL on error.
+///
+/// # Safety
+///
+/// `par2_path` must be a readable NUL-terminated UTF-8 path; free the
+/// handle with [`ozip_par2_verify_close`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_open(par2_path: *const c_char) -> *mut Par2VerifyHandle {
+    let Some(path) = (unsafe { par2_cstr(par2_path, "par2 path") }) else {
+        return std::ptr::null_mut();
+    };
+    let result = std::panic::catch_unwind(|| {
+        omnizip_par2::verify::verify_path(std::path::Path::new(path)).map_err(|e| e.to_string())
+    });
+    match result {
+        Ok(Ok(report)) => Box::into_raw(Box::new(Par2VerifyHandle {
+            report,
+            last_name: CString::new("ok").expect("static"),
+        })),
+        Ok(Err(msg)) => {
+            set_last_error(msg);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("par2 verify panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Number of files in the set.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_file_count(handle: *const Par2VerifyHandle) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: live handle.
+    (unsafe { &*handle }).report.files.len()
+}
+
+/// File name at `index` (valid until the next call on this handle),
+/// or NULL when out of range.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_file_name(
+    handle: *mut Par2VerifyHandle,
+    index: usize,
+) -> *const c_char {
+    if handle.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: live handle.
+    let h = unsafe { &mut *handle };
+    match h.report.files.get(index) {
+        Some(f) => {
+            h.last_name = CString::new(f.name.clone())
+                .unwrap_or_else(|_| CString::new("bad name").expect("static"));
+            h.last_name.as_ptr()
+        }
+        None => std::ptr::null(),
+    }
+}
+
+/// File size at `index` (0 out of range).
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_file_size(
+    handle: *const Par2VerifyHandle,
+    index: usize,
+) -> u64 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: live handle.
+    let h = unsafe { &*handle };
+    h.report.set.files.get(index).map_or(0, |f| f.length)
+}
+
+/// File status: 0 == ok, 1 == missing, 2 == damaged, -1 out of range.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_file_status(
+    handle: *const Par2VerifyHandle,
+    index: usize,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    // SAFETY: live handle.
+    let h = unsafe { &*handle };
+    match h.report.files.get(index).map(|f| &f.status) {
+        Some(omnizip_par2::verify::FileStatus::Ok) => 0,
+        Some(omnizip_par2::verify::FileStatus::Missing) => 1,
+        Some(omnizip_par2::verify::FileStatus::Damaged(_)) => 2,
+        None => -1,
+    }
+}
+
+/// Number of damaged slices in file `index` (missing file counts all
+/// its slices; whole-file hash mismatch reports every slice).
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_file_damaged_count(
+    handle: *const Par2VerifyHandle,
+    index: usize,
+) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: live handle.
+    let h = unsafe { &*handle };
+    match h.report.files.get(index).map(|f| &f.status) {
+        Some(omnizip_par2::verify::FileStatus::Ok) => 0,
+        Some(omnizip_par2::verify::FileStatus::Missing) => {
+            h.report.set.files.get(index).map_or(0, |f| f.slices.len())
+        }
+        Some(omnizip_par2::verify::FileStatus::Damaged(s)) => s.len(),
+        None => 0,
+    }
+}
+
+/// Hex MD5 field for file `index`; `which` 0 = file id, 1 = full
+/// hash, 2 = 16 KiB hash. Valid until the next call on this handle.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_file_hash(
+    handle: *mut Par2VerifyHandle,
+    index: usize,
+    which: i32,
+) -> *const c_char {
+    if handle.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: live handle.
+    let h = unsafe { &mut *handle };
+    let Some(f) = h.report.set.files.get(index) else {
+        return std::ptr::null();
+    };
+    let digest = match which {
+        0 => f.file_id,
+        1 => f.hash_full,
+        2 => f.hash16k,
+        _ => return std::ptr::null(),
+    };
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    h.last_name = CString::new(hex).unwrap_or_else(|_| CString::new("").expect("static"));
+    h.last_name.as_ptr()
+}
+
+/// Slice (data block) size from the Main packet.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_block_size(handle: *const Par2VerifyHandle) -> u64 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: live handle.
+    (unsafe { &*handle }).report.set.block_size
+}
+
+/// Total recoverable data blocks.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_total_blocks(handle: *const Par2VerifyHandle) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: live handle.
+    (unsafe { &*handle }).report.total_blocks
+}
+
+/// Available recovery blocks.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_recovery_blocks(
+    handle: *const Par2VerifyHandle,
+) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: live handle.
+    (unsafe { &*handle }).report.set.recovery.len()
+}
+
+/// Number of damaged/missing global data block indexes.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_damaged_total(handle: *const Par2VerifyHandle) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: live handle.
+    (unsafe { &*handle }).report.damaged_block_indices().len()
+}
+
+/// One damaged global data block index (0 out of range).
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_damaged_block(
+    handle: *const Par2VerifyHandle,
+    index: usize,
+) -> u64 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: live handle.
+    (unsafe { &*handle })
+        .report
+        .damaged_block_indices()
+        .get(index)
+        .map_or(0, |i| *i as u64)
+}
+
+/// Recovery block exponent at `index` (0 out of range).
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_recovery_exponent(
+    handle: *const Par2VerifyHandle,
+    index: usize,
+) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: live handle.
+    (unsafe { &*handle })
+        .report
+        .set
+        .recovery
+        .get(index)
+        .map_or(0, |(e, _)| *e)
+}
+
+/// Copy one recovery block's bytes (free with [`ozip_free`]); NULL on
+/// error/out of range.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`]; `out_len`
+/// writable; returned buffer freed with [`ozip_free`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_recovery_data(
+    handle: *const Par2VerifyHandle,
+    index: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if handle.is_null() || out_len.is_null() {
+        set_last_error("par2 verify: null handle or out_len".into());
+        return std::ptr::null_mut();
+    }
+    // SAFETY: live handle.
+    let h = unsafe { &*handle };
+    match h.report.set.recovery.get(index) {
+        Some((_, data)) => {
+            let bytes = data.clone();
+            // SAFETY: writable out_len.
+            unsafe { *out_len = bytes.len() };
+            ozip_take(bytes)
+        }
+        None => {
+            set_last_error("par2 verify: recovery block out of range".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// 1 when damage is within the recovery budget, else 0.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_repairable(handle: *const Par2VerifyHandle) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    i32::from((unsafe { &*handle }).report.repairable)
+}
+
+/// 1 when every file is intact, else 0.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_all_ok(handle: *const Par2VerifyHandle) -> i32 {
+    if handle.is_null() {
+        return 1;
+    }
+    i32::from((unsafe { &*handle }).report.all_ok())
+}
+
+/// Close a verification handle.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_verify_open`] and not be
+/// used afterwards. NULL is a no-op.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_verify_close(handle: *mut Par2VerifyHandle) {
+    if !handle.is_null() {
+        // SAFETY: ownership transfers back exactly once.
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+/// An opened PAR2 repair result.
+pub struct Par2RepairHandle {
+    success: bool,
+    recovered: Vec<String>,
+    recovered_blocks: usize,
+    unrecoverable: Vec<String>,
+    error: Option<String>,
+    last_name: CString,
+}
+
+/// Repair a PAR2 set on disk, writing recovered files to
+/// `output_dir` (NULL = same directory as the PAR2 index). Returns
+/// NULL only on panic.
+///
+/// # Safety
+/// Both paths are readable NUL-terminated UTF-8 strings (output_dir
+/// NULL allowed); free with [`ozip_par2_repair_close`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_repair_run(
+    par2_path: *const c_char,
+    output_dir: *const c_char,
+) -> *mut Par2RepairHandle {
+    let Some(path) = (unsafe { par2_cstr(par2_path, "par2 path") }) else {
+        return std::ptr::null_mut();
+    };
+    let out_dir = if output_dir.is_null() {
+        None
+    } else {
+        match unsafe { std::ffi::CStr::from_ptr(output_dir) }.to_str() {
+            Ok(s) => Some(s.to_string()),
+            Err(_) => {
+                set_last_error("par2 repair: output dir is not valid UTF-8".into());
+                return std::ptr::null_mut();
+            }
+        }
+    };
+    let result = std::panic::catch_unwind(|| {
+        let p = std::path::Path::new(path);
+        let out = out_dir.as_deref().map(std::path::Path::new);
+        match omnizip_par2::verify::repair_path(p, out) {
+            Ok(report) => Par2RepairHandle {
+                success: true,
+                recovered: report.recovered_files,
+                recovered_blocks: report.recovered_blocks,
+                unrecoverable: Vec::new(),
+                error: None,
+                last_name: CString::new("ok").expect("static"),
+            },
+            Err(e) => {
+                let raw = e.to_string();
+                let friendly = if raw.contains("slices damaged")
+                    || raw.contains("not enough")
+                    || raw.contains("independent")
+                    || raw.contains("singular")
+                {
+                    "Insufficient recovery blocks to repair damage".to_string()
+                } else {
+                    raw
+                };
+                let unrecoverable = omnizip_par2::verify::verify_path(p)
+                    .map(|r| {
+                        r.files
+                            .into_iter()
+                            .filter(|f| !matches!(f.status, omnizip_par2::verify::FileStatus::Ok))
+                            .map(|f| f.name)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                Par2RepairHandle {
+                    success: false,
+                    recovered: Vec::new(),
+                    recovered_blocks: 0,
+                    unrecoverable,
+                    error: Some(friendly),
+                    last_name: CString::new("error").expect("static"),
+                }
+            }
+        }
+    });
+    match result {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(_) => {
+            set_last_error("par2 repair panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// 1 when repair succeeded, else 0.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_repair_run`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_repair_success(handle: *const Par2RepairHandle) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    i32::from((unsafe { &*handle }).success)
+}
+
+/// Error text for a failed repair (empty string on success); valid
+/// until the next call on this handle.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_repair_run`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_repair_error(handle: *mut Par2RepairHandle) -> *const c_char {
+    if handle.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: live handle.
+    let h = unsafe { &mut *handle };
+    h.last_name = CString::new(h.error.clone().unwrap_or_default())
+        .unwrap_or_else(|_| CString::new("error").expect("static"));
+    h.last_name.as_ptr()
+}
+
+/// Number of recovered files.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_repair_run`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_repair_recovered_count(
+    handle: *const Par2RepairHandle,
+) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    (unsafe { &*handle }).recovered.len()
+}
+
+/// Name of recovered file `index` (valid until next call on this
+/// handle), or NULL.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_repair_run`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_repair_recovered_name(
+    handle: *mut Par2RepairHandle,
+    index: usize,
+) -> *const c_char {
+    if handle.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: live handle.
+    let h = unsafe { &mut *handle };
+    match h.recovered.get(index) {
+        Some(name) => {
+            h.last_name = CString::new(name.clone())
+                .unwrap_or_else(|_| CString::new("bad name").expect("static"));
+            h.last_name.as_ptr()
+        }
+        None => std::ptr::null(),
+    }
+}
+
+/// Number of recovered blocks.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_repair_run`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_repair_recovered_blocks(
+    handle: *const Par2RepairHandle,
+) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    (unsafe { &*handle }).recovered_blocks
+}
+
+/// Number of unrecoverable files on failure.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_repair_run`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_repair_unrecoverable_count(
+    handle: *const Par2RepairHandle,
+) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    (unsafe { &*handle }).unrecoverable.len()
+}
+
+/// Name of unrecoverable file `index`, or NULL.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_repair_run`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_repair_unrecoverable_name(
+    handle: *mut Par2RepairHandle,
+    index: usize,
+) -> *const c_char {
+    if handle.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: live handle.
+    let h = unsafe { &mut *handle };
+    match h.unrecoverable.get(index) {
+        Some(name) => {
+            h.last_name = CString::new(name.clone())
+                .unwrap_or_else(|_| CString::new("bad name").expect("static"));
+            h.last_name.as_ptr()
+        }
+        None => std::ptr::null(),
+    }
+}
+
+/// Close a repair handle.
+///
+/// # Safety
+/// `handle` must come from [`ozip_par2_repair_run`]; NULL is a no-op.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_par2_repair_close(handle: *mut Par2RepairHandle) {
+    if !handle.is_null() {
+        // SAFETY: ownership transfers back exactly once.
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe fn par2_cstr<'a>(ptr: *const c_char, what: &str) -> Option<&'a str> {
+    if ptr.is_null() {
+        set_last_error(format!("par2: null {what}"));
+        return None;
+    }
+    // SAFETY: caller guarantees NUL termination.
+    match unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str() {
+        Ok(s) => Some(s),
+        Err(_) => {
+            set_last_error(format!("par2: {what} is not valid UTF-8"));
+            None
+        }
+    }
+}
+
+// ---- RAR5 writer surface (`ozip_rar5_writer_*`) ----
+
+/// An in-progress RAR5 archive: the Rust writer plus deterministic
+/// write options.
+pub struct Rar5WriteHandle {
+    writer: omnizip_rar::rar5::Rar5Writer,
+    options: omnizip_archive_core::WriteOptions,
+}
+
+/// Create a RAR5 writer handle. `include_mtime`/`include_crc32` are
+/// 0/1 flags matching the Ruby writer options; `password` is a
+/// NUL-terminated UTF-8 string or NULL; `kdf_count` is log2 of the
+/// PBKDF2 iteration count. Returns NULL on error.
+///
+/// # Safety
+/// `password` must be NULL or a readable NUL-terminated string. Free
+/// with EXACTLY ONE of [`ozip_rar5_writer_finish`] /
+/// [`ozip_rar5_writer_finish_volumes_files`] (consume) or
+/// [`ozip_rar5_writer_close`].
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_rar5_writer_new(
+    include_mtime: u32,
+    include_crc32: u32,
+    password: *const c_char,
+    kdf_count: u32,
+) -> *mut Rar5WriteHandle {
+    let password = if password.is_null() {
+        None
+    } else {
+        // SAFETY: caller guarantees NUL termination.
+        match unsafe { std::ffi::CStr::from_ptr(password) }.to_str() {
+            Ok(s) if !s.is_empty() => Some(s.to_string()),
+            Ok(_) => None,
+            Err(_) => {
+                set_last_error("rar5 writer: password is not valid UTF-8".into());
+                return std::ptr::null_mut();
+            }
+        }
+    };
+    if kdf_count > 24 {
+        set_last_error("rar5 writer: kdf_count out of range".into());
+        return std::ptr::null_mut();
+    }
+    let result = std::panic::catch_unwind(|| {
+        let mut writer = omnizip_rar::rar5::Rar5Writer::new()
+            .with_include_mtime(include_mtime != 0)
+            .with_include_crc32(include_crc32 != 0);
+        if let Some(pw) = password {
+            writer = writer.with_password(&pw).with_kdf_count(kdf_count as u8);
+        }
+        Rar5WriteHandle {
+            writer,
+            options: omnizip_archive_core::WriteOptions::deterministic(),
+        }
+    });
+    match result {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(_) => {
+            set_last_error("rar5 writer new panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Stage one regular file with its mtime (unix seconds) and Unix
+/// permission mode. Returns 0 on success, -1 on error.
+///
+/// # Safety
+/// `handle` from [`ozip_rar5_writer_new`], live; `name` NUL-terminated
+/// UTF-8; `data` readable for `data_len` bytes (or NULL when 0).
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_rar5_writer_add_file(
+    handle: *mut Rar5WriteHandle,
+    name: *const c_char,
+    data: *const u8,
+    data_len: usize,
+    mtime: u64,
+    mode: u32,
+) -> i32 {
+    #[allow(unsafe_code)]
+    match unsafe { try_rar5_writer_add(handle, name, data, data_len, mtime, mode, false) } {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
+/// Stage one directory entry. Same contract as
+/// [`ozip_rar5_writer_add_file`] minus `data`.
+///
+/// # Safety
+/// Same as [`ozip_rar5_writer_add_file`] (data ignored).
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_rar5_writer_add_directory(
+    handle: *mut Rar5WriteHandle,
+    name: *const c_char,
+    mtime: u64,
+    mode: u32,
+) -> i32 {
+    #[allow(unsafe_code)]
+    match unsafe { try_rar5_writer_add(handle, name, std::ptr::null(), 0, mtime, mode, true) } {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
+#[allow(unsafe_code)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_rar5_writer_add(
+    handle: *mut Rar5WriteHandle,
+    name: *const c_char,
+    data: *const u8,
+    data_len: usize,
+    mtime: u64,
+    mode: u32,
+    is_dir: bool,
+) -> Result<(), ()> {
+    if handle.is_null() {
+        set_last_error("rar5 writer: null handle".into());
+        return Err(());
+    }
+    if name.is_null() {
+        set_last_error("rar5 writer: null entry name".into());
+        return Err(());
+    }
+    // SAFETY: caller guarantees NUL termination and UTF-8.
+    let name = match (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() {
+        Ok(s) => s,
+        Err(_) => {
+            set_last_error("rar5 writer: entry name is not valid UTF-8".into());
+            return Err(());
+        }
+    };
+    let body = if data_len == 0 || data.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: caller guarantees readability for data_len bytes.
+        unsafe { std::slice::from_raw_parts(data, data_len) }
+    };
+    // SAFETY: live handle from ozip_rar5_writer_new.
+    let h = unsafe { &mut *handle };
+    let mut entry = if is_dir {
+        omnizip_archive_core::NewEntry::directory(name, &h.options)
+    } else {
+        omnizip_archive_core::NewEntry::file(name, &h.options)
+    };
+    entry.mtime = mtime;
+    entry.mode = mode & 0o7777;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if is_dir {
+            h.writer.add_directory(&entry, &h.options)
+        } else {
+            h.writer.add_file(&entry, body, &h.options)
+        }
+    }));
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            set_last_error(e.to_string());
+            Err(())
+        }
+        Err(_) => {
+            set_last_error("rar5 writer add panicked".into());
+            Err(())
+        }
+    }
+}
+
+/// Serialize a single archive, consuming the handle. Returns NULL on
+/// error. Free the returned buffer with [`ozip_free`].
+///
+/// # Safety
+/// `handle` from [`ozip_rar5_writer_new`], live; `out_len` writable.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_rar5_writer_finish(
+    handle: *mut Rar5WriteHandle,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if handle.is_null() || out_len.is_null() {
+        set_last_error("rar5 writer finish: null handle or out_len".into());
+        if !handle.is_null() {
+            // SAFETY: ownership transfers back exactly once.
+            drop(unsafe { Box::from_raw(handle) });
+        }
+        return std::ptr::null_mut();
+    }
+    // SAFETY: ownership moves into the Box.
+    let mut h = unsafe { Box::from_raw(handle) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        h.writer.finish_bytes(&h.options)
+    }));
+    match result {
+        Ok(Ok(bytes)) => {
+            // SAFETY: writable out_len.
+            unsafe { *out_len = bytes.len() };
+            ozip_take(bytes)
+        }
+        Ok(Err(e)) => {
+            set_last_error(e.to_string());
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("rar5 writer finish panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Write a multi-volume set to disk, consuming the handle. Returns a
+/// NUL-separated path list (free with [`ozip_free`]) and writes its
+/// byte length to `out_len`; NULL on error.
+///
+/// # Safety
+/// `handle` live; `base_path`/`naming` NUL-terminated UTF-8;
+/// `out_len` writable.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_rar5_writer_finish_volumes_files(
+    handle: *mut Rar5WriteHandle,
+    base_path: *const c_char,
+    max_volume_size: u64,
+    naming: *const c_char,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if handle.is_null() || out_len.is_null() || base_path.is_null() || naming.is_null() {
+        set_last_error("rar5 writer volumes: null argument".into());
+        if !handle.is_null() {
+            // SAFETY: ownership transfers back exactly once.
+            drop(unsafe { Box::from_raw(handle) });
+        }
+        return std::ptr::null_mut();
+    }
+    // SAFETY: caller guarantees NUL-terminated UTF-8.
+    let base = match (unsafe { std::ffi::CStr::from_ptr(base_path) }).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            set_last_error("rar5 writer volumes: base path is not valid UTF-8".into());
+            // SAFETY: ownership transfers back exactly once.
+            drop(unsafe { Box::from_raw(handle) });
+            return std::ptr::null_mut();
+        }
+    };
+    // SAFETY: caller guarantees NUL-terminated UTF-8.
+    let naming = match (unsafe { std::ffi::CStr::from_ptr(naming) }).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            set_last_error("rar5 writer volumes: naming is not valid UTF-8".into());
+            // SAFETY: ownership transfers back exactly once.
+            drop(unsafe { Box::from_raw(handle) });
+            return std::ptr::null_mut();
+        }
+    };
+    // SAFETY: ownership moves into the Box.
+    let mut h = unsafe { Box::from_raw(handle) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let size = usize::try_from(max_volume_size)
+            .map_err(|_| "rar5: volume size too large".to_string())?;
+        let paths = h
+            .writer
+            .write_volumes(std::path::Path::new(&base), &h.options, size, &naming)
+            .map_err(|e| e.to_string())?;
+        let mut joined = Vec::new();
+        for (i, p) in paths.iter().enumerate() {
+            if i > 0 {
+                joined.push(0);
+            }
+            joined.extend_from_slice(p.to_string_lossy().as_bytes());
+        }
+        Ok::<Vec<u8>, String>(joined)
+    }));
+    match result {
+        Ok(Ok(bytes)) => {
+            // SAFETY: writable out_len.
+            unsafe { *out_len = bytes.len() };
+            ozip_take(bytes)
+        }
+        Ok(Err(msg)) => {
+            set_last_error(msg);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("rar5 writer volumes panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Close a RAR5 writer without producing bytes. NULL is a no-op.
+///
+/// # Safety
+/// `handle` from [`ozip_rar5_writer_new`], not already finished;
+/// NULL is a no-op.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_rar5_writer_close(handle: *mut Rar5WriteHandle) {
+    if !handle.is_null() {
+        // SAFETY: ownership transfers back exactly once.
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
 // ---- MSI install-level surface (`ozip_msi_*`) ----
 //
 // The whole-archive surface above lists an MSI's OLE *streams*; this

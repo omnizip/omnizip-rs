@@ -883,6 +883,14 @@ impl ArchiveReader for Rar5Reader {
 pub struct Rar5Writer {
     files: BTreeMap<String, (NewEntry, Vec<u8>)>,
     dirs: BTreeMap<String, NewEntry>,
+    /// Entry insertion order: (name, is_dir).
+    order: Vec<(String, bool)>,
+    password: Option<String>,
+    kdf_count: u8,
+    crypt_salt: Option<[u8; 16]>,
+    crypt_iv: Option<[u8; 16]>,
+    include_mtime: bool,
+    include_crc32: bool,
 }
 
 impl Rar5Writer {
@@ -891,7 +899,162 @@ impl Rar5Writer {
         Self {
             files: BTreeMap::new(),
             dirs: BTreeMap::new(),
+            order: Vec::new(),
+            password: None,
+            kdf_count: 18,
+            crypt_salt: None,
+            crypt_iv: None,
+            include_mtime: true,
+            include_crc32: true,
         }
+    }
+
+    /// Encrypt file data areas with RAR5 AES-256-CBC using the
+    /// password. Deterministic per-entry salt and IV values are
+    /// derived from the password, entry name, and index unless
+    /// [`Self::with_crypt_params`] fixes them explicitly.
+    #[must_use]
+    pub fn with_password(mut self, password: &str) -> Self {
+        self.password = (!password.is_empty()).then(|| password.to_string());
+        self
+    }
+
+    /// PBKDF2 iteration count as a power of two (`2^kdf_count`,
+    /// default 18 = 262,144).
+    #[must_use]
+    pub const fn with_kdf_count(mut self, kdf_count: u8) -> Self {
+        self.kdf_count = kdf_count;
+        self
+    }
+
+    /// Fix the salt and IV (testing / deterministic fixtures).
+    #[must_use]
+    pub const fn with_crypt_params(mut self, salt: [u8; 16], iv: [u8; 16]) -> Self {
+        self.crypt_salt = Some(salt);
+        self.crypt_iv = Some(iv);
+        self
+    }
+
+    /// Include the modification time in file headers (default true).
+    #[must_use]
+    pub const fn with_include_mtime(mut self, include: bool) -> Self {
+        self.include_mtime = include;
+        self
+    }
+
+    /// Include CRC32 in file headers (default true; disabled for
+    /// encrypted entries like the Ruby reference).
+    #[must_use]
+    pub const fn with_include_crc32(mut self, include: bool) -> Self {
+        self.include_crc32 = include;
+        self
+    }
+
+    fn prepare_entries(
+        &self,
+        _options: &WriteOptions,
+        start_index: usize,
+    ) -> Result<Vec<PreparedEntry>, ArchiveError> {
+        let mut out = Vec::new();
+        let mut index = start_index;
+        for (name, is_dir) in &self.order {
+            if *is_dir {
+                let Some(entry) = self.dirs.get(name) else {
+                    continue;
+                };
+                let mode = 0o040_000 | (entry.mode & 0o7777);
+                let body =
+                    file_header_body(name, 0, true, entry.mtime, mode, self.include_mtime, None);
+                out.push(PreparedEntry {
+                    name: name.clone(),
+                    body,
+                    extra: Vec::new(),
+                    data: Vec::new(),
+                    unpacked_size: 0,
+                    mode,
+                    is_dir: true,
+                    include_mtime: self.include_mtime,
+                    include_crc32: false,
+                    mtime: entry.mtime,
+                    encrypted: false,
+                });
+                continue;
+            }
+            let Some((entry, data)) = self.files.get(name) else {
+                continue;
+            };
+            let mode = 0o100_000 | (entry.mode & 0o7777);
+            let crypt = self.password.as_ref().map(|password| {
+                let (salt, iv) = self.crypt_params(password, name, index);
+                let check =
+                    crate::rar5_crypto::make_check(password.as_bytes(), &salt, self.kdf_count);
+                crate::rar5_crypto::CryptInfo {
+                    flags: 0x0001,
+                    kdf_count: self.kdf_count,
+                    salt,
+                    iv,
+                    check: Some(check),
+                }
+            });
+            let (data_area, extra, crc) =
+                if let (Some(password), Some(info)) = (self.password.as_ref(), crypt.as_ref()) {
+                    (
+                        crate::rar5_crypto::encrypt_entry(password.as_bytes(), info, data),
+                        crate::rar5_crypto::encode_crypt_record(info),
+                        None,
+                    )
+                } else {
+                    let crc = (self.include_crc32 && !data.is_empty())
+                        .then(|| omnizip_archive_core::crc32(data));
+                    (data.clone(), Vec::new(), crc)
+                };
+            let body = file_header_body(
+                name,
+                data.len() as u64,
+                false,
+                entry.mtime,
+                mode,
+                self.include_mtime,
+                crc,
+            );
+            out.push(PreparedEntry {
+                name: name.clone(),
+                body,
+                extra,
+                data: data_area,
+                unpacked_size: data.len() as u64,
+                mode,
+                is_dir: false,
+                include_mtime: self.include_mtime,
+                include_crc32: crc.is_some(),
+                mtime: entry.mtime,
+                encrypted: crypt.is_some(),
+            });
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    fn crypt_params(&self, password: &str, name: &str, index: usize) -> ([u8; 16], [u8; 16]) {
+        if let (Some(salt), Some(iv)) = (self.crypt_salt, self.crypt_iv) {
+            return (salt, iv);
+        }
+        let mut salt_seed = Vec::new();
+        salt_seed.extend_from_slice(b"omnizip-rar5-salt\0");
+        salt_seed.extend_from_slice(password.as_bytes());
+        salt_seed.extend_from_slice(&(index as u64).to_le_bytes());
+        salt_seed.extend_from_slice(name.as_bytes());
+        let salt_digest = omnizip_crypto::sha256(&salt_seed);
+        let mut iv_seed = Vec::new();
+        iv_seed.extend_from_slice(b"omnizip-rar5-iv\0");
+        iv_seed.extend_from_slice(password.as_bytes());
+        iv_seed.extend_from_slice(&(index as u64).to_le_bytes());
+        iv_seed.extend_from_slice(name.as_bytes());
+        let iv_digest = omnizip_crypto::sha256(&iv_seed);
+        (
+            salt_digest[..16].try_into().expect("16"),
+            iv_digest[..16].try_into().expect("16"),
+        )
     }
 
     /// Serialize the archive.
@@ -900,34 +1063,307 @@ impl Rar5Writer {
     ///
     /// Never in practice.
     pub fn finish_bytes(&mut self, options: &WriteOptions) -> Result<Vec<u8>, ArchiveError> {
+        let entries = self.prepare_entries(options, 0)?;
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC_RAR5);
-        write_block(&mut out, rar5_block::MAIN, 0, vec![0], &[]);
-
-        // Directories first (sorted), then files (sorted): files
-        // carry their data; directories have empty bodies.
-        let dir_names: Vec<String> = self.dirs.keys().cloned().collect();
-        for name in &dir_names {
-            let mode = 0o040_000 | (self.dirs[name].mode & 0o7777);
-            let body = file_header_body(name, &[], true, options, mode);
-            write_block(&mut out, rar5_block::FILE, 0, body, &[]);
-        }
-        for (name, entry) in &self.files {
-            let mode = 0o100_000 | (entry.0.mode & 0o7777);
-            let body = file_header_body(name, &entry.1, false, options, mode);
+        write_main_block(&mut out, 0, None);
+        for entry in &entries {
+            let flags = entry_block_flags(entry);
             write_block(
                 &mut out,
                 rar5_block::FILE,
-                rar5_header_flags::DATA_AREA,
-                body,
-                &entry.1,
+                flags,
+                entry.body.clone(),
+                &entry.extra,
+                &entry.data,
             );
         }
-
-        // END body: end-of-archive flags vint (0 = no next volume);
-        // 7-Zip rejects an END block without it.
-        write_block(&mut out, rar5_block::END, 0, vec![0], &[]);
+        write_end_block(&mut out, 0);
         Ok(out)
+    }
+
+    /// Serialize into a RAR5 volume set where every volume stays
+    /// within `max_volume_size` bytes. Entries are kept atomic when
+    /// they fit in a volume; larger entries split across volumes with
+    /// SPLIT_BEFORE/SPLIT_AFTER flags. Volume headers carry the
+    /// volume flag and 1-based volume number (`N - 1` on volume N).
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::InvalidArchive`] when `max_volume_size` is too
+    /// small for any block.
+    pub fn finish_volumes(
+        &mut self,
+        options: &WriteOptions,
+        max_volume_size: usize,
+    ) -> Result<Vec<Vec<u8>>, ArchiveError> {
+        if max_volume_size == 0 {
+            return Err(ArchiveError::InvalidArchive(
+                "rar5: volume size must be nonzero".into(),
+            ));
+        }
+        // Ruby reference reserves 1024 bytes of header overhead per
+        // volume when distributing whole entries.
+        const HEADER_OVERHEAD: usize = 1024;
+        let entries = self.prepare_entries(options, 0)?;
+        let mut pages: Vec<Vec<VolumeItem>> = Vec::new();
+        let mut current: Vec<VolumeItem> = Vec::new();
+        let mut used = HEADER_OVERHEAD;
+        for (index, entry) in entries.iter().enumerate() {
+            let header_len = serialized_block_len(&entry.body, &entry.extra, &entry.data);
+            let entry_len = header_len + entry.data.len();
+            if used + entry_len <= max_volume_size {
+                current.push(VolumeItem {
+                    entry: index,
+                    range: None,
+                });
+                used += entry_len;
+                continue;
+            }
+            if !current.is_empty() {
+                pages.push(std::mem::take(&mut current));
+                used = HEADER_OVERHEAD;
+            }
+            if entry_len + HEADER_OVERHEAD <= max_volume_size {
+                current.push(VolumeItem {
+                    entry: index,
+                    range: None,
+                });
+                used += entry_len;
+                continue;
+            }
+            // The payload alone exceeds a volume: split across pages.
+            let capacity = split_capacity(entry, max_volume_size)?;
+            let mut offset = 0usize;
+            while offset < entry.data.len() {
+                let take = capacity.min(entry.data.len() - offset);
+                current.push(VolumeItem {
+                    entry: index,
+                    range: Some((offset, offset + take)),
+                });
+                pages.push(std::mem::take(&mut current));
+                used = HEADER_OVERHEAD;
+                offset += take;
+            }
+        }
+        if !current.is_empty() {
+            pages.push(current);
+        }
+        if pages.is_empty() {
+            pages.push(Vec::new());
+        }
+        let total = pages.len();
+        let mut volumes = Vec::with_capacity(total);
+        for (vi, items) in pages.iter().enumerate() {
+            let number = vi + 1;
+            let is_last = number == total;
+            let mut out = Vec::new();
+            out.extend_from_slice(&MAGIC_RAR5);
+            let main_flags = if number > 1 { 0x0001 | 0x0002 } else { 0x0001 };
+            write_main_block(
+                &mut out,
+                main_flags,
+                (number > 1).then(|| (number - 1) as u64),
+            );
+            for item in items {
+                let entry = &entries[item.entry];
+                let mut flags = entry_block_flags(entry);
+                let mut body = entry.body.clone();
+                let data: &[u8] = match item.range {
+                    Some((start, end)) => {
+                        if start > 0 {
+                            flags |= rar5_header_flags::SPLIT_BEFORE;
+                        }
+                        if end < entry.data.len() {
+                            flags |= rar5_header_flags::SPLIT_AFTER;
+                        }
+                        if !entry.encrypted && !entry.is_dir {
+                            // Non-final fragments carry the packed-slice
+                            // CRC; the final fragment carries the full
+                            // unpacked-file CRC (RAR5 split convention).
+                            let crc = entry.include_crc32.then(|| {
+                                if end < entry.data.len() {
+                                    omnizip_archive_core::crc32(&entry.data[start..end])
+                                } else {
+                                    omnizip_archive_core::crc32(&entry.data)
+                                }
+                            });
+                            body = file_header_body(
+                                &entry.name,
+                                entry.unpacked_size,
+                                false,
+                                entry.mtime,
+                                entry.mode,
+                                entry.include_mtime,
+                                crc,
+                            );
+                        }
+                        &entry.data[start..end]
+                    }
+                    None => &entry.data,
+                };
+                write_block(&mut out, rar5_block::FILE, flags, body, &entry.extra, data);
+            }
+            write_end_block(&mut out, if is_last { 0 } else { 1 });
+            volumes.push(out);
+        }
+        Ok(volumes)
+    }
+
+    /// Write a multi-volume archive to disk using Ruby-compatible
+    /// naming (`part`, `volume`, or `numeric`) and return the paths.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::finish_volumes`], plus file-system errors.
+    pub fn write_volumes(
+        &mut self,
+        base_path: &Path,
+        options: &WriteOptions,
+        max_volume_size: usize,
+        naming: &str,
+    ) -> Result<Vec<std::path::PathBuf>, ArchiveError> {
+        let volumes = self.finish_volumes(options, max_volume_size)?;
+        let count = volumes.len();
+        let mut paths = Vec::with_capacity(count);
+        for (i, data) in volumes.iter().enumerate() {
+            let path = volume_path(base_path, i + 1, naming);
+            std::fs::write(&path, data).map_err(|e| {
+                ArchiveError::InvalidArchive(format!("rar5: write {}: {e}", path.display()))
+            })?;
+            paths.push(path);
+        }
+        Ok(paths)
+    }
+}
+
+struct PreparedEntry {
+    name: String,
+    body: Vec<u8>,
+    extra: Vec<u8>,
+    data: Vec<u8>,
+    unpacked_size: u64,
+    mode: u32,
+    is_dir: bool,
+    include_mtime: bool,
+    include_crc32: bool,
+    mtime: u64,
+    encrypted: bool,
+}
+
+struct VolumeItem {
+    entry: usize,
+    range: Option<(usize, usize)>,
+}
+
+fn entry_block_flags(entry: &PreparedEntry) -> u64 {
+    let mut flags = 0;
+    if !entry.extra.is_empty() {
+        flags |= rar5_header_flags::EXTRA_AREA;
+    }
+    if !entry.data.is_empty() {
+        flags |= rar5_header_flags::DATA_AREA;
+    }
+    flags
+}
+
+fn block_header_len(body: &[u8], extra: &[u8], data_len: usize, flags: u64) -> usize {
+    let mut flags = flags;
+    if !extra.is_empty() {
+        flags |= rar5_header_flags::EXTRA_AREA;
+    }
+    if data_len > 0 {
+        flags |= rar5_header_flags::DATA_AREA;
+    }
+    let mut sized = Vec::new();
+    write_vint(&mut sized, rar5_block::FILE);
+    write_vint(&mut sized, flags);
+    if flags & rar5_header_flags::EXTRA_AREA != 0 {
+        write_vint(&mut sized, extra.len() as u64);
+    }
+    if flags & rar5_header_flags::DATA_AREA != 0 {
+        write_vint(&mut sized, data_len as u64);
+    }
+    let header_size = sized.len() + body.len() + extra.len();
+    4 + crate::vint_len(header_size as u64) + header_size
+}
+
+/// Largest payload slice a split file fragment can carry in a volume
+/// of `max_volume_size` bytes, accounting for signature, main header
+/// (worst-case volume number), end header, and split file header.
+fn split_capacity(entry: &PreparedEntry, max_volume_size: usize) -> Result<usize, ArchiveError> {
+    const FIXED_OVERHEAD: usize = 8 + 9 + 8;
+    let flags =
+        entry_block_flags(entry) | rar5_header_flags::SPLIT_BEFORE | rar5_header_flags::SPLIT_AFTER;
+    let base_header = block_header_len(&entry.body, &entry.extra, 0, flags);
+    let mut take = max_volume_size
+        .checked_sub(FIXED_OVERHEAD + base_header)
+        .filter(|c| *c > 0)
+        .ok_or_else(|| {
+            ArchiveError::InvalidArchive("rar5: volume size too small for file header".into())
+        })?;
+    loop {
+        let header = block_header_len(&entry.body, &entry.extra, take, flags);
+        let total = FIXED_OVERHEAD + header + take;
+        if total <= max_volume_size {
+            return Ok(take);
+        }
+        let excess = total - max_volume_size;
+        take = take.saturating_sub(excess.max(1));
+        if take == 0 {
+            return Err(ArchiveError::InvalidArchive(
+                "rar5: volume size too small for file header".into(),
+            ));
+        }
+    }
+}
+
+fn serialized_block_len(body: &[u8], extra: &[u8], data: &[u8]) -> usize {
+    let mut sink = Vec::new();
+    let mut flags = 0;
+    if !extra.is_empty() {
+        flags |= rar5_header_flags::EXTRA_AREA;
+    }
+    if !data.is_empty() {
+        flags |= rar5_header_flags::DATA_AREA;
+    }
+    write_block(
+        &mut sink,
+        rar5_block::FILE,
+        flags,
+        body.to_vec(),
+        extra,
+        data,
+    );
+    sink.len()
+}
+
+/// Volume path from the base archive path, matching the Ruby
+/// VolumeWriter naming patterns.
+#[must_use]
+pub fn volume_path(base_path: &Path, volume_number: usize, naming: &str) -> std::path::PathBuf {
+    let parent = base_path.parent();
+    let file_name = base_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive.rar".into());
+    let (stem, ext) = file_name
+        .rfind('.')
+        .map_or((file_name.as_str(), ""), |dot| file_name.split_at(dot));
+    let name = match naming {
+        "volume" => format!("{stem}.vol{volume_number}{ext}"),
+        "numeric" => {
+            if volume_number == 1 {
+                file_name.clone()
+            } else {
+                format!("{stem}.r{:02}", volume_number - 2)
+            }
+        }
+        _ => format!("{stem}.part{volume_number}{ext}"),
+    };
+    match parent {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(name),
+        _ => std::path::PathBuf::from(name),
     }
 }
 
@@ -937,27 +1373,39 @@ impl Default for Rar5Writer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn file_header_body(
     name: &str,
-    data: &[u8],
+    unpacked_size: u64,
     is_dir: bool,
-    options: &WriteOptions,
+    mtime: u64,
     mode: u32,
+    include_mtime: bool,
+    crc32: Option<u32>,
 ) -> Vec<u8> {
     let mut b = Vec::new();
-    let mut file_flags = rar5_file_flags::TIME_PRESENT | rar5_file_flags::CRC32_PRESENT;
+    let mut file_flags = 0u64;
+    if include_mtime {
+        file_flags |= rar5_file_flags::TIME_PRESENT;
+    }
+    if crc32.is_some() {
+        file_flags |= rar5_file_flags::CRC32_PRESENT;
+    }
     if is_dir {
         file_flags |= rar5_file_flags::IS_DIR;
     }
     write_vint(&mut b, file_flags);
-    write_vint(&mut b, data.len() as u64);
+    write_vint(&mut b, unpacked_size);
     // Unix attributes carry the full file mode (type + permissions).
     write_vint(&mut b, u64::from(mode));
 
-    // mtime: 4-byte Unix seconds (per spec, flag 0x0002).
-    b.extend_from_slice(&(options.mtime as u32).to_le_bytes());
-
-    b.extend_from_slice(&omnizip_archive_core::crc32(data).to_le_bytes());
+    if include_mtime {
+        // mtime: 4-byte Unix seconds (per spec, flag 0x0002).
+        b.extend_from_slice(&(mtime as u32).to_le_bytes());
+    }
+    if let Some(crc) = crc32 {
+        b.extend_from_slice(&crc.to_le_bytes());
+    }
     write_vint(&mut b, crate::rar5_comp_info(0, false)); // method 0 = store
     write_vint(&mut b, host_os::UNIX);
     let name_bytes = name.as_bytes();
@@ -966,25 +1414,46 @@ fn file_header_body(
     b
 }
 
-fn write_block(out: &mut Vec<u8>, kind: u64, flags: u64, body: Vec<u8>, data: &[u8]) {
+fn write_main_block(out: &mut Vec<u8>, archive_flags: u64, volume_number: Option<u64>) {
+    let mut body = Vec::new();
+    write_vint(&mut body, archive_flags);
+    if archive_flags & 0x0002 != 0 {
+        write_vint(&mut body, volume_number.unwrap_or(0));
+    }
+    write_block(out, rar5_block::MAIN, 0, body, &[], &[]);
+}
+
+fn write_end_block(out: &mut Vec<u8>, end_flags: u64) {
+    let mut body = Vec::new();
+    write_vint(&mut body, end_flags);
+    write_block(out, rar5_block::END, 0, body, &[], &[]);
+}
+
+fn write_block(out: &mut Vec<u8>, kind: u64, flags: u64, body: Vec<u8>, extra: &[u8], data: &[u8]) {
+    let mut flags = flags;
+    if !extra.is_empty() {
+        flags |= rar5_header_flags::EXTRA_AREA;
+    }
+    if !data.is_empty() {
+        flags |= rar5_header_flags::DATA_AREA;
+    }
     // Build the size-then-content stream, then compute header_size
     // over type..end (excluding the size vint itself).
     let mut sized = Vec::new();
-    let flags = if !data.is_empty() {
-        flags | rar5_header_flags::DATA_AREA
-    } else {
-        flags
-    };
     write_vint(&mut sized, kind);
     write_vint(&mut sized, flags);
+    if flags & rar5_header_flags::EXTRA_AREA != 0 {
+        write_vint(&mut sized, extra.len() as u64);
+    }
     if flags & rar5_header_flags::DATA_AREA != 0 {
         write_vint(&mut sized, data.len() as u64);
     }
-    let header_size = sized.len() + body.len();
+    let header_size = sized.len() + body.len() + extra.len();
     let mut full = Vec::new();
     write_vint(&mut full, header_size as u64);
     full.extend_from_slice(&sized);
     full.extend_from_slice(&body);
+    full.extend_from_slice(extra);
 
     let crc = omnizip_archive_core::crc32(&full);
     out.extend_from_slice(&crc.to_le_bytes());
@@ -999,6 +1468,9 @@ impl ArchiveWriter for Rar5Writer {
         data: &[u8],
         _options: &WriteOptions,
     ) -> Result<(), ArchiveError> {
+        if !self.files.contains_key(&entry.name) {
+            self.order.push((entry.name.clone(), false));
+        }
         self.files
             .insert(entry.name.clone(), (entry.clone(), data.to_vec()));
         Ok(())
@@ -1009,6 +1481,9 @@ impl ArchiveWriter for Rar5Writer {
         entry: &NewEntry,
         _options: &WriteOptions,
     ) -> Result<(), ArchiveError> {
+        if !self.dirs.contains_key(&entry.name) {
+            self.order.push((entry.name.clone(), true));
+        }
         self.dirs.insert(entry.name.clone(), entry.clone());
         Ok(())
     }
@@ -1062,6 +1537,136 @@ mod tests {
     #[test]
     fn deterministic() {
         assert_eq!(build(), build());
+    }
+
+    fn oracle_dir() -> Option<std::path::PathBuf> {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../omnizip/spec/fixtures/rar/oracle"
+        ));
+        dir.exists().then(|| dir.to_path_buf())
+    }
+
+    #[test]
+    fn writer_matches_oracle_single() {
+        let Some(dir) = oracle_dir() else { return };
+        let opts = WriteOptions::deterministic().with_mtime(1_700_000_000);
+        let mut w = Rar5Writer::new()
+            .with_include_mtime(false)
+            .with_include_crc32(false);
+        w.add_file(
+            &NewEntry::file("test.txt", &opts),
+            b"Test content for unrar",
+            &opts,
+        )
+        .unwrap();
+        let bytes = w.finish_bytes(&opts).unwrap();
+        let oracle = std::fs::read(dir.join("rar5_single.rar")).unwrap();
+        assert_eq!(bytes, oracle);
+    }
+
+    #[test]
+    fn writer_matches_oracle_multivolume() {
+        let Some(dir) = oracle_dir() else { return };
+        let opts = WriteOptions::deterministic().with_mtime(1_700_000_000);
+        let mut w = Rar5Writer::new()
+            .with_include_mtime(false)
+            .with_include_crc32(false);
+        for i in 0..2 {
+            let name = format!("compat{i}.txt");
+            let data = format!("Compatible content {i}\n")
+                .repeat(3000)
+                .into_bytes();
+            w.add_file(&NewEntry::file(name.clone(), &opts), &data, &opts)
+                .unwrap();
+        }
+        let vols = w.finish_volumes(&opts, 65_536).unwrap();
+        assert_eq!(vols.len(), 2);
+        let p1 = std::fs::read(dir.join("rar5_mv.part1.rar")).unwrap();
+        let p2 = std::fs::read(dir.join("rar5_mv.part2.rar")).unwrap();
+        assert_eq!(vols[0], p1);
+        assert_eq!(vols[1], p2);
+    }
+
+    #[test]
+    fn writer_matches_oracle_multi_files_and_large() {
+        let Some(dir) = oracle_dir() else { return };
+        let opts = WriteOptions::deterministic().with_mtime(1_700_000_000);
+
+        let mut w = Rar5Writer::new()
+            .with_include_mtime(false)
+            .with_include_crc32(false);
+        for i in 1..=2 {
+            let name = format!("file{i}.txt");
+            let data = format!("Content {i}\n").repeat(10).into_bytes();
+            w.add_file(&NewEntry::file(name, &opts), &data, &opts)
+                .unwrap();
+        }
+        let bytes = w.finish_bytes(&opts).unwrap();
+        let multi = std::fs::read(dir.join("rar5_multi_files.rar")).unwrap();
+        assert_eq!(bytes, multi, "rar5_multi_files oracle mismatch");
+
+        let mut wl = Rar5Writer::new();
+        wl.add_file(
+            &NewEntry::file("large.txt", &opts),
+            "X".repeat(10_000).as_bytes(),
+            &opts,
+        )
+        .unwrap();
+        let lbytes = wl.finish_bytes(&opts).unwrap();
+        let large = std::fs::read(dir.join("rar5_large.rar")).unwrap();
+        assert_eq!(lbytes, large, "rar5_large oracle mismatch");
+    }
+
+    #[test]
+    fn encrypted_round_trip() {
+        let opts = WriteOptions::deterministic().with_mtime(1_700_000_000);
+        let data = b"secret rar5 payload\n".repeat(30);
+        let mut w = Rar5Writer::new()
+            .with_password("hunter2")
+            .with_kdf_count(10)
+            .with_crypt_params([7u8; 16], [9u8; 16]);
+        w.add_file(&NewEntry::file("secret.txt", &opts), &data, &opts)
+            .unwrap();
+        let bytes = w.finish_bytes(&opts).unwrap();
+        let mut r = Rar5Reader::from_bytes(&bytes).unwrap();
+        assert!(r.entries().unwrap()[0].name == "secret.txt");
+        let mut wrong = Rar5Reader::from_bytes(&bytes)
+            .unwrap()
+            .with_password("wrong");
+        assert!(wrong.read_entry(0).is_err());
+        let mut ok = Rar5Reader::from_bytes(&bytes)
+            .unwrap()
+            .with_password("hunter2");
+        assert_eq!(ok.read_entry(0).unwrap(), data);
+        // Deterministic across runs.
+        let mut w2 = Rar5Writer::new()
+            .with_password("hunter2")
+            .with_kdf_count(10)
+            .with_crypt_params([7u8; 16], [9u8; 16]);
+        w2.add_file(&NewEntry::file("secret.txt", &opts), &data, &opts)
+            .unwrap();
+        assert_eq!(w2.finish_bytes(&opts).unwrap(), bytes);
+    }
+
+    #[test]
+    fn volume_split_across_volumes_round_trips() {
+        let opts = WriteOptions::deterministic().with_mtime(1_700_000_000);
+        let data: Vec<u8> = (0..40_000).map(|i| (i % 251) as u8).collect();
+        let mut w = Rar5Writer::new();
+        w.add_file(&NewEntry::file("big.bin", &opts), &data, &opts)
+            .unwrap();
+        let vols = w.finish_volumes(&opts, 10_000).unwrap();
+        assert!(vols.len() > 1);
+        assert!(vols.iter().all(|v| v.len() <= 10_000));
+        let mut joined = Vec::new();
+        for v in &vols {
+            joined.extend_from_slice(v);
+        }
+        let mut r = Rar5Reader::from_bytes(&joined).unwrap();
+        let entries = r.entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(r.read_entry(0).unwrap(), data);
     }
 
     #[test]

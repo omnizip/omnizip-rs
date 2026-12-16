@@ -33,6 +33,7 @@ omnizip-tar.workspace = true
 omnizip-cpio.workspace = true
 omnizip-sevenzip.workspace = true
 omnizip-rar.workspace = true
+omnizip-par2.workspace = true
 omnizip-iso.workspace = true
 omnizip-rpm.workspace = true
 omnizip-xar.workspace = true
