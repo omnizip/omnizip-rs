@@ -861,6 +861,23 @@ mod tests {
     }
 
     #[test]
+    fn plain_decompress_rejects_dictionary_frame() {
+        let dict = ZstdDictionary::from_raw(0xAB, b"content");
+        let sample = b"some input bytes to compress";
+        let compressed = compress_with_dict(sample, ZstdLevel::Default, &dict).expect("encode");
+        let err = decompress(&compressed, sample.len() as u32)
+            .expect_err("a Dictionary_ID frame must not decode without its dictionary");
+        assert!(
+            err.to_string().contains("requires dictionary"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            decompress_with_dict(&compressed, sample.len() as u32, &dict).expect("dict decode"),
+            sample
+        );
+    }
+
+    #[test]
     fn dict_serialization_round_trips() {
         let dict = ZstdDictionary::from_raw(0x1234, b"some dictionary content");
         let blob = dict.serialize();

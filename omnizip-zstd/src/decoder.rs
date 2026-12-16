@@ -73,7 +73,7 @@ impl ZstdDecoder {
         // still a supplied dictionary, so the distinction is a flag,
         // not the prefix length).
         self.dict_supplied = false;
-        self.decode_stream_with_prefix(input, &[])
+        self.decode_stream_frames(input, &[])
     }
 
     /// Decode a ZSTD stream with a dictionary prefix priming the
@@ -91,6 +91,14 @@ impl ZstdDecoder {
         prefix: &[u8],
     ) -> Result<Vec<u8>, ZstdError> {
         self.dict_supplied = true;
+        self.decode_stream_frames(input, prefix)
+    }
+
+    fn decode_stream_frames(
+        &mut self,
+        input: &[u8],
+        prefix: &[u8],
+    ) -> Result<Vec<u8>, ZstdError> {
         let mut output = Vec::new();
         let mut remaining = input;
 
