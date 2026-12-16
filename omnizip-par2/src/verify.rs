@@ -309,12 +309,14 @@ pub fn load_path(par2_path: &Path) -> Result<RecoverySet, ArchiveError> {
     let stem = file_name.strip_suffix(".par2").unwrap_or(&file_name);
     let base = stem.split(".vol").next().unwrap_or(stem);
     let index_name = format!("{base}.par2");
+    let self_path = dir.join(par2_path.file_name().unwrap_or_default());
     let mut siblings: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.path())
                 .filter(|cand| {
                     cand != par2_path
+                        && cand != &self_path
                         && cand.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
                             n == index_name
                                 || (n.starts_with(&format!("{base}.vol")) && n.ends_with(".par2"))
