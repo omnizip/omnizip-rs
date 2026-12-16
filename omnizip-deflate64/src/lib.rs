@@ -241,7 +241,10 @@ mod tests {
             (b"\x03", "truncated Deflate64 stream"),
             (b"\x01\x01\x00\x00\x00", "LEN/NLEN"),
             (&[0x03, 0x02, 0x00], "distance 1 exceeds"),
-            (&[0x73, 0x1c, 0x03, 0x00], "invalid Deflate64 length code 286"),
+            (
+                &[0x73, 0x1c, 0x03, 0x00],
+                "invalid Deflate64 length code 286",
+            ),
         ];
         for (stream, needle) in cases {
             let err = Deflate64Codec.decompress(stream, 0).expect_err(needle);
