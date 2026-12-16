@@ -135,6 +135,8 @@ impl TarWriter {
                 0,
                 TYPE_GNU_LONGNAME,
                 "",
+                "",
+                "",
             );
             self.out.extend_from_slice(&header);
             self.out.extend_from_slice(&long_data);
@@ -157,6 +159,8 @@ impl TarWriter {
             mtime,
             typeflag,
             linkname,
+            &entry.uname,
+            &entry.gname,
         );
         self.out.extend_from_slice(&header);
         if !data.is_empty() {

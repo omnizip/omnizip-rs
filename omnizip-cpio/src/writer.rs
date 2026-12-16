@@ -4,7 +4,7 @@
 //! by a TRAILER!!! entry (filename = "TRAILER!!!").
 #![forbid(unsafe_code)]
 
-use crate::{encode_hex, pad4, CpioFormat, HEADER_SIZE, MAGIC_CRC, MAGIC_NEWC};
+use crate::{encode_hex, encode_octal, pad4, CpioFormat, HEADER_SIZE, MAGIC_CRC, MAGIC_NEWC};
 use omnizip_archive_core::{ArchiveError, ArchiveWriter, EntryKind, NewEntry, WriteOptions};
 
 /// Builds an in-memory CPIO archive.
@@ -137,6 +137,10 @@ impl CpioWriter {
         checksum: u32,
         data: &[u8],
     ) {
+        if self.format == CpioFormat::Odc {
+            self.write_odc_record(name, mode, ino, uid, gid, mtime, data);
+            return;
+        }
         let filesize = data.len() as u64;
         let name_bytes = name.as_bytes();
 
@@ -175,6 +179,36 @@ impl CpioWriter {
             self.out
                 .extend(std::iter::repeat(0u8).take(pad4(data.len())));
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_odc_record(
+        &mut self,
+        name: &str,
+        mode: u32,
+        ino: u32,
+        uid: u32,
+        gid: u32,
+        mtime: u64,
+        data: &[u8],
+    ) {
+        let name_bytes = name.as_bytes();
+        let mut h = Vec::with_capacity(76);
+        h.extend_from_slice(b"070707");
+        h.extend_from_slice(&encode_octal(0, 6)); // dev
+        h.extend_from_slice(&encode_octal(u64::from(ino), 6));
+        h.extend_from_slice(&encode_octal(u64::from(mode), 6));
+        h.extend_from_slice(&encode_octal(u64::from(uid), 6));
+        h.extend_from_slice(&encode_octal(u64::from(gid), 6));
+        h.extend_from_slice(&encode_octal(1, 6)); // nlink
+        h.extend_from_slice(&encode_octal(0, 6)); // rdev
+        h.extend_from_slice(&encode_octal(mtime, 11));
+        h.extend_from_slice(&encode_octal(name_bytes.len() as u64 + 1, 6));
+        h.extend_from_slice(&encode_octal(data.len() as u64, 11));
+        self.out.extend_from_slice(&h);
+        self.out.extend_from_slice(name_bytes);
+        self.out.push(0);
+        self.out.extend_from_slice(data);
     }
 }
 
@@ -232,6 +266,28 @@ mod tests {
         assert_eq!(
             omnizip_archive_core::ArchiveReader::read_entry(&mut reader, 0).unwrap(),
             b"hello\n"
+        );
+    }
+
+    #[test]
+    fn writes_odc_archive() {
+        let opts = WriteOptions::deterministic().with_mtime(1_700_000_000);
+        let mut w = CpioWriter::new().with_format(CpioFormat::Odc);
+        w.add_file(&NewEntry::file("a.txt", &opts), b"hello", &opts)
+            .unwrap();
+        let bytes = w.finish_bytes().unwrap();
+        assert!(bytes.starts_with(b"070707"));
+        // 76-byte header + 6-byte name (a.txt\0) + 5-byte body + 76+12 trailer.
+        assert_eq!(bytes.len(), 76 + 6 + 5 + 76 + 11);
+
+        let mut reader = crate::CpioReader::from_bytes(&bytes).expect("parse odc");
+        let entries = omnizip_archive_core::ArchiveReader::entries(&mut reader).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "a.txt");
+        assert_eq!(entries[0].mode, Some(0o644));
+        assert_eq!(
+            omnizip_archive_core::ArchiveReader::read_entry(&mut reader, 0).unwrap(),
+            b"hello"
         );
     }
 }

@@ -1,8 +1,8 @@
 //! CPIO container — port of `omnizip/formats/cpio/` (reader.rb,
 //! writer.rb, entry.rb, constants.rb) on the
 //! [`omnizip_archive_core`] traits. Supports the newc ASCII format
-//! and its CRC variant (both read and write). ODC and bin formats
-//! remain future work.
+//! and its CRC variant, plus old portable ASCII (odc) (all read and
+//! write). The bin format remains future work.
 #![forbid(unsafe_code)]
 
 mod reader;
@@ -18,6 +18,9 @@ pub enum CpioFormat {
     Newc,
     /// newc + per-entry CRC32 checksums.
     Crc,
+    /// Old portable ASCII (odc) format — 76-byte octal header, no
+    /// name/body padding.
+    Odc,
 }
 
 const MAGIC_NEWC: &[u8; 6] = b"070701";
@@ -30,6 +33,11 @@ const HEADER_SIZE: usize = 110;
 /// newc header fields are `width` HEX characters (the magic is ASCII
 /// but every field after it is 8-digit hex — SVR4 spec). Values that
 /// don't fit saturate (the real spec writes NBIN extended headers).
+fn encode_octal(value: u64, width: usize) -> Vec<u8> {
+    let max = (1u64 << (width * 3)) - 1;
+    let text = format!("{:0width$o}", value.min(max), width = width);
+    text.into_bytes()
+}
 fn encode_hex(value: u64, width: usize) -> Vec<u8> {
     let max = if width >= 16 {
         u64::MAX
