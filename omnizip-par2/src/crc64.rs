@@ -1,5 +1,6 @@
-//! CRC-64/XZ (poly 0x42F0E1EBA9EA3693, reflected 0xC96C5795D7870F42,
-//! init/xorout all-ones) — the PAR2 slice-check checksum.
+//! CRC-64/XZ helper (poly 0x42F0E1EBA9EA3693, reflected
+//! 0xC96C5795D7870F42, init/xorout all-ones) kept for historical
+//! callers; the PAR 2.0 slice checks use CRC-32 (see `packet`).
 #![forbid(unsafe_code)]
 
 fn table() -> &'static [u64; 256] {

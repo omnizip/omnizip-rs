@@ -1,10 +1,8 @@
-//! RAR archives — : RAR5 (VINT block
-//! headers, STORE-method read + deterministic write) and RAR4
-//! (read-only, marker/file/comment/end blocks, STORE extraction).
-//! Both verify CRC32 on extraction. LZ-compressed entries surface a
-//! clear UnsupportedFeature (the Ruby reference shells out to unrar
-//! for those); STORE archives interoperate with real unrar in both
-//! directions.
+//! RAR archives — RAR5 (VINT block headers, native LZ decoding,
+//! deterministic STORE writing, AES-256-CBC file encryption, and
+//! multi-volume splits) and RAR4 (marker/file/comment/end blocks,
+//! native LZ/PPMd decoding, STORE writing). Both verify CRC32 on
+//! extraction; archives interoperate with real unrar.
 #![forbid(unsafe_code)]
 
 pub mod rar3;
@@ -12,6 +10,7 @@ pub mod rar3_crypto;
 pub mod rar3_ppmd;
 pub mod rar3_unpack;
 pub mod rar3_vm;
+pub mod rar3_writer;
 pub mod rar5;
 pub mod rar5_crypto;
 pub mod rar5_unpack;

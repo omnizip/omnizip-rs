@@ -6,6 +6,7 @@ use crate::reedsolomon;
 use crate::{file_id, slice_blocks, RecoverySet, TrackedFile};
 use omnizip_archive_core::ArchiveError;
 use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
 
 /// Create options.
 #[derive(Clone, Debug)]
@@ -181,6 +182,13 @@ pub fn create_files(
     options: &CreateOptions,
 ) -> Result<Vec<std::path::PathBuf>, ArchiveError> {
     let built = build(files, options)?;
+    if let Some(parent) = base_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ArchiveError::InvalidArchive(format!("par2: mkdir {}: {e}", parent.display()))
+            })?;
+        }
+    }
     let base = base_path.to_string_lossy();
     let index_path = format!("{base}.par2");
     let mut written = Vec::new();
@@ -267,7 +275,236 @@ impl SplitPackets for Vec<u8> {
     }
 }
 
-/// Verification outcome for one file.
+/// Load a recovery set from an index `.par2` (or any volume) plus
+/// sibling `.vol*.par2` files in the same directory.
+///
+/// # Errors
+///
+/// [`ArchiveError`] on packet/IO problems.
+pub fn load_path(par2_path: &Path) -> Result<RecoverySet, ArchiveError> {
+    let index_bytes = std::fs::read(par2_path).map_err(|e| {
+        ArchiveError::InvalidArchive(format!("par2: read {}: {e}", par2_path.display()))
+    })?;
+    let mut volumes: Vec<Vec<u8>> = vec![index_bytes];
+    let dir = par2_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = par2_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = file_name.strip_suffix(".par2").unwrap_or(&file_name);
+    let base = stem.split(".vol").next().unwrap_or(stem);
+    let index_name = format!("{base}.par2");
+    let mut siblings: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|cand| {
+                    cand != par2_path
+                        && cand.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                            n == index_name
+                                || (n.starts_with(&format!("{base}.vol")) && n.ends_with(".par2"))
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    siblings.sort();
+    for sibling in siblings {
+        let data = std::fs::read(&sibling).map_err(|e| {
+            ArchiveError::InvalidArchive(format!("par2: read {}: {e}", sibling.display()))
+        })?;
+        volumes.push(data);
+    }
+    let refs: Vec<&[u8]> = volumes.iter().map(Vec::as_slice).collect();
+    packet::assemble_volumes(&refs)
+}
+
+/// Per-file status from [`verify_path`].
+#[derive(Clone, Debug)]
+pub struct VerifiedFile {
+    pub name: String,
+    pub status: FileStatus,
+}
+
+/// Result of verifying a PAR2 set on disk.
+#[derive(Clone, Debug)]
+pub struct VerifyReport {
+    pub set: RecoverySet,
+    pub files: Vec<VerifiedFile>,
+    pub total_blocks: usize,
+    pub damaged_blocks: usize,
+    pub recovery_blocks: usize,
+    pub repairable: bool,
+}
+
+impl VerifyReport {
+    /// True when every file is present and intact.
+    #[must_use]
+    pub fn all_ok(&self) -> bool {
+        self.files.iter().all(|f| f.status == FileStatus::Ok)
+    }
+
+    /// File names in the order of the Main packet.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        self.files.iter().map(|f| f.name.clone()).collect()
+    }
+
+    /// Global data-block indexes of damaged/missing slices in the
+    /// recoverable files (Main-packet order, slice order within file).
+    #[must_use]
+    pub fn damaged_block_indices(&self) -> Vec<usize> {
+        let recoverable = recoverable_count(&self.set).min(self.set.files.len());
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for (idx, fv) in self.files.iter().enumerate().take(recoverable) {
+            let slices = self.set.files.get(idx).map_or(0, |f| f.slices.len());
+            match &fv.status {
+                FileStatus::Ok => {}
+                FileStatus::Missing => out.extend(offset..offset + slices),
+                FileStatus::Damaged(bad) => {
+                    out.extend(bad.iter().map(|i| offset + *i));
+                }
+            }
+            offset += slices;
+        }
+        out
+    }
+}
+
+fn data_dir(par2_path: &Path) -> &Path {
+    par2_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Verify all files referenced by a PAR2 index on disk (index +
+/// sibling volumes).
+///
+/// # Errors
+///
+/// [`ArchiveError`] on packet/IO problems.
+pub fn verify_path(par2_path: &Path) -> Result<VerifyReport, ArchiveError> {
+    let set = load_path(par2_path)?;
+    let dir = data_dir(par2_path);
+    let block_size = set.block_size as usize;
+    let mut files = Vec::with_capacity(set.files.len());
+    for f in &set.files {
+        let data = std::fs::read(dir.join(&f.name)).ok();
+        files.push(VerifiedFile {
+            name: f.name.clone(),
+            status: verify_file(f, data.as_deref(), block_size),
+        });
+    }
+    let recoverable = recoverable_count(&set);
+    let total_blocks: usize = set.files[..recoverable.min(set.files.len())]
+        .iter()
+        .map(|f| f.slices.len())
+        .sum();
+    let damaged_blocks: usize = files
+        .iter()
+        .take(recoverable)
+        .map(|vf| match &vf.status {
+            FileStatus::Ok => 0,
+            FileStatus::Missing => set
+                .files
+                .iter()
+                .find(|f| f.name == vf.name)
+                .map_or(0, |f| f.slices.len()),
+            FileStatus::Damaged(slices) => slices.len(),
+        })
+        .sum();
+    let recovery_blocks = set.recovery.len();
+    Ok(VerifyReport {
+        repairable: damaged_blocks <= recovery_blocks,
+        set,
+        files,
+        total_blocks,
+        damaged_blocks,
+        recovery_blocks,
+    })
+}
+
+/// Result of repairing a PAR2 set on disk.
+#[derive(Clone, Debug)]
+pub struct RepairReport {
+    pub recovered_files: Vec<String>,
+    pub recovered_blocks: usize,
+}
+
+/// Repair all damaged/missing files in a PAR2 set, writing recovered
+/// files to `output_dir` (or the PAR2 directory when `None`).
+///
+/// # Errors
+///
+/// [`ArchiveError`] when the damage exceeds the recovery budget or
+/// the files cannot be written.
+pub fn repair_path(
+    par2_path: &Path,
+    output_dir: Option<&Path>,
+) -> Result<RepairReport, ArchiveError> {
+    let set = load_path(par2_path)?;
+    let dir = data_dir(par2_path);
+    let out_dir = output_dir.unwrap_or(dir);
+    let block_size = set.block_size as usize;
+    let recoverable = recoverable_count(&set).min(set.files.len());
+    let mut current: Vec<Option<Vec<u8>>> = set
+        .files
+        .iter()
+        .map(|f| std::fs::read(dir.join(&f.name)).ok())
+        .collect();
+    let mut statuses: Vec<FileStatus> = set
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| verify_file(f, current[i].as_deref(), block_size))
+        .collect();
+    let mut recovered_files = Vec::new();
+    let mut recovered_blocks = 0usize;
+    for idx in 0..recoverable {
+        if statuses[idx] == FileStatus::Ok {
+            continue;
+        }
+        let f = &set.files[idx];
+        let missing = match &statuses[idx] {
+            FileStatus::Ok => 0,
+            FileStatus::Missing => f.slices.len(),
+            FileStatus::Damaged(slices) => slices.len(),
+        };
+        let others: Vec<(usize, Vec<u8>)> = current
+            .iter()
+            .enumerate()
+            .take(recoverable)
+            .filter(|(j, _)| *j != idx)
+            .filter_map(|(j, data)| data.as_ref().map(|d| (j, d.clone())))
+            .collect();
+        let data = current[idx].as_deref().unwrap_or(&[]);
+        let repaired = repair_file(&set, f, data, &others)?;
+        current[idx] = Some(repaired.clone());
+        statuses[idx] = FileStatus::Ok;
+        recovered_blocks += missing;
+        recovered_files.push(f.name.clone());
+        let out_path = out_dir.join(&f.name);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ArchiveError::InvalidArchive(format!("par2: mkdir {}: {e}", parent.display()))
+            })?;
+        }
+        std::fs::write(&out_path, &repaired).map_err(|e| {
+            ArchiveError::InvalidArchive(format!("par2: write {}: {e}", out_path.display()))
+        })?;
+    }
+    Ok(RepairReport {
+        recovered_files,
+        recovered_blocks,
+    })
+}
+
+/// Verification outcome for one file./// Verification outcome for one file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileStatus {
     Ok,
@@ -520,6 +757,56 @@ mod tests {
         let other = vec![(other_idx, files[1].1.clone())];
         let repaired = repair_file(&set, f, &damaged, &other).unwrap();
         assert_eq!(repaired, *payload);
+    }
+
+    #[test]
+    fn path_verify_and_repair_multi_file() {
+        let dir = std::env::temp_dir().join(format!("par2-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+        let b = b"second par2 file payload\n".repeat(120);
+        std::fs::write(dir.join("a.bin"), &a).unwrap();
+        std::fs::write(dir.join("b.bin"), &b).unwrap();
+        let opts = CreateOptions {
+            block_size: 1024,
+            recovery_count: 4,
+            set_id: [0; 16],
+        };
+        create_files(
+            &dir.join("backup"),
+            &[("a.bin".into(), a.clone()), ("b.bin".into(), b.clone())],
+            &opts,
+        )
+        .unwrap();
+        let par2 = dir.join("backup.par2");
+        let report = verify_path(&par2).unwrap();
+        assert!(report.all_ok());
+        assert_eq!(report.recovery_blocks, 4);
+
+        std::fs::remove_file(dir.join("a.bin")).unwrap();
+        let mut damaged_b = b.clone();
+        damaged_b[0] ^= 0xFF;
+        std::fs::write(dir.join("b.bin"), &damaged_b).unwrap();
+        let report = verify_path(&par2).unwrap();
+        assert!(!report.all_ok());
+        assert!(report.repairable);
+        assert!(report
+            .files
+            .iter()
+            .any(|f| f.name == "a.bin" && f.status == FileStatus::Missing));
+        assert!(report
+            .files
+            .iter()
+            .any(|f| f.name == "b.bin" && matches!(f.status, FileStatus::Damaged(_))));
+
+        let repaired = repair_path(&par2, None).unwrap();
+        assert!(repaired.recovered_files.contains(&"a.bin".to_string()));
+        assert!(repaired.recovered_files.contains(&"b.bin".to_string()));
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), a);
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b);
+        assert!(verify_path(&par2).unwrap().all_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
