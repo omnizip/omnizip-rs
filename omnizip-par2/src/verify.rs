@@ -46,6 +46,11 @@ fn hash16k(data: &[u8]) -> [u8; 16] {
     omnizip_crypto::md5(&data[..data.len().min(16_384)])
 }
 
+/// Standard Creator packet body (`Omnizip <version>`).
+fn creator_body() -> Vec<u8> {
+    format!("Omnizip {}", env!("CARGO_PKG_VERSION")).into_bytes()
+}
+
 /// A created recovery set: the serialized packet stream plus the
 /// metadata used to produce it.
 struct BuiltSet {
@@ -128,6 +133,11 @@ fn build(files: &[(String, Vec<u8>)], options: &CreateOptions) -> Result<BuiltSe
             &packet::ifsc_body(&f.file_id, &f.slices),
         ));
     }
+    out.extend_from_slice(&packet::write_packet(
+        &set_id,
+        crate::packet_type::CREATOR,
+        &creator_body(),
+    ));
     let bases = reedsolomon::bases(all_blocks.len());
     for e in 0..options.recovery_count {
         let row: Vec<u16> = bases
@@ -193,28 +203,35 @@ pub fn create_files(
     let index_path = format!("{base}.par2");
     let mut written = Vec::new();
 
-    // Index: main + file descriptions + IFSC packets.
-    let mut index = Vec::new();
-    index.extend_from_slice(&packet::write_packet(
+    // Critical packets: main + file descriptions + IFSC + creator.
+    // par2cmdline repeats these in every recovery volume so the set
+    // remains identifiable even if the index file is lost.
+    let mut critical = Vec::new();
+    critical.extend_from_slice(&packet::write_packet(
         &built.set_id,
         crate::packet_type::MAIN,
         &built.main_body,
     ));
     for f in &built.files {
-        index.extend_from_slice(&packet::write_packet(
+        critical.extend_from_slice(&packet::write_packet(
             &built.set_id,
             crate::packet_type::FILE_DESCRIPTION,
             &packet::file_description_body(&f.file_id, &f.hash_full, &f.hash16k, f.length, &f.name),
         ));
     }
     for f in &built.files {
-        index.extend_from_slice(&packet::write_packet(
+        critical.extend_from_slice(&packet::write_packet(
             &built.set_id,
             crate::packet_type::IFSC,
             &packet::ifsc_body(&f.file_id, &f.slices),
         ));
     }
-    std::fs::write(&index_path, &index)
+    critical.extend_from_slice(&packet::write_packet(
+        &built.set_id,
+        crate::packet_type::CREATOR,
+        &creator_body(),
+    ));
+    std::fs::write(&index_path, &critical)
         .map_err(|e| ArchiveError::InvalidArchive(format!("par2: write {index_path}: {e}")))?;
     written.push(std::path::PathBuf::from(index_path));
 
@@ -237,12 +254,7 @@ pub fn create_files(
     while current < recovery_packets.len() {
         let count = (1usize << number).min(recovery_packets.len() - current);
         let path = format!("{base}.vol{current:02}+{count:02}.par2");
-        let mut vol = Vec::new();
-        vol.extend_from_slice(&packet::write_packet(
-            &built.set_id,
-            crate::packet_type::MAIN,
-            &built.main_body,
-        ));
+        let mut vol = critical.clone();
         for p in &recovery_packets[current..current + count] {
             vol.extend_from_slice(p);
         }
