@@ -94,7 +94,7 @@ fn decode_stream(input: &[u8]) -> Result<(Vec<u8>, usize), LzmaError> {
     let check_type = stream_flags & 0x0F;
     if !matches!(check_type, 0 | 1 | 4 | 0x0A) {
         return Err(LzmaError::Corrupt {
-            reason: format!("XZ check type {check_type:#04X} is reserved"),
+            reason: format!("unsupported XZ check type {check_type:#04X} (reserved)"),
         });
     }
     let check_size = check_size_bytes(check_type);
@@ -408,14 +408,14 @@ fn decode_block(
     }
     if !saw_lzma2 {
         return Err(LzmaError::Corrupt {
-            reason: "XZ block chain does not end in the LZMA2 filter".into(),
+            reason: "unsupported XZ filter chain: does not end in the LZMA2 filter".into(),
         });
     }
 
     // Header padding (up to the CRC) must be zero.
     if input[header_end..header_size - 4].iter().any(|&b| b != 0) {
         return Err(LzmaError::Corrupt {
-            reason: "XZ block-header padding is non-zero".into(),
+            reason: "XZ block-header padding is non-zero (unsupported)".into(),
         });
     }
 
