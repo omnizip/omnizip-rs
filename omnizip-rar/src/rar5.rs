@@ -908,11 +908,13 @@ impl Rar5Writer {
         // carry their data; directories have empty bodies.
         let dir_names: Vec<String> = self.dirs.keys().cloned().collect();
         for name in &dir_names {
-            let body = file_header_body(name, &[], true, options);
+            let mode = 0o040_000 | (self.dirs[name].mode & 0o7777);
+            let body = file_header_body(name, &[], true, options, mode);
             write_block(&mut out, rar5_block::FILE, 0, body, &[]);
         }
         for (name, entry) in &self.files {
-            let body = file_header_body(name, &entry.1, false, options);
+            let mode = 0o100_000 | (entry.0.mode & 0o7777);
+            let body = file_header_body(name, &entry.1, false, options, mode);
             write_block(
                 &mut out,
                 rar5_block::FILE,
@@ -935,7 +937,13 @@ impl Default for Rar5Writer {
     }
 }
 
-fn file_header_body(name: &str, data: &[u8], is_dir: bool, options: &WriteOptions) -> Vec<u8> {
+fn file_header_body(
+    name: &str,
+    data: &[u8],
+    is_dir: bool,
+    options: &WriteOptions,
+    mode: u32,
+) -> Vec<u8> {
     let mut b = Vec::new();
     let mut file_flags = rar5_file_flags::TIME_PRESENT | rar5_file_flags::CRC32_PRESENT;
     if is_dir {
@@ -943,9 +951,8 @@ fn file_header_body(name: &str, data: &[u8], is_dir: bool, options: &WriteOption
     }
     write_vint(&mut b, file_flags);
     write_vint(&mut b, data.len() as u64);
-    // Unix attributes: regular file 0o100644 / dir 0o040755.
-    let attr: u64 = if is_dir { 0o040_755 } else { 0o100_644 };
-    write_vint(&mut b, attr);
+    // Unix attributes carry the full file mode (type + permissions).
+    write_vint(&mut b, u64::from(mode));
 
     // mtime: 4-byte Unix seconds (per spec, flag 0x0002).
     b.extend_from_slice(&(options.mtime as u32).to_le_bytes());

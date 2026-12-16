@@ -16,6 +16,8 @@ pub(crate) struct RawHeader {
     pub mtime: u64,
     pub typeflag: u8,
     pub linkname: String,
+    pub uname: String,
+    pub gname: String,
     pub prefix: String,
 }
 
@@ -87,10 +89,14 @@ pub(crate) fn parse(
     let typeflag = header_data[156];
     let linkname = extract_string(header_data, 157, 100);
     let magic = extract_string(header_data, 257, 6);
-    let prefix = if magic.starts_with("ustar") {
-        extract_string(header_data, 345, 155)
+    let (uname, gname, prefix) = if magic.starts_with("ustar") {
+        (
+            extract_string(header_data, 265, 32),
+            extract_string(header_data, 297, 32),
+            extract_string(header_data, 345, 155),
+        )
     } else {
-        String::new()
+        (String::new(), String::new(), String::new())
     };
 
     let stored = extract_octal(header_data, 148, 8) as u32;
@@ -110,6 +116,8 @@ pub(crate) fn parse(
         mtime,
         typeflag,
         linkname,
+        uname,
+        gname,
         prefix,
     }))
 }
@@ -140,8 +148,8 @@ pub(crate) fn to_entry(raw: &RawHeader) -> ArchiveEntry {
         kind,
         uid: Some(raw.uid),
         gid: Some(raw.gid),
-        uname: String::new(),
-        gname: String::new(),
+        uname: raw.uname.clone(),
+        gname: raw.gname.clone(),
         method: None,
     }
 }
@@ -162,6 +170,7 @@ pub(crate) fn write_octal(header: &mut [u8], value: u64, offset: usize, size: us
 
 /// Build a 512-byte ustar header for one entry.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build(
     name: &str,
     mode: u32,
@@ -171,6 +180,8 @@ pub(crate) fn build(
     mtime: u64,
     typeflag: u8,
     linkname: &str,
+    uname: &str,
+    gname: &str,
 ) -> [u8; HEADER_SIZE] {
     let mut header = [0u8; HEADER_SIZE];
 
@@ -192,8 +203,8 @@ pub(crate) fn build(
     write_string(&mut header, linkname, 157, 100);
     header[257..263].copy_from_slice(USTAR_MAGIC);
     header[263..265].copy_from_slice(USTAR_VERSION);
-    write_string(&mut header, "root", 265, 32);
-    write_string(&mut header, "root", 297, 32);
+    write_string(&mut header, uname, 265, 32);
+    write_string(&mut header, gname, 297, 32);
     write_octal(&mut header, 0, 329, 8);
     write_octal(&mut header, 0, 337, 8);
     write_string(&mut header, &prefix, 345, 155);
@@ -267,9 +278,13 @@ mod tests {
             1_700_000_000,
             TYPE_REGULAR,
             "",
+            "alice",
+            "staff",
         );
         let raw = parse(&h).unwrap().unwrap();
         assert_eq!(raw.name, "dir/file.txt");
+        assert_eq!(raw.uname, "alice");
+        assert_eq!(raw.gname, "staff");
         assert_eq!(raw.mode, 0o644);
         assert_eq!(raw.size, 12);
         assert_eq!(raw.mtime, 1_700_000_000);
@@ -278,7 +293,7 @@ mod tests {
 
     #[test]
     fn checksum_mismatch_rejected() {
-        let mut h = build("f", 0o644, 0, 0, 0, 0, TYPE_REGULAR, "");
+        let mut h = build("f", 0o644, 0, 0, 0, 0, TYPE_REGULAR, "", "", "");
         h[0] = b'X';
         assert!(parse(&h).is_err());
     }
@@ -291,7 +306,7 @@ mod tests {
     #[test]
     fn prefix_split() {
         let long = format!("{}/{}", "a".repeat(100), "f".repeat(50));
-        let h = build(&long, 0o644, 0, 0, 0, 0, TYPE_REGULAR, "");
+        let h = build(&long, 0o644, 0, 0, 0, 0, TYPE_REGULAR, "", "", "");
         let raw = parse(&h).unwrap().unwrap();
         assert_eq!(to_entry(&raw).name, long);
     }
