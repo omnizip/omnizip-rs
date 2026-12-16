@@ -90,7 +90,11 @@ pub fn compress_with_budget(
         return Ok(out);
     }
 
-    let mut model = PpmModel::with_memory_budget(usize::from(max_order), memory_budget_bytes);
+    let mut model = PpmModel::with_memory_budget_for_input(
+        usize::from(max_order),
+        memory_budget_bytes,
+        input.len(),
+    );
     {
         let mut enc = ArithEncoder::new();
         for &b in input {
@@ -150,7 +154,8 @@ pub fn decompress_with_budget(
     }
 
     let bitstream = &compressed[10..];
-    let mut model = PpmModel::with_memory_budget(usize::from(max_order), memory_budget_bytes);
+    let mut model =
+        PpmModel::with_memory_budget_for_input(usize::from(max_order), memory_budget_bytes, size);
     let mut dec = ArithDecoder::new(bitstream);
     for _ in 0..size {
         out.push(model.decode_byte(&mut dec));
@@ -481,5 +486,22 @@ mod tests {
         let compressed = compress(&input, 4).expect("compress");
         let out = decompress(&compressed, input.len()).expect("decompress");
         assert_eq!(out, input);
+    }
+
+    #[test]
+    fn compress_with_budget_scales_the_arena_to_the_input() {
+        // An n-byte input creates at most 2 + n*order nodes, so a large
+        // budget must not allocate more arena than the input can use.
+        let input: Vec<u8> = TEXT.bytes().cycle().take(64 * 1024).collect();
+        let big = compress_with_budget(&input, 8, 256 * 1024 * 1024).expect("compress");
+        let default = compress(&input, 8).expect("compress");
+        assert_eq!(big, default);
+        assert_eq!(decompress(&big, input.len()).expect("decompress"), input);
+
+        // utilisation = next_free(2) / max_nodes: the arena is the
+        // input-scale bound, not the 256 MB budget's node count.
+        let capped = PpmModel::with_memory_budget_for_input(8, 256 * 1024 * 1024, 1024);
+        let expected_cap = 2 + 1024 * 8;
+        assert!((capped.utilisation() - 2.0 / expected_cap as f64).abs() < 1e-12);
     }
 }
