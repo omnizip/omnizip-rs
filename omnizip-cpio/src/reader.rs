@@ -1,6 +1,6 @@
 //! CPIO reader — port of `omnizip/formats/cpio/reader.rb`: scan
-//! records, parse each header, collect bodies. CRC variant verifies
-//! each entry's CRC32 trailer. Supports newc and CRC.
+//! records, parse each header, collect bodies. Supports newc and CRC
+//! (the CRC variant stores each entry's CRC32 in the header check field).
 #![forbid(unsafe_code)]
 
 use crate::parse_crc;
@@ -140,22 +140,8 @@ impl CpioReader {
                 .ok_or_else(|| ArchiveError::InvalidArchive("body overflow".into()))?;
 
             if name == "TRAILER!!!" {
-                cursor = padded_hdr;
-                continue;
+                break;
             }
-
-            let is_crc = magic == MAGIC_CRC;
-            let crc_stored = if is_crc && filesize > 0 {
-                let pos = body_start + filesize + body_pad;
-                u32::from_be_bytes(
-                    data.get(pos..pos + 4)
-                        .ok_or_else(|| ArchiveError::InvalidArchive("crc truncated".into()))?
-                        .try_into()
-                        .expect("4"),
-                )
-            } else {
-                0
-            };
 
             // Field type comes from mode's file-type bits; newc uses
             // S_IFMT in the mode field.
@@ -179,11 +165,7 @@ impl CpioReader {
             });
             spans.push((body_start, filesize));
             let _ = check;
-            let _ = crc_stored;
-
-            // Advance past the optional CRC trailer (4 bytes) on the
-            // CRC variant.
-            cursor = body_end + if is_crc && filesize > 0 { 4 } else { 0 };
+            cursor = body_end;
         }
         Ok(Self {
             data: data.to_vec(),

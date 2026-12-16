@@ -11,6 +11,7 @@ use omnizip_archive_core::{ArchiveError, ArchiveWriter, EntryKind, NewEntry, Wri
 pub struct CpioWriter {
     out: Vec<u8>,
     format: CpioFormat,
+    next_ino: u32,
     finished: bool,
 }
 
@@ -20,6 +21,7 @@ impl CpioWriter {
         Self {
             out: Vec::new(),
             format: CpioFormat::Newc,
+            next_ino: 1,
             finished: false,
         }
     }
@@ -49,7 +51,8 @@ impl ArchiveWriter for CpioWriter {
         data: &[u8],
         options: &WriteOptions,
     ) -> Result<(), ArchiveError> {
-        self.write_entry(entry, 0o100_644, data, options)
+        let mode = 0o100_000 | (entry.mode & 0o7777);
+        self.write_entry(entry, mode, data, options)
     }
 
     fn add_directory(
@@ -57,7 +60,8 @@ impl ArchiveWriter for CpioWriter {
         entry: &NewEntry,
         options: &WriteOptions,
     ) -> Result<(), ArchiveError> {
-        self.write_entry(entry, 0o040_755, &[], options)
+        let mode = 0o040_000 | (entry.mode & 0o7777);
+        self.write_entry(entry, mode, &[], options)
     }
 
     fn add_symlink(
@@ -80,29 +84,9 @@ impl ArchiveWriter for CpioWriter {
         if self.finished {
             return Ok(());
         }
-        // TRAILER!!! entry with a synthesized NewEntry; the writer
-        // supplies options to itself via a sentinel (deterministic).
-        let opts = WriteOptions::deterministic();
-        let trailer = NewEntry {
-            name: "TRAILER!!!".into(),
-            kind: EntryKind::Regular,
-            mode: 0,
-            mtime: opts.mtime,
-            uid: 0,
-            gid: 0,
-            uname: String::new(),
-            gname: String::new(),
-        };
-        self.write_entry(&trailer, 0, &[], &opts)?;
-
-        // Trailer header padded to HEADER_SIZE (newc fixed width).
-        let mut h = vec![0u8; HEADER_SIZE];
-        h[0..6].copy_from_slice(if self.format == CpioFormat::Crc {
-            MAGIC_CRC
-        } else {
-            MAGIC_NEWC
-        });
-        self.out.extend_from_slice(&h);
+        // TRAILER!!! record: zero mode, inode, ownership and mtime
+        // (Ruby `write_trailer`).
+        self.write_record("TRAILER!!!", 0, 0, 0, 0, 0, 0, &[]);
         self.finished = true;
         Ok(())
     }
@@ -121,13 +105,40 @@ impl CpioWriter {
         } else {
             options.mtime
         };
-        let filesize = data.len() as u64;
-        let name_bytes = entry.name.as_bytes();
-        let mode_with_type = match entry.kind {
-            EntryKind::Directory => mode | 0o040_000,
-            EntryKind::Symlink(_) => mode | 0o120_000,
-            _ => mode | 0o100_000,
+        let checksum = if self.format == CpioFormat::Crc {
+            omnizip_archive_core::crc32(data)
+        } else {
+            0
         };
+        let ino = self.next_ino;
+        self.next_ino = self.next_ino.saturating_add(1);
+        self.write_record(
+            &entry.name,
+            mode,
+            ino,
+            entry.uid,
+            entry.gid,
+            mtime,
+            checksum,
+            data,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_record(
+        &mut self,
+        name: &str,
+        mode: u32,
+        ino: u32,
+        uid: u32,
+        gid: u32,
+        mtime: u64,
+        checksum: u32,
+        data: &[u8],
+    ) {
+        let filesize = data.len() as u64;
+        let name_bytes = name.as_bytes();
 
         let mut h = vec![0u8; HEADER_SIZE];
         let magic = if self.format == CpioFormat::Crc {
@@ -136,27 +147,19 @@ impl CpioWriter {
             MAGIC_NEWC
         };
         h[0..6].copy_from_slice(magic);
-        h[6..14].copy_from_slice(&encode_hex(0, 8)); // ino
-        h[14..22].copy_from_slice(&encode_hex(u64::from(mode_with_type), 8));
-        h[22..30].copy_from_slice(&encode_hex(u64::from(entry.uid), 8));
-        h[30..38].copy_from_slice(&encode_hex(u64::from(entry.gid), 8));
+        h[6..14].copy_from_slice(&encode_hex(u64::from(ino), 8));
+        h[14..22].copy_from_slice(&encode_hex(u64::from(mode), 8));
+        h[22..30].copy_from_slice(&encode_hex(u64::from(uid), 8));
+        h[30..38].copy_from_slice(&encode_hex(u64::from(gid), 8));
         h[38..46].copy_from_slice(&encode_hex(1, 8)); // nlink
         h[46..54].copy_from_slice(&encode_hex(mtime, 8));
         h[54..62].copy_from_slice(&encode_hex(filesize, 8));
-        let p = 62;
-        // major, minor — offset by NAME size first (per newc spec).
-        // CPIO names are variable-width: 8-byte mtime + ... up to here,
-        // then namesize offset is at the current `p`. We fill field-by-field.
-        // The exact field order is documented in the newc spec; the Ruby
-        // implementation follows it. Recreate:
         h[62..70].copy_from_slice(&encode_hex(0, 8)); // devmajor (reserved)
         h[70..78].copy_from_slice(&encode_hex(0, 8)); // devminor (reserved)
         h[78..86].copy_from_slice(&encode_hex(0, 8)); // rdevmajor
         h[86..94].copy_from_slice(&encode_hex(0, 8)); // rdevminor
         h[94..102].copy_from_slice(&encode_hex(name_bytes.len() as u64 + 1, 8));
-        h[102..110].copy_from_slice(&encode_hex(0, 8)); // check (CRC mode)
-        h[6..14].copy_from_slice(&encode_hex(u64::from(self.entries()) + 1, 8));
-        let _ = p;
+        h[102..110].copy_from_slice(&encode_hex(u64::from(checksum), 8));
 
         self.out.extend_from_slice(&h);
         self.out.extend_from_slice(name_bytes);
@@ -172,20 +175,6 @@ impl CpioWriter {
             self.out
                 .extend(std::iter::repeat(0u8).take(pad4(data.len())));
         }
-
-        if self.format == CpioFormat::Crc && !data.is_empty() {
-            let crc = omnizip_archive_core::crc32(data);
-            self.out.extend_from_slice(&crc.to_be_bytes());
-        }
-        Ok(())
-    }
-}
-
-impl CpioWriter {
-    fn entries(&self) -> u32 {
-        // Approximate index for the ino field — the writer is consumed
-        // monotonically so self.out length / HEADER_SIZE is fine.
-        (self.out.len() as u32) / HEADER_SIZE as u32
     }
 }
 
@@ -208,5 +197,41 @@ mod tests {
         let bytes = w.finish_bytes().unwrap();
         assert!(bytes.starts_with(b"070701"));
         assert!(bytes.ends_with(b"\0\0\0\0"));
+    }
+
+    #[test]
+    fn crc_variant_writes_the_header_check_field() {
+        let opts = WriteOptions::deterministic().with_mtime(1_700_000_000);
+        let mut w = CpioWriter::new().with_format(CpioFormat::Crc);
+        w.add_file(&NewEntry::file("a.txt", &opts), b"hello\n", &opts)
+            .unwrap();
+        let bytes = w.finish_bytes().unwrap();
+
+        assert!(bytes.starts_with(b"070702"));
+        let field = |off: usize, width: usize| {
+            std::str::from_utf8(&bytes[off..off + width])
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(field(6, 8), "00000001"); // ino
+        assert_eq!(field(14, 8), "000081a4"); // mode 0100644
+        let crc = omnizip_archive_core::crc32(b"hello\n");
+        assert_eq!(field(102, 8), format!("{crc:08x}"));
+
+        // Entry record = 110 header + 6 name + 6 data + 2 pad = 124 bytes;
+        // the trailer is the next record (zero mode/ino) and nothing follows.
+        assert_eq!(bytes.len(), 124 + 124);
+        assert_eq!(&bytes[124..124 + 6], b"070702");
+        assert_eq!(field(124 + 6, 8), "00000000"); // trailer ino
+        assert_eq!(field(124 + 14, 8), "00000000"); // trailer mode
+
+        let mut reader = crate::CpioReader::from_bytes(&bytes).expect("parse");
+        let entries = omnizip_archive_core::ArchiveReader::entries(&mut reader).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "a.txt");
+        assert_eq!(
+            omnizip_archive_core::ArchiveReader::read_entry(&mut reader, 0).unwrap(),
+            b"hello\n"
+        );
     }
 }
