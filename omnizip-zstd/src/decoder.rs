@@ -94,11 +94,7 @@ impl ZstdDecoder {
         self.decode_stream_frames(input, prefix)
     }
 
-    fn decode_stream_frames(
-        &mut self,
-        input: &[u8],
-        prefix: &[u8],
-    ) -> Result<Vec<u8>, ZstdError> {
+    fn decode_stream_frames(&mut self, input: &[u8], prefix: &[u8]) -> Result<Vec<u8>, ZstdError> {
         let mut output = Vec::new();
         let mut remaining = input;
 
