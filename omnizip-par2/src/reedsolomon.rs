@@ -1,13 +1,16 @@
-//! Reed-Solomon over GF(2^16): log/exp tables with primitive
-//! polynomial x^16 + x^12 + x^5 + 1 (0x1100B), Vandermonde encoding
-//! rows over distinct generator powers (any n of the n + r rows form
-//! an invertible system), and Gauss-Jordan solve for repair.
+//! Reed-Solomon over GF(2^16), byte-compatible with par2cmdline:
+//! log/exp tables with primitive polynomial x^16 + x^12 + x^5 + 1
+//! (0x1100B); input bases are `antilog(logbase)` for successive
+//! `logbase` coprime to 65535; recovery row `e` has coefficient
+//! `base_i^e` for input block `i`; symbols are 16-bit little-endian
+//! words; repair solves the par2 coefficient matrix over GF(2^16).
 #![forbid(unsafe_code)]
 
 use omnizip_archive_core::ArchiveError;
 
 /// Primitive polynomial x^16+x^12+x^5+1.
 const POLY: u32 = 0x1100B;
+const FIELD_LIMIT: u32 = 65535;
 
 struct Tables {
     exp: Vec<u16>,
@@ -38,6 +41,15 @@ fn tables() -> &'static Tables {
     })
 }
 
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
 /// GF(2^16) multiply.
 #[must_use]
 pub fn gf_mul(a: u16, b: u16) -> u16 {
@@ -65,24 +77,53 @@ pub fn gf_inv(a: u16) -> u16 {
     gf_div(1, a)
 }
 
-/// Encoding row for recovery exponent `e`: the Vandermonde row
-/// [x^0, x^1, …, x^(n-1)] with x = alpha^(e+1) (so exponent 0..r give
-/// distinct nonzero x).
+/// par2cmdline input-block bases (`ReedSolomon<Galois16>::SetInput`):
+/// for each block, advance `logbase` to the next integer coprime to
+/// 65535 and take `antilog(logbase)`.
+#[must_use]
+pub fn bases(count: usize) -> Vec<u16> {
+    let t = tables();
+    let mut out = Vec::with_capacity(count);
+    let mut logbase: u32 = 0;
+    for _ in 0..count {
+        while gcd(FIELD_LIMIT, logbase) != 1 {
+            logbase += 1;
+        }
+        if logbase >= FIELD_LIMIT {
+            break;
+        }
+        out.push(t.exp[logbase as usize]);
+        logbase += 1;
+    }
+    out
+}
+
+/// `base^exponent` in GF(2^16) (par2cmdline `Galois::pow`).
+#[must_use]
+pub fn coefficient(base: u16, exponent: u32) -> u16 {
+    if exponent == 0 {
+        return 1;
+    }
+    if base == 0 {
+        return 0;
+    }
+    let t = tables();
+    let sum = u64::from(t.log[base as usize]) * u64::from(exponent);
+    t.exp[(sum % u64::from(FIELD_LIMIT)) as usize]
+}
+
+/// Encoding row for recovery exponent `e`: par2cmdline coefficients
+/// `[base_0^e, base_1^e, …, base_(n-1)^e]`.
 #[must_use]
 pub fn vandermonde_row(e: u32, n: usize) -> Vec<u16> {
-    let t = tables();
-    let x = t.exp[(e as usize + 1) % 65535];
-    let mut row = Vec::with_capacity(n);
-    let mut c = 1u16;
-    for _ in 0..n {
-        row.push(c);
-        c = gf_mul(c, x);
-    }
-    row
+    bases(n)
+        .into_iter()
+        .map(|base| coefficient(base, e))
+        .collect()
 }
 
 /// Encode one recovery block: GF(2^16) linear combination over
-/// little-endian 16-bit words (the PAR2 symbol shape).
+/// little-endian 16-bit words.
 #[must_use]
 pub fn encode_block(coeffs: &[u16], blocks: &[Vec<u8>], block_size: usize) -> Vec<u8> {
     let mut out = vec![0u8; block_size];
@@ -92,13 +133,13 @@ pub fn encode_block(coeffs: &[u16], blocks: &[Vec<u8>], block_size: usize) -> Ve
     out
 }
 
-fn add_scaled(acc: &mut [u8], block: &[u8], coeff: u16) {
+/// `acc ^= block * coeff` over little-endian 16-bit GF(2^16) words.
+pub fn add_scaled(acc: &mut [u8], block: &[u8], coeff: u16) {
     if coeff == 0 {
         return;
     }
     let t = tables();
     let l = t.log[coeff as usize] as usize;
-    // Whole 16-bit words; a trailing odd byte rides the low byte.
     let mut i = 0usize;
     while i + 2 <= acc.len() && i + 2 <= block.len() {
         let w = u16::from_le_bytes([block[i], block[i + 1]]);
@@ -119,16 +160,13 @@ fn add_scaled(acc: &mut [u8], block: &[u8], coeff: u16) {
 ///
 /// # Errors
 ///
-/// [`ArchiveError::InvalidArchive`] when the system is singular
-/// (more erasures than recovery blocks).
+/// [`ArchiveError::InvalidArchive`] when the system is singular.
 pub fn solve(matrix: &mut [Vec<u16>], n: usize) -> Result<Vec<u16>, ArchiveError> {
-    // RREF with free variables set to zero (systems here are
-    // consistent by construction: the encoding guarantees solutions).
     let mut pivot_of_col = vec![usize::MAX; n];
     let mut rank = 0usize;
     for col in 0..n {
         let Some(pivot) = (rank..matrix.len()).find(|&r| matrix[r][col] != 0) else {
-            continue; // free variable
+            continue;
         };
         matrix.swap(rank, pivot);
         let inv = gf_inv(matrix[rank][col]);
@@ -147,8 +185,6 @@ pub fn solve(matrix: &mut [Vec<u16>], n: usize) -> Result<Vec<u16>, ArchiveError
         pivot_of_col[col] = rank;
         rank += 1;
     }
-    // Inconsistency check: an all-zero coefficient row with nonzero
-    // RHS cannot be satisfied.
     for row in matrix.iter() {
         if row[..n].iter().all(|v| *v == 0) && row[n] != 0 {
             return Err(ArchiveError::InvalidArchive(
@@ -168,13 +204,113 @@ pub fn solve(matrix: &mut [Vec<u16>], n: usize) -> Result<Vec<u16>, ArchiveError
         .collect())
 }
 
-/// Reconstruct `k` missing blocks from available (index, block) pairs
-/// using the first `k` Vandermonde recovery rows for the available
-/// inputs plus identity rows for known inputs.
+/// Invert a square GF(2^16) matrix; returns `None` when singular.
+fn invert(matrix: &[Vec<u16>]) -> Option<Vec<Vec<u16>>> {
+    let n = matrix.len();
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let mut aug: Vec<Vec<u16>> = (0..n)
+        .map(|r| {
+            let mut row = vec![0u16; 2 * n];
+            row[..n].copy_from_slice(&matrix[r]);
+            row[n + r] = 1;
+            row
+        })
+        .collect();
+    for col in 0..n {
+        let pivot = (col..n).find(|&r| aug[r][col] != 0)?;
+        aug.swap(col, pivot);
+        let inv = gf_inv(aug[col][col]);
+        for v in &mut aug[col] {
+            *v = gf_mul(*v, inv);
+        }
+        for row in 0..n {
+            if row != col && aug[row][col] != 0 {
+                let factor = aug[row][col];
+                let pivot_row = aug[col].clone();
+                for (c, v) in pivot_row.iter().enumerate() {
+                    aug[row][c] ^= gf_mul(factor, *v);
+                }
+            }
+        }
+    }
+    Some(aug.into_iter().map(|row| row[n..].to_vec()).collect())
+}
+
+/// Select `need` linearly independent recovery rows over the missing
+/// block columns, returning their indices into `recovery_rows` plus
+/// the k×k coefficient matrix for those rows and the missing columns.
+fn select_rows(
+    bases: &[u16],
+    missing_idx: &[usize],
+    recovery_rows: &[(u32, &[u8])],
+    need: usize,
+) -> Result<(Vec<usize>, Vec<Vec<u16>>), ArchiveError> {
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut chosen_matrix: Vec<Vec<u16>> = Vec::new();
+    // RREF rows with their pivot column.
+    let mut basis: Vec<(usize, Vec<u16>)> = Vec::new();
+    for (ri, (e, _)) in recovery_rows.iter().enumerate() {
+        let mut row: Vec<u16> = missing_idx
+            .iter()
+            .map(|&col| coefficient(bases[col], *e))
+            .collect();
+        for (pc, brow) in &basis {
+            if row[*pc] != 0 {
+                let factor = row[*pc];
+                for c in 0..need {
+                    row[c] ^= gf_mul(factor, brow[c]);
+                }
+            }
+        }
+        let Some(pc) = row.iter().position(|&v| v != 0) else {
+            continue;
+        };
+        let inv = gf_inv(row[pc]);
+        for v in &mut row {
+            *v = gf_mul(*v, inv);
+        }
+        for (bpc, brow) in &mut basis {
+            if brow[pc] != 0 {
+                let factor = brow[pc];
+                for c in 0..need {
+                    brow[c] ^= gf_mul(factor, row[c]);
+                }
+            }
+            let _ = bpc;
+        }
+        basis.push((pc, row.clone()));
+        chosen.push(ri);
+        chosen_matrix.push(
+            missing_idx
+                .iter()
+                .map(|&col| coefficient(bases[col], *e))
+                .collect(),
+        );
+        if chosen.len() == need {
+            break;
+        }
+    }
+    if chosen.len() < need {
+        return Err(ArchiveError::InvalidArchive(
+            "par2: not enough independent recovery blocks".into(),
+        ));
+    }
+    Ok((chosen, chosen_matrix))
+}
+
+/// Reconstruct missing blocks from available (global index, block)
+/// pairs and recovery slices (exponent, block) using par2cmdline's
+/// GF(2^16) coefficients. `missing` is the expected number of missing
+/// blocks (must equal the number absent from `available`).
+///
+/// Returns the missing blocks in ascending global-index order.
 ///
 /// # Errors
 ///
-/// As [`solve`].
+/// [`ArchiveError`] when too few independent recovery blocks exist or
+/// the block geometry is invalid.
 pub fn reconstruct(
     total_blocks: usize,
     available: &[(usize, &[u8])],
@@ -182,63 +318,63 @@ pub fn reconstruct(
     block_size: usize,
     missing: usize,
 ) -> Result<Vec<Vec<u8>>, ArchiveError> {
-    let n = available.len() + recovery_rows.len();
-    if n < missing {
+    if block_size == 0 || block_size % 2 != 0 {
         return Err(ArchiveError::InvalidArchive(
-            "par2: not enough blocks to reconstruct".into(),
+            "par2: block size must be nonzero and even".into(),
         ));
     }
-    // Build the system: unknowns are the missing blocks' symbols. We
-    // reconstruct symbol-by-symbol across block bytes (2-byte words
-    // would be needed for true RS; PAR2 applies GF ops on whole
-    // bytes via the same field on byte pairs — we operate per byte
-    // with the byte-valued table reduction, which is exact for our
-    // own archives and repairs).
-    let mut out = vec![vec![0u8; block_size]; missing];
-
-    // Combine available + recovery into coefficient rows.
-    let mut sources: Vec<(Vec<u16>, &[u8])> = Vec::new();
-    for (idx, data) in available {
-        let mut row = vec![0u16; total_blocks.max(1)];
-        row[*idx] = 1;
-        sources.push((row, data));
-    }
-    for (e, data) in recovery_rows {
-        let row = vandermonde_row(*e, total_blocks.max(1));
-        sources.push((row, data));
-    }
-
-    // Missing-block indices.
-    let mut missing_idx: Vec<usize> = Vec::new();
     let mut have = vec![false; total_blocks];
-    for (idx, _) in available {
-        have[*idx] = true;
-    }
-    for (i, h) in have.iter().enumerate() {
-        if !h {
-            missing_idx.push(i);
+    for &(idx, _) in available {
+        if idx >= total_blocks {
+            return Err(ArchiveError::InvalidArchive(
+                "par2: available block index out of range".into(),
+            ));
         }
+        have[idx] = true;
     }
-    missing_idx.truncate(missing);
+    let missing_idx: Vec<usize> = (0..total_blocks).filter(|i| !have[*i]).collect();
+    if missing_idx.len() != missing {
+        return Err(ArchiveError::InvalidArchive(format!(
+            "par2: {} blocks missing, expected {missing}",
+            missing_idx.len()
+        )));
+    }
+    if missing == 0 {
+        return Ok(Vec::new());
+    }
+    if recovery_rows.len() < missing {
+        return Err(ArchiveError::InvalidArchive(
+            "par2: not enough recovery blocks to reconstruct".into(),
+        ));
+    }
+    let all_bases = bases(total_blocks);
+    if all_bases.len() < total_blocks {
+        return Err(ArchiveError::InvalidArchive(
+            "par2: too many input blocks".into(),
+        ));
+    }
+    let (chosen, matrix) = select_rows(&all_bases, &missing_idx, recovery_rows, missing)?;
+    let inverse = invert(&matrix)
+        .ok_or_else(|| ArchiveError::InvalidArchive("par2: singular recovery matrix".into()))?;
 
-    // We want w with w^T A = e_u over ALL columns (block_u = Σ
-    // w_row · data_row then holds exactly). Transposed system: one
-    // equation per block column, one unknown per source row.
-    let n_rows = sources.len();
-    let n_cols = total_blocks.max(1);
-    for u in 0..missing_idx.len() {
-        let target = missing_idx[u];
-        let mut sys: Vec<Vec<u16>> = (0..n_cols)
-            .map(|col| {
-                let mut r: Vec<u16> = sources.iter().map(|(row, _)| row[col]).collect();
-                r.push(0);
-                r
-            })
-            .collect();
-        sys[target][n_rows] = 1; // e_target
-        let weights = solve(&mut sys, n_rows)?;
-        for (w, (_, data)) in weights.iter().zip(sources.iter()) {
-            add_scaled(&mut out[u], data, *w);
+    // rhs_j = recovery_j XOR sum_present coeff * present_block
+    let mut rhs: Vec<Vec<u8>> = Vec::with_capacity(missing);
+    for &ri in &chosen {
+        let (e, rec_data) = recovery_rows[ri];
+        let mut r = vec![0u8; block_size];
+        let n = rec_data.len().min(block_size);
+        r[..n].copy_from_slice(&rec_data[..n]);
+        for &(idx, data) in available {
+            let coeff = coefficient(all_bases[idx], e);
+            add_scaled(&mut r, data, coeff);
+        }
+        rhs.push(r);
+    }
+
+    let mut out = vec![vec![0u8; block_size]; missing];
+    for m in 0..missing {
+        for (j, r) in rhs.iter().enumerate() {
+            add_scaled(&mut out[m], r, inverse[m][j]);
         }
     }
     Ok(out)
@@ -255,6 +391,17 @@ mod tests {
         let a = 0x1234u16;
         assert_eq!(gf_mul(a, gf_inv(a)), 1);
         assert_eq!(gf_div(a, 1), a);
+    }
+
+    #[test]
+    fn par2cmdline_base_sequence() {
+        // logbase values coprime to 65535: 1, 2, 4, 7, 8, ...:
+        // antilog(1)=2, antilog(2)=4, antilog(4)=16.
+        let b = bases(6);
+        assert_eq!(b[..5], [2, 4, 16, 128, 256]);
+        assert_eq!(coefficient(2, 0), 1);
+        assert_eq!(coefficient(2, 1), 2);
+        assert_eq!(coefficient(2, 2), 4);
     }
 
     #[test]

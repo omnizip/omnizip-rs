@@ -1172,34 +1172,61 @@ pub(crate) fn parity(args: &[String]) -> Result<(), String> {
         .first()
         .map(String::as_str)
         .ok_or_else(|| "ozip parity: expected create|verify|repair".to_string())?;
-    let files: Vec<&String> = args[1..].iter().filter(|a| !a.starts_with('-')).collect();
+    let mut files: Vec<&String> = Vec::new();
+    let mut skip_value = false;
+    for arg in &args[1..] {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if matches!(arg.as_str(), "-n" | "-o") {
+            skip_value = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        files.push(arg);
+    }
     let files = files.as_slice();
     match sub {
         "create" => {
-            let input = files
-                .first()
-                .map(|s| s.as_str())
-                .ok_or("ozip parity create: an input file is required")?;
+            let inputs: Vec<&str> = files.iter().map(|s| s.as_str()).collect();
+            if inputs.is_empty() {
+                return Err("ozip parity create: an input file is required".into());
+            }
             let count: u32 = flag_value(args, "-n")
                 .map(|v| v.parse().map_err(|_| format!("bad -n '{v}'")))
                 .transpose()?
                 .unwrap_or(4);
-            let out =
-                flag_value(args, "-o").map_or_else(|| format!("{input}.par2"), |v| v.to_string());
-            let data = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
-            let name = Path::new(input)
-                .file_name()
-                .map_or_else(|| input.to_string(), |n| n.to_string_lossy().into_owned());
-            let volume = omnizip_par2::verify::create(
-                &[(name, data)],
-                &omnizip_par2::verify::CreateOptions {
-                    recovery_count: count,
-                    ..omnizip_par2::verify::CreateOptions::default()
-                },
-            )
-            .map_err(|e| e.to_string())?;
-            std::fs::write(&out, &volume).map_err(|e| format!("{out}: {e}"))?;
-            println!("{out}: {} recovery slices", count);
+            let out = flag_value(args, "-o")
+                .map_or_else(|| format!("{}.par2", inputs[0]), str::to_string);
+            let mut payloads = Vec::with_capacity(inputs.len());
+            for input in &inputs {
+                let data = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
+                let name = Path::new(input)
+                    .file_name()
+                    .map_or_else(|| input.to_string(), |n| n.to_string_lossy().into_owned());
+                payloads.push((name, data));
+            }
+            let options = omnizip_par2::verify::CreateOptions {
+                recovery_count: count,
+                ..omnizip_par2::verify::CreateOptions::default()
+            };
+            if args.iter().any(|a| a == "--split") {
+                let base = out.strip_suffix(".par2").unwrap_or(&out);
+                let paths =
+                    omnizip_par2::verify::create_files(Path::new(base), &payloads, &options)
+                        .map_err(|e| e.to_string())?;
+                for p in &paths {
+                    println!("{}", p.display());
+                }
+            } else {
+                let volume =
+                    omnizip_par2::verify::create(&payloads, &options).map_err(|e| e.to_string())?;
+                std::fs::write(&out, &volume).map_err(|e| format!("{out}: {e}"))?;
+                println!("{out}: {} recovery slices", count);
+            }
             Ok(())
         }
         "verify" => {
@@ -1242,14 +1269,18 @@ pub(crate) fn parity(args: &[String]) -> Result<(), String> {
                 .enumerate()
                 .find(|(_, f)| f.name == name)
                 .ok_or_else(|| format!("'{name}' is not covered by {}", par2))?;
+            let search_dir = Path::new(par2)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             let others: Vec<(usize, Vec<u8>)> = set
                 .files
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| *i != idx)
-                .map(|(i, f)| {
-                    let sibling = std::fs::read(&f.name).unwrap_or_default();
-                    (i, sibling)
+                .filter_map(|(i, f)| {
+                    let sibling = std::fs::read(search_dir.join(&f.name)).ok()?;
+                    Some((i, sibling))
                 })
                 .collect();
             let repaired = omnizip_par2::verify::repair_file(&set, tracked, &data, &others)
@@ -1287,9 +1318,41 @@ fn two_paths(files: &[&String], sub: &str) -> Result<[String; 2], String> {
 }
 
 fn load_par2(path: &str) -> Result<omnizip_par2::RecoverySet, String> {
-    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let packets = omnizip_par2::packet::parse_packets(&data).map_err(|e| e.to_string())?;
-    omnizip_par2::packet::assemble(&packets).map_err(|e| e.to_string())
+    let p = Path::new(path);
+    let mut volumes: Vec<Vec<u8>> = vec![std::fs::read(p).map_err(|e| format!("{path}: {e}"))?];
+    if let (Some(dir), Some(file_name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) {
+        let stem = file_name.strip_suffix(".par2").unwrap_or(file_name);
+        let base = stem.split(".vol").next().unwrap_or(stem);
+        let mut siblings: Vec<std::path::PathBuf> =
+            std::fs::read_dir(if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            })
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|cand| {
+                        cand != p
+                            && cand.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                                n.ends_with(".par2")
+                                    && (n == format!("{base}.par2")
+                                        || (n.starts_with(&format!("{base}.vol"))
+                                            && n.ends_with(".par2")))
+                            })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        siblings.sort();
+        for sibling in siblings {
+            if let Ok(data) = std::fs::read(&sibling) {
+                volumes.push(data);
+            }
+        }
+    }
+    let refs: Vec<&[u8]> = volumes.iter().map(Vec::as_slice).collect();
+    omnizip_par2::packet::assemble_volumes(&refs).map_err(|e| e.to_string())
 }
 
 /// `ozip convert` argument handling. Unambiguous arity rule:
