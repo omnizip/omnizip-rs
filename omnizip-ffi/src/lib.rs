@@ -64,17 +64,23 @@ fn set_last_error(msg: String) {
 }
 
 fn codec_by_name(name: &str) -> Result<Box<dyn Codec>, String> {
-    match name {
+    let (base, rest) = match name.split_once(':') {
+        Some((b, r)) => (b, r),
+        None => (name, ""),
+    };
+    match base {
         "zstd" => Ok(Box::new(omnizip_zstd::ZstdCodec)),
         "bzip2" => Ok(Box::new(omnizip_bzip2::Bzip2Codec)),
         "lzma" | "xz" => Ok(Box::new(omnizip_lzma::LzmaCodec)),
         "deflate" => Ok(Box::new(RawDeflateAdapter)),
         "deflate64" => Ok(Box::new(omnizip_deflate64::Deflate64Codec)),
-        "lzma-alone" => Ok(Box::new(LzmaAloneAdapter)),
+        "lzma-alone" => Ok(Box::new(LzmaAloneAdapter::parse(rest)?)),
+        "lzma1" => Ok(Box::new(Lzma1Adapter::parse(rest)?)),
+        "lzma2" => Ok(Box::new(Lzma2Adapter::parse(rest)?)),
         "lzip" => Ok(Box::new(LzipAdapter)),
         "zlib" => Ok(Box::new(omnizip_libdeflate::LibdeflateCodec)),
         "gzip" => Ok(Box::new(GzipAdapter)),
-        name if name.starts_with("ppmd7:") || name.starts_with("ppmd8:") => {
+        "ppmd7" | "ppmd8" => {
             let (variant, order, mem) = parse_ppmd_name(name)?;
             match variant {
                 7 => Ok(Box::new(PpmdAdapter7 { order, mem })),
@@ -82,7 +88,7 @@ fn codec_by_name(name: &str) -> Result<Box<dyn Codec>, String> {
             }
         }
         other => Err(format!(
-            "unknown codec '{other}' (available: zstd, bzip2, lzma, xz, deflate, deflate64, lzma-alone, lzip, zlib, gzip, ppmd7:*, ppmd8:*)"
+            "unknown codec '{other}' (available: zstd, bzip2, lzma, xz, deflate, deflate64, lzma-alone, lzma1, lzma2, lzip, zlib, gzip, ppmd7:*, ppmd8:*)"
         )),
     }
 }
@@ -237,7 +243,11 @@ unsafe fn try_decompress(
     // codec's length-agnostic free function instead.
     let result = if expected_len == usize::MAX {
         std::panic::catch_unwind(|| {
-            match name.as_str() {
+            let (base, rest) = match name.split_once(':') {
+                Some((b, r)) => (b, r),
+                None => (name.as_str(), ""),
+            };
+            match base {
             "zstd" => omnizip_zstd::decompress(data, u32::MAX).map_err(|e| e.to_string()),
             "bzip2" => omnizip_bzip2::decompress_framed(data).map_err(|e| e.to_string()),
             "lzma" | "xz" => omnizip_lzma::xz_decompress(data).map_err(|e| e.to_string()),
@@ -247,12 +257,16 @@ unsafe fn try_decompress(
                 .decompress(data, u32::MAX)
                 .map_err(|e| e.to_string()),
             "lzma-alone" => omnizip_lzma::lzma_alone_decompress(data).map_err(|e| e.to_string()),
+            "lzma1" => Lzma1Adapter::parse(rest)
+                .and_then(|a| a.decompress_unknown(data).map_err(|e| e.to_string())),
+            "lzma2" => Lzma2Adapter::parse(rest)
+                .and_then(|a| a.decompress_unknown(data).map_err(|e| e.to_string())),
             "lzip" => omnizip_lzma::lzip_decompress(data).map_err(|e| e.to_string()),
             "zlib" => omnizip_libdeflate::decompress_zlib_unknown_len(data)
                 .map_err(|e| e.to_string()),
             "gzip" => omnizip_archive_core::formats::gzip::decompress(data).map_err(|e| e.to_string()),
-            name if name.starts_with("ppmd7:") || name.starts_with("ppmd8:") => {
-                let (variant, _order, mem) = parse_ppmd_name(name)
+            "ppmd7" | "ppmd8" => {
+                let (variant, _order, mem) = parse_ppmd_name(&name)
                     .map_err(|e| e.to_string())?;
                 // The container carries its own size (magic + order +
                 // u32 LE at bytes 6..10); expected_len is a cross-check
@@ -274,7 +288,7 @@ unsafe fn try_decompress(
                 }
             }
             other => Err(format!(
-                "unknown codec '{other}' (available: zstd, bzip2, lzma, xz, deflate, deflate64, lzma-alone, lzip, zlib, gzip, ppmd7:*, ppmd8:*)"
+                "unknown codec '{other}' (available: zstd, bzip2, lzma, xz, deflate, deflate64, lzma-alone, lzma1, lzma2, lzip, zlib, gzip, ppmd7:*, ppmd8:*)"
             )),
         }
         })
@@ -2518,10 +2532,323 @@ impl Codec for RawDeflateAdapter {
     }
 }
 
+// ---- LZMA parameterized codecs -------------------------------------
+//
+// Ruby's LZMA/LZMA2 algorithms carry lc/lp/pb/dict/standalone/raw flags
+// that the FFI's codec-name ABI encodes as a `:k=v,k=v` suffix.
+
+fn parse_codec_params(rest: &str) -> Result<Vec<(&str, &str)>, String> {
+    if rest.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for item in rest.split(',') {
+        let Some((k, v)) = item.split_once('=') else {
+            return Err(format!(
+                "invalid codec parameter '{item}' (expected key=value)"
+            ));
+        };
+        out.push((k, v));
+    }
+    Ok(out)
+}
+
+fn reject_unknown_params(params: &[(&str, &str)], allowed: &[&str]) -> Result<(), String> {
+    for (k, _) in params {
+        if !allowed.contains(k) {
+            return Err(format!(
+                "unknown codec parameter '{k}' (allowed: {})",
+                allowed.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn param_u32(params: &[(&str, &str)], key: &str, default: u32) -> Result<u32, String> {
+    match params.iter().find(|(k, _)| *k == key) {
+        Some((_, v)) => v
+            .parse::<u32>()
+            .map_err(|_| format!("invalid integer for '{key}': '{v}'")),
+        None => Ok(default),
+    }
+}
+
+fn param_u64_opt(params: &[(&str, &str)], key: &str) -> Result<Option<u64>, String> {
+    match params.iter().find(|(k, _)| *k == key) {
+        Some((_, v)) if *v == "unknown" => Ok(Some(u64::MAX)),
+        Some((_, v)) => v
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("invalid integer for '{key}': '{v}'")),
+        None => Ok(None),
+    }
+}
+
+fn param_bool(params: &[(&str, &str)], key: &str, default: bool) -> Result<bool, String> {
+    match params.iter().find(|(k, _)| *k == key) {
+        Some((_, "1" | "true" | "yes")) => Ok(true),
+        Some((_, "0" | "false" | "no")) => Ok(false),
+        Some((_, v)) => Err(format!("invalid boolean for '{key}': '{v}'")),
+        None => Ok(default),
+    }
+}
+
+fn validate_lzma_params(lc: u32, lp: u32, pb: u32, dict_size: u32) -> Result<(), OmnizipError> {
+    if lc > 8 || lp > 4 || pb > 4 || lc + lp > 4 {
+        return Err(OmnizipError::Corrupt {
+            codec: omnizip_codecs::CodecId::LZMA,
+            reason: format!("invalid LZMA parameters lc={lc} lp={lp} pb={pb}"),
+        });
+    }
+    if dict_size < 4096 {
+        return Err(OmnizipError::Corrupt {
+            codec: omnizip_codecs::CodecId::LZMA,
+            reason: format!("dictionary size {dict_size} below minimum 4096"),
+        });
+    }
+    Ok(())
+}
+
+fn lzma2_prop_decode(prop: u8) -> Result<u32, String> {
+    if prop > 40 {
+        return Err(format!("invalid LZMA2 property byte {prop}"));
+    }
+    if prop == 40 {
+        return Ok(u32::MAX);
+    }
+    let base = 2u32 | u32::from(prop & 1);
+    Ok(base << (u32::from(prop / 2) + 11))
+}
+
+fn lzma2_prop_encode(dict_size: u32) -> u8 {
+    for prop in 0..=40u8 {
+        if lzma2_prop_decode(prop).is_ok_and(|sz| sz >= dict_size) {
+            return prop;
+        }
+    }
+    40
+}
+
+/// Raw LZMA1 stream (no 13-byte `.lzma` header). Used by the Ruby
+/// `Algorithms::LZMA` raw/LZMA2 paths and by callers that manage the
+/// container/header themselves.
+struct Lzma1Adapter {
+    lc: u32,
+    lp: u32,
+    pb: u32,
+    dict_size: u32,
+    eopm: bool,
+    size: Option<u64>,
+    optimal: bool,
+}
+
+impl Lzma1Adapter {
+    fn parse(rest: &str) -> Result<Self, String> {
+        let params = parse_codec_params(rest)?;
+        reject_unknown_params(
+            &params,
+            &["lc", "lp", "pb", "dict", "eopm", "size", "optimal"],
+        )?;
+        Ok(Self {
+            lc: param_u32(&params, "lc", 3)?,
+            lp: param_u32(&params, "lp", 0)?,
+            pb: param_u32(&params, "pb", 2)?,
+            dict_size: param_u32(&params, "dict", 4 * 1024 * 1024)?,
+            eopm: param_bool(&params, "eopm", true)?,
+            size: param_u64_opt(&params, "size")?,
+            optimal: param_bool(&params, "optimal", false)?,
+        })
+    }
+
+    fn decompress_unknown(&self, compressed: &[u8]) -> Result<Vec<u8>, OmnizipError> {
+        let size = match self.size {
+            Some(u64::MAX) => None,
+            Some(n) => Some(n),
+            None if self.eopm => None,
+            None => {
+                return Err(OmnizipError::Corrupt {
+                    codec: omnizip_codecs::CodecId::LZMA,
+                    reason: "raw LZMA1 decode needs size= or eopm=1".into(),
+                })
+            }
+        };
+        let mut decoder =
+            omnizip_lzma::Lzma1Decoder::new(self.lc, self.lp, self.pb, self.dict_size);
+        decoder.decode(compressed, size, true).map_err(map_lzma_err)
+    }
+}
+
+impl Codec for Lzma1Adapter {
+    fn id(&self) -> omnizip_codecs::CodecId {
+        omnizip_codecs::CodecId::LZMA
+    }
+    fn name(&self) -> &'static str {
+        "lzma1"
+    }
+    fn compress(
+        &self,
+        plaintext: &[u8],
+        _level: CompressionLevel,
+    ) -> Result<Vec<u8>, OmnizipError> {
+        validate_lzma_params(self.lc, self.lp, self.pb, self.dict_size)?;
+        let mut encoder =
+            omnizip_lzma::Lzma1Encoder::with_dict_size(self.lc, self.lp, self.pb, self.dict_size);
+        if !self.eopm {
+            encoder = encoder.without_eopm();
+        }
+        Ok(if self.optimal {
+            encoder.encode_optimal(plaintext)
+        } else {
+            encoder.encode(plaintext)
+        })
+    }
+    fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
+        let out = self.decompress_unknown(compressed)?;
+        check_expected(out.len(), expected_len, "lzma1")?;
+        Ok(out)
+    }
+}
+
+/// Raw/standalone LZMA2 chunk stream. `standalone=1` prefixes the
+/// property byte (dictionary-size code) exactly as Ruby's standalone
+/// LZMA2 files do; `standalone=0` is the raw chunk stream used inside
+/// XZ/7z and Ruby's `LZMA2Encoder(standalone: false)`.
+struct Lzma2Adapter {
+    lc: u32,
+    lp: u32,
+    pb: u32,
+    dict_size: u32,
+    standalone: bool,
+    optimal: bool,
+}
+
+impl Lzma2Adapter {
+    fn parse(rest: &str) -> Result<Self, String> {
+        let params = parse_codec_params(rest)?;
+        reject_unknown_params(
+            &params,
+            &["lc", "lp", "pb", "dict", "standalone", "optimal"],
+        )?;
+        Ok(Self {
+            lc: param_u32(&params, "lc", 3)?,
+            lp: param_u32(&params, "lp", 0)?,
+            pb: param_u32(&params, "pb", 2)?,
+            dict_size: param_u32(&params, "dict", 8 * 1024 * 1024)?,
+            standalone: param_bool(&params, "standalone", true)?,
+            optimal: param_bool(&params, "optimal", false)?,
+        })
+    }
+
+    fn decompress_unknown(&self, compressed: &[u8]) -> Result<Vec<u8>, OmnizipError> {
+        decode_lzma2_with_consumed(self.standalone, self.dict_size, compressed)
+            .map(|(out, _consumed)| out)
+    }
+}
+
+fn decode_lzma2_with_consumed(
+    standalone: bool,
+    dict_size: u32,
+    compressed: &[u8],
+) -> Result<(Vec<u8>, usize), OmnizipError> {
+    let (body, offset, actual_dict) = if standalone {
+        let Some((&prop, rest)) = compressed.split_first() else {
+            return Err(OmnizipError::Corrupt {
+                codec: omnizip_codecs::CodecId::LZMA,
+                reason: "LZMA2 stream is empty (missing property byte)".into(),
+            });
+        };
+        let decoded = lzma2_prop_decode(prop).map_err(|reason| OmnizipError::Corrupt {
+            codec: omnizip_codecs::CodecId::LZMA,
+            reason,
+        })?;
+        (rest, 1, decoded)
+    } else {
+        let d = if dict_size == 0 { 1 << 24 } else { dict_size };
+        (compressed, 0, d)
+    };
+    let (out, consumed) =
+        omnizip_lzma::decode_lzma2_stream_with_dict(body, actual_dict).map_err(map_lzma_err)?;
+    Ok((out, offset + consumed))
+}
+
+impl Codec for Lzma2Adapter {
+    fn id(&self) -> omnizip_codecs::CodecId {
+        omnizip_codecs::CodecId::LZMA
+    }
+    fn name(&self) -> &'static str {
+        "lzma2"
+    }
+    fn compress(
+        &self,
+        plaintext: &[u8],
+        _level: CompressionLevel,
+    ) -> Result<Vec<u8>, OmnizipError> {
+        validate_lzma_params(self.lc, self.lp, self.pb, self.dict_size)?;
+        let opts = omnizip_lzma::LzmaOptions {
+            lc: self.lc,
+            lp: self.lp,
+            pb: self.pb,
+            dict_size: self.dict_size,
+            use_optimal_parser: self.optimal,
+            ..Default::default()
+        };
+        let body = omnizip_lzma::encode_lzma2_stream_with_options(plaintext, &opts)
+            .map_err(map_lzma_err)?;
+        if self.standalone {
+            let mut out = Vec::with_capacity(body.len() + 1);
+            out.push(lzma2_prop_encode(self.dict_size));
+            out.extend_from_slice(&body);
+            Ok(out)
+        } else {
+            Ok(body)
+        }
+    }
+    fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
+        let out = self.decompress_unknown(compressed)?;
+        check_expected(out.len(), expected_len, "lzma2")?;
+        Ok(out)
+    }
+}
+
 /// The Ruby gem's LZMA algorithm emits LZMA1-alone streams (the
 /// 13-byte header carries lc/lp/pb/dict) — distinct from the XZ
 /// container that `LzmaCodec` speaks, hence a dedicated FFI name.
-struct LzmaAloneAdapter;
+/// The parameter suffix carries explicit lc/lp/pb/dict/size flags
+/// (Ruby `Algorithms::LZMA` writes the unknown-size header; Ruby
+/// `Formats::LzmaAlone` writes the actual size unless overridden).
+struct LzmaAloneAdapter {
+    lc: Option<u32>,
+    lp: Option<u32>,
+    pb: Option<u32>,
+    dict_size: Option<u32>,
+    size: Option<u64>,
+    optimal: bool,
+}
+
+impl LzmaAloneAdapter {
+    fn parse(rest: &str) -> Result<Self, String> {
+        let params = parse_codec_params(rest)?;
+        reject_unknown_params(&params, &["lc", "lp", "pb", "dict", "size", "optimal"])?;
+        let opt_u32 = |key: &str| -> Result<Option<u32>, String> {
+            match params.iter().find(|(k, _)| *k == key) {
+                Some((_, v)) => v
+                    .parse::<u32>()
+                    .map(Some)
+                    .map_err(|_| format!("invalid integer for '{key}': '{v}'")),
+                None => Ok(None),
+            }
+        };
+        Ok(Self {
+            lc: opt_u32("lc")?,
+            lp: opt_u32("lp")?,
+            pb: opt_u32("pb")?,
+            dict_size: opt_u32("dict")?,
+            size: param_u64_opt(&params, "size")?,
+            optimal: param_bool(&params, "optimal", false)?,
+        })
+    }
+}
 
 impl Codec for LzmaAloneAdapter {
     fn id(&self) -> omnizip_codecs::CodecId {
@@ -2532,23 +2859,41 @@ impl Codec for LzmaAloneAdapter {
     }
     fn compress(&self, plaintext: &[u8], level: CompressionLevel) -> Result<Vec<u8>, OmnizipError> {
         let lv = level.as_u8().min(9);
-        let dict_size: u32 = [
-            1 << 16,
-            1 << 20,
-            1 << 21,
-            1 << 22,
-            1 << 22,
-            1 << 23,
-            1 << 23,
-            1 << 24,
-            1 << 25,
-            1 << 26,
-        ][usize::from(lv)];
-        let opts = omnizip_lzma::LzmaOptions {
-            dict_size,
-            ..Default::default()
+        let lc = self.lc.unwrap_or(3);
+        let lp = self.lp.unwrap_or(0);
+        let pb = self.pb.unwrap_or(2);
+        let dict_size = self.dict_size.unwrap_or(
+            [
+                1 << 16,
+                1 << 20,
+                1 << 21,
+                1 << 22,
+                1 << 22,
+                1 << 23,
+                1 << 23,
+                1 << 24,
+                1 << 25,
+                1 << 26,
+            ][usize::from(lv)],
+        );
+        validate_lzma_params(lc, lp, pb, dict_size)?;
+        let header_size = match self.size {
+            Some(u64::MAX) => u64::MAX,
+            Some(n) => n,
+            None => plaintext.len() as u64,
         };
-        omnizip_lzma::lzma_alone_compress_with_options(plaintext, &opts).map_err(map_lzma_err)
+        let encoder = omnizip_lzma::Lzma1Encoder::with_dict_size(lc, lp, pb, dict_size);
+        let stream = if self.optimal {
+            encoder.encode_optimal(plaintext)
+        } else {
+            encoder.encode(plaintext)
+        };
+        let mut out = Vec::with_capacity(13 + stream.len());
+        out.push((lc + 9 * lp + 45 * pb) as u8);
+        out.extend_from_slice(&dict_size.to_le_bytes());
+        out.extend_from_slice(&header_size.to_le_bytes());
+        out.extend_from_slice(&stream);
+        Ok(out)
     }
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
         let out = omnizip_lzma::lzma_alone_decompress(compressed).map_err(map_lzma_err)?;
@@ -2557,8 +2902,7 @@ impl Codec for LzmaAloneAdapter {
     }
 }
 
-/// lzip member decode (the trailer carries the plaintext size);
-/// compression is not offered through the FFI.
+/// lzip member codec: header/footer wrapping LZMA1.
 struct LzipAdapter;
 
 impl Codec for LzipAdapter {
@@ -2570,13 +2914,10 @@ impl Codec for LzipAdapter {
     }
     fn compress(
         &self,
-        _plaintext: &[u8],
+        plaintext: &[u8],
         _level: CompressionLevel,
     ) -> Result<Vec<u8>, OmnizipError> {
-        Err(OmnizipError::Unsupported {
-            codec: omnizip_codecs::CodecId::LZMA,
-            reason: "lzip compression is not available through the FFI".into(),
-        })
+        omnizip_lzma::lzip_compress(plaintext).map_err(map_lzma_err)
     }
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
         let out = omnizip_lzma::lzip_decompress(compressed).map_err(map_lzma_err)?;
@@ -2601,6 +2942,422 @@ fn check_expected(got: usize, expected: u32, codec: &str) -> Result<(), OmnizipE
         });
     }
     Ok(())
+}
+
+// ---- Filters & checksums (Ruby filter/checksum tier) -----------------
+
+fn filter_param<'a>(params: &[(&'a str, &'a str)], key: &str) -> Option<&'a str> {
+    params.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
+fn apply_filter_name(
+    name: &str,
+    encode: bool,
+    position: i64,
+    data: &[u8],
+) -> Result<Vec<u8>, String> {
+    let (base, rest) = match name.split_once(':') {
+        Some((b, r)) => (b, r),
+        None => (name, ""),
+    };
+    match base {
+        "bcj-x86" => Ok(omnizip_filters::ruby_compat::ruby_bcj_x86(data, position, encode)),
+        "bcj-arm" => Ok(omnizip_filters::ruby_compat::ruby_bcj_arm(data, position, encode)),
+        "bcj-arm64" => Ok(omnizip_filters::ruby_compat::ruby_bcj_arm64(data, position, encode)),
+        "bcj-ppc" => Ok(omnizip_filters::ruby_compat::ruby_bcj_ppc(data, position, encode)),
+        "bcj-sparc" => Ok(omnizip_filters::ruby_compat::ruby_bcj_sparc(data, position, encode)),
+        "bcj-ia64" => Ok(omnizip_filters::ruby_compat::ruby_bcj_ia64(data, position, encode)),
+        "bcj" => {
+            let params = parse_codec_params(rest)?;
+            reject_unknown_params(&params, &["arch"])?;
+            let arch = filter_param(&params, "arch")
+                .ok_or_else(|| "bcj filter requires arch=<architecture>".to_string())?;
+            omnizip_filters::ruby_compat::ruby_bcj_generic(arch, data, position, encode)
+        }
+        "delta" => {
+            let params = parse_codec_params(rest)?;
+            reject_unknown_params(&params, &["dist"])?;
+            let dist = match filter_param(&params, "dist") {
+                Some(v) => v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid delta distance '{v}'"))?,
+                None => 1,
+            };
+            if !(1..=256).contains(&dist) {
+                return Err(format!("distance must be between 1 and 256, got {dist}"));
+            }
+            use omnizip_filters::Filter as _;
+            let filter = omnizip_filters::DeltaFilter::new(dist);
+            Ok(if encode { filter.encode(data) } else { filter.decode(data) })
+        }
+        other => Err(format!(
+            "unknown filter '{other}' (available: bcj-x86, bcj-arm, bcj-arm64, bcj-ppc, bcj-sparc, bcj-ia64, bcj, delta)"
+        )),
+    }
+}
+
+/// Apply a Ruby-compatible preprocessing filter to `input`.
+///
+/// `name` may carry a `:key=value` parameter suffix (`bcj:arch=arm64`,
+/// `delta:dist=3`). `encode` is non-zero for the forward transform,
+/// zero for the inverse; `position` is the stream offset for BCJ
+/// filters. Returns a Rust-allocated buffer; free with `ozip_free`.
+///
+/// # Safety
+///
+/// `name` must be a readable NUL-terminated string; `input` must be
+/// readable for `input_len` bytes; `out_len` must be writable.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_filter(
+    name: *const c_char,
+    encode: i32,
+    position: i64,
+    input: *const u8,
+    input_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    #[allow(unsafe_code)]
+    let result = std::panic::catch_unwind(|| {
+        if name.is_null() {
+            return Err("filter name is null".to_string());
+        }
+        if out_len.is_null() {
+            return Err("filter out_len is null".to_string());
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(name) }
+            .to_str()
+            .map_err(|_| "filter name is not valid UTF-8".to_string())?;
+        let data = if input_len == 0 {
+            &[][..]
+        } else {
+            if input.is_null() {
+                return Err("filter input is null".to_string());
+            }
+            // SAFETY: caller guarantees readability for input_len.
+            unsafe { std::slice::from_raw_parts(input, input_len) }
+        };
+        apply_filter_name(name, encode != 0, position, data)
+    });
+    match result {
+        Ok(Ok(out)) => {
+            unsafe { *out_len = out.len() };
+            ozip_take(out)
+        }
+        Ok(Err(msg)) => {
+            set_last_error(msg);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("filter panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Decode the four-stream 7z BCJ2 representation (main/call/jump/rc).
+///
+/// # Safety
+///
+/// Each stream pointer must be readable for its length; `out_len` must
+/// be writable. Returns a Rust-allocated buffer; free with `ozip_free`.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_bcj2_decode(
+    main: *const u8,
+    main_len: usize,
+    call: *const u8,
+    call_len: usize,
+    jump: *const u8,
+    jump_len: usize,
+    rc: *const u8,
+    rc_len: usize,
+    position: i64,
+    expected_size: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    #[allow(unsafe_code)]
+    let result = std::panic::catch_unwind(|| {
+        if out_len.is_null() {
+            return Err("bcj2 decode out_len is null".to_string());
+        }
+        let copy = |p: *const u8, len: usize, what: &str| -> Result<Vec<u8>, String> {
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            if p.is_null() {
+                return Err(format!("bcj2 {what} pointer is null"));
+            }
+            // SAFETY: caller guarantees readability for len.
+            Ok(unsafe { std::slice::from_raw_parts(p, len) }.to_vec())
+        };
+        let streams = omnizip_filters::Bcj2StreamData {
+            main: copy(main, main_len, "main")?,
+            call: copy(call, call_len, "call")?,
+            jump: copy(jump, jump_len, "jump")?,
+            rc: copy(rc, rc_len, "rc")?,
+        };
+        Ok(omnizip_filters::Bcj2Decoder::new_at(streams, position as u32).decode(expected_size))
+    });
+    match result {
+        Ok(Ok(out)) => {
+            unsafe { *out_len = out.len() };
+            ozip_take(out)
+        }
+        Ok(Err(msg)) => {
+            set_last_error(msg);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("bcj2 decode panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Opaque handle for the stateful XZ delta filter.
+pub struct XzDeltaHandle {
+    filter: omnizip_filters::XzDeltaFilter,
+}
+
+/// Create a stateful XZ delta filter for `distance` 1..=256.
+///
+/// # Safety
+///
+/// None — returns a newly allocated handle or NULL with last-error.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_xz_delta_new(distance: u32) -> *mut XzDeltaHandle {
+    let result = std::panic::catch_unwind(|| {
+        omnizip_filters::XzDeltaFilter::new(distance as usize)
+            .map(|filter| Box::into_raw(Box::new(XzDeltaHandle { filter })))
+    });
+    match result {
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(msg)) => {
+            set_last_error(msg);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("xz-delta new panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Process one chunk through a stateful XZ delta handle. Returns a
+/// Rust-allocated buffer (free with `ozip_free`) or NULL on error.
+///
+/// # Safety
+///
+/// `handle` must come from `ozip_xz_delta_new`; `input` readable for
+/// `input_len` bytes; `out_len` writable.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_xz_delta_process(
+    handle: *mut XzDeltaHandle,
+    encode: i32,
+    input: *const u8,
+    input_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    #[allow(unsafe_code)]
+    let result = std::panic::catch_unwind(|| {
+        if handle.is_null() || out_len.is_null() {
+            return Err("xz-delta null handle or out_len".to_string());
+        }
+        let data = if input_len == 0 {
+            &[][..]
+        } else {
+            if input.is_null() {
+                return Err("xz-delta input is null".to_string());
+            }
+            // SAFETY: caller guarantees readability for input_len.
+            unsafe { std::slice::from_raw_parts(input, input_len) }
+        };
+        // SAFETY: handle is valid for the call per caller contract.
+        let filter = unsafe { &mut (*handle).filter };
+        Ok(if encode != 0 {
+            filter.encode(data)
+        } else {
+            filter.decode(data)
+        })
+    });
+    match result {
+        Ok(Ok(out)) => {
+            unsafe { *out_len = out.len() };
+            ozip_take(out)
+        }
+        Ok(Err(msg)) => {
+            set_last_error(msg);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("xz-delta process panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Reset a stateful XZ delta handle's history and position.
+///
+/// # Safety
+///
+/// `handle` must come from `ozip_xz_delta_new`.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_xz_delta_reset(handle: *mut XzDeltaHandle) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: valid handle per caller contract.
+    unsafe { (*handle).filter.reset() };
+}
+
+/// Free a stateful XZ delta handle. NULL is a no-op.
+///
+/// # Safety
+///
+/// `handle` must come from `ozip_xz_delta_new` and not have been freed.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_xz_delta_close(handle: *mut XzDeltaHandle) {
+    if !handle.is_null() {
+        // SAFETY: ownership transfers back exactly once.
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+/// Decode a raw (or standalone property-byte-prefixed) LZMA2 stream
+/// and report how many input bytes the stream consumed. This is the
+/// Ruby tier's streaming/chunk-boundary surface (XZ blocks with no
+/// declared compressed size use the consumed count to locate the
+/// padding/check bytes that follow).
+///
+/// `dict_size` is the declared dictionary window for raw streams
+/// (`standalone=0`); standalone streams derive it from the leading
+/// property byte.
+///
+/// # Safety
+///
+/// `input` readable for `input_len` bytes; `consumed_out` and
+/// `out_len` writable. Returns a Rust-allocated buffer or NULL on
+/// error (see `ozip_last_error`); free with `ozip_free`.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_lzma2_decode(
+    standalone: i32,
+    dict_size: u64,
+    input: *const u8,
+    input_len: usize,
+    consumed_out: *mut usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    #[allow(unsafe_code)]
+    let result = std::panic::catch_unwind(|| {
+        if consumed_out.is_null() || out_len.is_null() {
+            return Err("lzma2 decode null output pointer".to_string());
+        }
+        let dict_size = u32::try_from(dict_size)
+            .map_err(|_| format!("lzma2 dict_size {dict_size} exceeds u32"))?;
+        let data = if input_len == 0 {
+            &[][..]
+        } else {
+            if input.is_null() {
+                return Err("lzma2 decode input is null".to_string());
+            }
+            // SAFETY: caller guarantees readability for input_len.
+            unsafe { std::slice::from_raw_parts(input, input_len) }
+        };
+        let (out, consumed) = decode_lzma2_with_consumed(standalone != 0, dict_size, data)
+            .map_err(|e| e.to_string())?;
+        unsafe {
+            *consumed_out = consumed;
+            *out_len = out.len();
+        }
+        Ok(out)
+    });
+    match result {
+        Ok(Ok(out)) => ozip_take(out),
+        Ok(Err(msg)) => {
+            set_last_error(msg);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("lzma2 decode panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Continue a CRC-32 or CRC-64/XZ computation from a raw state.
+///
+/// `name` is `"crc32"` (IEEE) or `"crc64"`/`"crc64-xz"` (ECMA-182
+/// reflected). `state` and `out_state` are 8-byte little-endian
+/// buffers holding the raw pre-final-XOR state. Returns 0 on success,
+/// -1 on error (see `ozip_last_error`).
+///
+/// # Safety
+///
+/// `name` NUL-terminated; `state`/`out_state` readable/writable for 8
+/// bytes; `input` readable for `input_len` bytes.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_checksum_update(
+    name: *const c_char,
+    state: *const u8,
+    input: *const u8,
+    input_len: usize,
+    out_state: *mut u8,
+) -> i32 {
+    #[allow(unsafe_code)]
+    let result = std::panic::catch_unwind(|| {
+        if name.is_null() || state.is_null() || out_state.is_null() {
+            return Err("checksum null pointer argument".to_string());
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(name) }
+            .to_str()
+            .map_err(|_| "checksum name is not valid UTF-8".to_string())?;
+        let data = if input_len == 0 {
+            &[][..]
+        } else {
+            if input.is_null() {
+                return Err("checksum input is null".to_string());
+            }
+            // SAFETY: caller guarantees readability for input_len.
+            unsafe { std::slice::from_raw_parts(input, input_len) }
+        };
+        // SAFETY: caller guarantees state is readable for 8 bytes.
+        let state_bytes = unsafe { std::slice::from_raw_parts(state, 8) };
+        let raw = u64::from_le_bytes(
+            state_bytes
+                .try_into()
+                .map_err(|_| "bad state".to_string())?,
+        );
+        let next = match name {
+            "crc32" => u64::from(omnizip_checksum::crc32_update_raw(raw as u32, data)),
+            "crc64" | "crc64-xz" => omnizip_checksum::crc64::crc64_xz_update_raw(raw, data),
+            other => {
+                return Err(format!(
+                    "unknown checksum '{other}' (available: crc32, crc64)"
+                ))
+            }
+        };
+        // SAFETY: caller guarantees out_state is writable for 8 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(next.to_le_bytes().as_ptr(), out_state, 8) };
+        Ok(())
+    });
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(msg)) => {
+            set_last_error(msg);
+            -1
+        }
+        Err(_) => {
+            set_last_error("checksum panicked".into());
+            -1
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3030,6 +3787,222 @@ mod tests {
             unsafe { ozip_free(ptr, out_len) };
             unsafe { ozip_free(dec, dec_len) };
         }
+    }
+
+    #[test]
+    fn new_lzma_family_codecs_roundtrip_and_unknown_length() {
+        let data = sample(20_000);
+        for name in [
+            "lzma1:lc=3,lp=0,pb=2,dict=4194304",
+            "lzma1:lc=2,lp=1,pb=1,dict=65536,optimal=1",
+            "lzma2:lc=3,lp=0,pb=2,dict=8388608,standalone=1",
+            "lzma2:lc=3,lp=0,pb=2,dict=65536,standalone=0",
+            "lzma-alone:lc=3,lp=0,pb=2,dict=4194304,size=unknown",
+            "lzma-alone:lc=3,lp=0,pb=2,dict=65536",
+            "lzip",
+        ] {
+            roundtrip(name, 5, &data);
+        }
+        for name in [
+            "lzma-alone:lc=3,lp=0,pb=2,dict=4194304,size=unknown",
+            "lzma2:lc=3,lp=0,pb=2,dict=8388608,standalone=1",
+            "lzma1:lc=3,lp=0,pb=2,dict=4194304,eopm=1",
+            "lzip",
+        ] {
+            let cname = CString::new(name).unwrap();
+            let mut out_len = 0_usize;
+            let ptr = unsafe {
+                ozip_compress(cname.as_ptr(), data.as_ptr(), data.len(), 5, &mut out_len)
+            };
+            assert!(!ptr.is_null(), "{name} compress: {}", unsafe {
+                std::ffi::CStr::from_ptr(ozip_last_error()).to_string_lossy()
+            });
+            let mut dec_len = 0_usize;
+            let dec =
+                unsafe { ozip_decompress(cname.as_ptr(), ptr, out_len, usize::MAX, &mut dec_len) };
+            assert!(!dec.is_null(), "{name} unknown decode: {}", unsafe {
+                std::ffi::CStr::from_ptr(ozip_last_error()).to_string_lossy()
+            });
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(dec, dec_len) },
+                data.as_slice(),
+                "{name}"
+            );
+            unsafe { ozip_free(ptr, out_len) };
+            unsafe { ozip_free(dec, dec_len) };
+        }
+    }
+
+    #[test]
+    fn lzma2_standalone_property_byte_matches_ruby_formula() {
+        let name = CString::new("lzma2:lc=3,lp=0,pb=2,dict=8388608,standalone=1").unwrap();
+        let data = sample(100);
+        let mut out_len = 0_usize;
+        let ptr =
+            unsafe { ozip_compress(name.as_ptr(), data.as_ptr(), data.len(), 5, &mut out_len) };
+        assert!(!ptr.is_null());
+        let encoded = unsafe { std::slice::from_raw_parts(ptr, out_len) };
+        assert_eq!(encoded[0], 22, "8 MiB LZMA2 property byte");
+        unsafe { ozip_free(ptr, out_len) };
+    }
+
+    #[test]
+    fn filters_ruby_compat_and_checksums() {
+        use std::ffi::CStr;
+        let input = b"\xE8\x00\x00\x00\x00";
+        let name = CString::new("bcj-x86").unwrap();
+        let mut out_len = 0_usize;
+        let ptr = unsafe {
+            ozip_filter(
+                name.as_ptr(),
+                1,
+                0,
+                input.as_ptr(),
+                input.len(),
+                &mut out_len,
+            )
+        };
+        assert!(!ptr.is_null(), "{}", unsafe {
+            CStr::from_ptr(ozip_last_error()).to_string_lossy()
+        });
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(ptr, out_len) },
+            b"\xE8\x05\x00\x00\x00"
+        );
+        let mut back_len = 0_usize;
+        let back = unsafe { ozip_filter(name.as_ptr(), 0, 0, ptr, out_len, &mut back_len) };
+        assert!(!back.is_null());
+        assert_eq!(unsafe { std::slice::from_raw_parts(back, back_len) }, input);
+        unsafe { ozip_free(ptr, out_len) };
+        unsafe { ozip_free(back, back_len) };
+
+        // checksum raw state: CRC32("123456789") final = 0xCBF43926
+        let cname = CString::new("crc32").unwrap();
+        let mut state = [0u8; 8];
+        state[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut out = [0u8; 8];
+        let chunks: [&[u8]; 2] = [b"1234", b"56789"];
+        for chunk in chunks {
+            let rc = unsafe {
+                ozip_checksum_update(
+                    cname.as_ptr(),
+                    state.as_ptr(),
+                    chunk.as_ptr(),
+                    chunk.len(),
+                    out.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, 0);
+            state = out;
+        }
+        let raw = u32::from_le_bytes(state[..4].try_into().unwrap());
+        assert_eq!(!raw, 0xCBF4_3926);
+
+        let c64 = CString::new("crc64").unwrap();
+        let mut state64 = [0u8; 8];
+        state64.copy_from_slice(&u64::MAX.to_le_bytes());
+        let rc = unsafe {
+            ozip_checksum_update(
+                c64.as_ptr(),
+                state64.as_ptr(),
+                b"123456789".as_ptr(),
+                9,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let raw64 = u64::from_le_bytes(out);
+        assert_eq!(!raw64, 0x995D_C9BB_DF19_39FA);
+    }
+
+    #[test]
+    fn lzma2_decode_reports_consumed_bytes() {
+        let data = sample(5000);
+        let opts = omnizip_lzma::LzmaOptions {
+            dict_size: 1 << 16,
+            ..Default::default()
+        };
+        let stream = omnizip_lzma::encode_lzma2_stream_with_options(&data, &opts).unwrap();
+        let mut with_trailing = stream.clone();
+        with_trailing.extend_from_slice(b"TRAILING-PADDING-CHECK");
+        let mut consumed = 0_usize;
+        let mut out_len = 0_usize;
+        let ptr = unsafe {
+            ozip_lzma2_decode(
+                0,
+                1 << 16,
+                with_trailing.as_ptr(),
+                with_trailing.len(),
+                &mut consumed,
+                &mut out_len,
+            )
+        };
+        assert!(!ptr.is_null(), "{}", unsafe {
+            std::ffi::CStr::from_ptr(ozip_last_error()).to_string_lossy()
+        });
+        assert_eq!(consumed, stream.len());
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(ptr, out_len) },
+            data.as_slice()
+        );
+        unsafe { ozip_free(ptr, out_len) };
+    }
+
+    #[test]
+    fn xz_delta_handle_is_stateful() {
+        let data: Vec<u8> = (0..600u32).map(|i| (i * 3) as u8).collect();
+        let enc = unsafe { ozip_xz_delta_new(4) };
+        let dec = unsafe { ozip_xz_delta_new(4) };
+        assert!(!enc.is_null() && !dec.is_null());
+        let mut out_len = 0_usize;
+        let e1 = unsafe { ozip_xz_delta_process(enc, 1, data.as_ptr(), 300, &mut out_len) };
+        assert!(!e1.is_null());
+        let e1v = unsafe { std::slice::from_raw_parts(e1, out_len) }.to_vec();
+        unsafe { ozip_free(e1, out_len) };
+        let e2 = unsafe { ozip_xz_delta_process(enc, 1, data[300..].as_ptr(), 300, &mut out_len) };
+        assert!(!e2.is_null());
+        let e2v = unsafe { std::slice::from_raw_parts(e2, out_len) }.to_vec();
+        unsafe { ozip_free(e2, out_len) };
+
+        let d1 = unsafe { ozip_xz_delta_process(dec, 0, e1v.as_ptr(), e1v.len(), &mut out_len) };
+        assert!(!d1.is_null());
+        let d1v = unsafe { std::slice::from_raw_parts(d1, out_len) }.to_vec();
+        unsafe { ozip_free(d1, out_len) };
+        let d2 = unsafe { ozip_xz_delta_process(dec, 0, e2v.as_ptr(), e2v.len(), &mut out_len) };
+        assert!(!d2.is_null());
+        let d2v = unsafe { std::slice::from_raw_parts(d2, out_len) }.to_vec();
+        unsafe { ozip_free(d2, out_len) };
+        let mut joined = d1v;
+        joined.extend_from_slice(&d2v);
+        assert_eq!(joined, data);
+        unsafe {
+            ozip_xz_delta_close(enc);
+            ozip_xz_delta_close(dec);
+        }
+    }
+
+    #[test]
+    fn bcj2_decode_ffi_passes_through_no_branch_stream() {
+        let main = b"plain x86 bytes without branches";
+        let mut out_len = 0_usize;
+        let out = unsafe {
+            ozip_bcj2_decode(
+                main.as_ptr(),
+                main.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0x1000,
+                main.len(),
+                &mut out_len,
+            )
+        };
+        assert!(!out.is_null());
+        assert_eq!(unsafe { std::slice::from_raw_parts(out, out_len) }, main);
+        unsafe { ozip_free(out, out_len) };
     }
 
     #[test]

@@ -70,8 +70,8 @@ pub use encoder::alone::{
 pub use encoder::lzma2::encode_lzma2_stream_with_options;
 pub use encoder::xz::xz_compress_with_options;
 pub use encoder::{lzip_compress, lzma_alone_compress, xz_compress, Lzma1Encoder, MatchFinder};
-pub use lzip::lzip_decompress;
-pub use lzma2::decode_lzma2_stream;
+pub use lzip::{decode_dict_size, encode_dict_size, lzip_decompress};
+pub use lzma2::{decode_lzma2_stream, decode_lzma2_stream_with_dict};
 pub use r#match::Match;
 pub use range_coder::{RangeDecoder, RangeEncoder};
 pub use state::{LzmaState, LIT_STATES, MATCH_STATES, NUM_STATES, REP_STATES, SHORT_REP_STATES};

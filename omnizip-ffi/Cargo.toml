@@ -38,5 +38,7 @@ omnizip-iso.workspace = true
 omnizip-rpm.workspace = true
 omnizip-xar.workspace = true
 omnizip-ole.workspace = true
+omnizip-filters.workspace = true
+omnizip-checksum.workspace = true
 
 [dev-dependencies]

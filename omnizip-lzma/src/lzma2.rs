@@ -43,13 +43,29 @@ use crate::LzmaError;
 /// bytes, or any underlying LZMA1 decode error.
 #[allow(clippy::similar_names)]
 pub fn decode_lzma2_stream(input: &[u8]) -> Result<(Vec<u8>, usize), LzmaError> {
+    decode_lzma2_stream_with_dict(input, 1 << 24)
+}
+
+/// Decode a complete LZMA2 stream with an explicit declared dictionary
+/// size (the XZ filter property / standalone property byte / 7z coder
+/// property). Match distances outside the retained window are corrupt.
+///
+/// # Errors
+///
+/// Returns [`LzmaError::Corrupt`] on truncation, invalid control
+/// bytes, an out-of-window match distance, or any underlying LZMA1
+/// decode error.
+#[allow(clippy::similar_names)]
+pub fn decode_lzma2_stream_with_dict(
+    input: &[u8],
+    dict_size: u32,
+) -> Result<(Vec<u8>, usize), LzmaError> {
     let mut output = Vec::new();
     let mut cursor = 0usize;
     let mut decoder: Option<Lzma1Decoder> = None;
     let mut lc: u32 = 3;
     let mut lp: u32 = 0;
     let mut pb: u32 = 2;
-    let dict_size: u32 = 1 << 24;
 
     let mut first_chunk = true;
     // Properties are established only by reset-level-2/3 LZMA chunks
@@ -61,7 +77,8 @@ pub fn decode_lzma2_stream(input: &[u8]) -> Result<(Vec<u8>, usize), LzmaError> 
     loop {
         if cursor >= input.len() {
             return Err(LzmaError::Corrupt {
-                reason: "LZMA2 stream truncated: missing control byte".into(),
+                reason: "LZMA2 stream truncated: missing control byte (unexpected end of stream)"
+                    .into(),
             });
         }
         let control = input[cursor];
@@ -159,9 +176,9 @@ pub fn decode_lzma2_stream(input: &[u8]) -> Result<(Vec<u8>, usize), LzmaError> 
             // shared with the outer state, so they intentionally repeat.
             let lp_in = remainder / 9;
             let lc_in = remainder - (lp_in * 9);
-            if lc_in + lp_in > 4 {
+            if lc_in > 8 || lp_in > 4 || pb_in > 4 || lc_in + lp_in > 4 {
                 return Err(LzmaError::Corrupt {
-                    reason: format!("LZMA2 properties lc({lc_in}) + lp({lp_in}) > 4"),
+                    reason: format!("invalid LZMA2 properties lc={lc_in} lp={lp_in} pb={pb_in}"),
                 });
             }
             lc = lc_in;

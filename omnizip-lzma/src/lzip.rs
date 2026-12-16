@@ -182,6 +182,20 @@ pub fn decode_dict_size(code: u8) -> u32 {
     }
 }
 
+/// Encode a dictionary size as the largest standard dict-size code
+/// whose decoded size is at least `dict_size` (matches the lzma2
+/// property byte formula used by lzip/xz). Codes are 0..=40; values
+/// above the representable range map to 40 (`u32::MAX` on decode).
+#[must_use]
+pub fn encode_dict_size(dict_size: u32) -> u8 {
+    for code in 0..=40u8 {
+        if decode_dict_size(code) >= dict_size {
+            return code;
+        }
+    }
+    40
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

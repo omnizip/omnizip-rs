@@ -7,7 +7,7 @@
 
 use crate::crc32::crc32;
 use crate::encoder::Lzma1Encoder;
-use crate::lzip::{decode_dict_size, LZIP_HEADER_SIZE, LZIP_MAGIC, LZIP_TRAILER_SIZE};
+use crate::lzip::{encode_dict_size, LZIP_HEADER_SIZE, LZIP_MAGIC, LZIP_TRAILER_SIZE};
 use crate::LzmaError;
 
 const LZIP_LC: u32 = 3;
@@ -16,20 +16,6 @@ const LZIP_PB: u32 = 2;
 
 /// Dict size code that decodes to 4 MiB (lzip's typical default).
 const DICT_SIZE: u32 = 4 * 1024 * 1024;
-
-/// Encode the `dict_size` byte that lzip's decoder expects. Inverse
-/// of `lzip::decode_dict_size`.
-fn encode_dict_size_byte(dict_size: u32) -> u8 {
-    // Smallest code whose decoded size covers `dict_size`. The old
-    // descending scan always hit 40 (whose decode saturates to
-    // u32::MAX), emitting an out-of-range byte that lzip/xz reject.
-    for code in 0..=40u8 {
-        if decode_dict_size(code) >= dict_size {
-            return code;
-        }
-    }
-    40
-}
 
 /// Compress `input` as a single-member lzip file.
 ///
@@ -42,11 +28,11 @@ pub fn lzip_compress(input: &[u8]) -> Result<Vec<u8>, LzmaError> {
     // Header: magic + version (1) + dict_size_code.
     out.extend_from_slice(&LZIP_MAGIC);
     out.push(1); // version 1
-    let dict_size_byte = encode_dict_size_byte(DICT_SIZE);
+    let dict_size_byte = encode_dict_size(DICT_SIZE);
     out.push(dict_size_byte);
 
     // LZMA1 stream (with EOPM).
-    let encoder = Lzma1Encoder::new(LZIP_LC, LZIP_LP, LZIP_PB);
+    let encoder = Lzma1Encoder::with_dict_size(LZIP_LC, LZIP_LP, LZIP_PB, DICT_SIZE);
     let lzma_stream = encoder.encode(input);
 
     // Lzip trailer (20 bytes): CRC32 + data_size (LE u64) + member_size (LE u64).

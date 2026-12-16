@@ -192,7 +192,7 @@ pub fn lzma_alone_compress_with_options(
     out.extend_from_slice(&options.dict_size.to_le_bytes());
     out.extend_from_slice(&(input.len() as u64).to_le_bytes());
 
-    let mut encoder = Lzma1Encoder::new(lc, lp, pb);
+    let mut encoder = Lzma1Encoder::with_dict_size(lc, lp, pb, options.dict_size);
     if options.use_bt4 {
         encoder = encoder.with_bt4();
     }
