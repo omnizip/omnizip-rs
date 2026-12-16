@@ -148,9 +148,17 @@ pub fn decompress_with_metadata(input: &[u8]) -> Result<(GzipMetadata, Vec<u8>),
 }
 
 fn decompress_member(input: &[u8], start: usize, out: &mut Vec<u8>) -> Result<usize, ArchiveError> {
-    let ((meta, flags), data_offset) = parse_header_at(input, start)?;
+    let ((meta, flags), mut data_offset) = parse_header_at(input, start)?;
 
     let _ = meta;
+
+    // Legacy double-header members (written before the RFC 1952 fix)
+    // carry zlib's own 10-byte GZIP header before the raw DEFLATE
+    // body; the Ruby reader skips it. A raw DEFLATE stream cannot
+    // start with 1F 8B (the low three bits would be reserved BTYPE 3).
+    if input.get(data_offset..data_offset + 2) == Some(&GZIP_MAGIC) {
+        data_offset += 10;
+    }
 
     // Find the DEFLATE stream end by inflating from data_offset: the
     // in-house inflate returns the output; we then need to know how
@@ -312,6 +320,23 @@ mod tests {
         let mut both = a;
         both.append(&mut b);
         assert_eq!(decompress(&both).unwrap(), b"first second");
+    }
+
+    #[test]
+    fn legacy_double_header_member_decodes() {
+        // Member written by the pre-fix writer: outer RFC 1952 header
+        // followed by zlib's own 10-byte gzip header and raw DEFLATE.
+        let legacy: [u8; 62] = [
+            0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x1F, 0x8B, 0x08, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0xCB, 0x49, 0x4D, 0x4F, 0x4C, 0xAE, 0x54, 0x48,
+            0xC9, 0x2F, 0x4D, 0xCA, 0x49, 0x55, 0xC8, 0x48, 0x4D, 0x4C, 0x49, 0x2D, 0x52, 0x28,
+            0x48, 0xAC, 0xCC, 0xC9, 0x4F, 0x4C, 0x51, 0xC8, 0x19, 0x3E, 0x92, 0x00, 0x92, 0xF1,
+            0x42, 0x7B, 0xE8, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            decompress(&legacy).unwrap(),
+            b"legacy double header payload ".repeat(8)
+        );
     }
 
     #[test]
