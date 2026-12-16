@@ -6,7 +6,7 @@
 //! `DeflateConst.h` (the reference implementation our oracle `7zz`
 //! runs): the 32-entry distance alphabet (codes 30/31 carry 14 extra
 //! bits, covering the full 64 KiB window) and length code 285 with
-//! 16 extra bits (base 227, lengths up to 65 538).
+//! 16 extra bits (base 3, lengths up to 65 538).
 //!
 //! The legacy Ruby-invented container (see `container.rs`) is kept
 //! only for streams this codec itself produced before the wire layer
@@ -17,10 +17,10 @@
 
 /// Length-code bases: `length = LEN_START[code - 257] + 3 + extra`.
 /// Index 28 (wire code 285) is the Deflate64 extension — 16 extra
-/// bits, base 224 (i.e. length 227 + extra).
+/// bits, base 0 (lengths 3..=65 538, 7-Zip's kLenStart64).
 const LEN_START: [u32; 29] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128,
-    160, 192, 224, 224,
+    160, 192, 224, 0,
 ];
 const LEN_BITS: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 16,
@@ -81,7 +81,7 @@ impl Huffman {
         let mut first: i32 = 0;
         let mut index: i32 = 0;
         for len in 1..16 {
-            code |= br.bit() as i32;
+            code |= i32::from(br.bit()?);
             let count = i32::from(self.counts[len]);
             if code - count < first {
                 return Ok(self.symbols[(index + (code - first)) as usize]);
@@ -103,27 +103,26 @@ struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
-    fn bit(&mut self) -> u8 {
-        if self.pos >> 3 >= self.data.len() {
-            self.pos = self.data.len() * 8 + 16; // force later reads to fail closed
-            return 0;
+    fn bit(&mut self) -> Result<u8, String> {
+        if self.pos >= self.data.len() * 8 {
+            return Err("truncated Deflate64 stream".into());
         }
         let v = (self.data[self.pos >> 3] >> (self.pos & 7)) & 1;
         self.pos += 1;
-        v
+        Ok(v)
     }
-    fn bits(&mut self, n: u8) -> u32 {
+    fn bits(&mut self, n: u8) -> Result<u32, String> {
         let mut v = 0u32;
         for i in 0..u32::from(n) {
-            v |= u32::from(self.bit()) << i;
+            v |= u32::from(self.bit()?) << i;
         }
-        v
+        Ok(v)
     }
     fn byte_align(&mut self) {
         self.pos = self.pos.div_ceil(8) * 8;
     }
-    fn exhausted(&self) -> bool {
-        self.pos > self.data.len() * 8
+    fn at_end(&self) -> bool {
+        self.pos >= self.data.len() * 8
     }
 }
 
@@ -143,37 +142,31 @@ pub fn inflate64(input: &[u8]) -> Result<Vec<u8>, String> {
     };
     let mut out: Vec<u8> = Vec::new();
     loop {
-        if br.exhausted() {
-            return Err("truncated stream: no final block".into());
+        if br.at_end() {
+            return Err("truncated Deflate64 stream: no final block".into());
         }
-        let bfinal = br.bit();
-        let btype = br.bits(2);
+        let bfinal = br.bit()?;
+        let btype = br.bits(2)?;
         match btype {
             0 => {
-                if std::env::var_os("D64_TRACE").is_some() {
-                    eprintln!("stored block entering at bit {}, out={}", br.pos, out.len());
-                }
                 br.byte_align();
-                if br.pos >> 3 >= input.len().saturating_sub(4) {
-                    return Err("truncated stored block header".into());
-                }
                 let p = br.pos >> 3;
+                if p + 4 > input.len() {
+                    return Err("truncated Deflate64 stored block header".into());
+                }
                 let len = u16::from_le_bytes([input[p], input[p + 1]]) as usize;
                 let nlen = u16::from_le_bytes([input[p + 2], input[p + 3]]);
                 if nlen != !(len as u16) {
-                    return Err("stored block LEN/NLEN mismatch".into());
+                    return Err("Deflate64 stored block LEN/NLEN mismatch".into());
                 }
-                let p = p + 4;
-                if p + len > input.len() {
-                    return Err("stored block overruns input".into());
+                let body = p + 4;
+                if body + len > input.len() {
+                    return Err("truncated Deflate64 stored block".into());
                 }
-                out.extend_from_slice(&input[p..p + len]);
-                br.pos = (p + len) * 8;
+                out.extend_from_slice(&input[body..body + len]);
+                br.pos = (body + len) * 8;
             }
             1 | 2 => {
-                if std::env::var_os("D64_TRACE").is_some() {
-                    eprintln!("block btype={btype} bitpos={}", br.pos);
-                }
                 let (lit_lengths, dist_lengths): (Vec<u8>, Vec<u8>) = if btype == 1 {
                     let mut lit = vec![0u8; 288];
                     for (i, l) in lit.iter_mut().enumerate() {
@@ -191,8 +184,8 @@ pub fn inflate64(input: &[u8]) -> Result<Vec<u8>, String> {
                 let lit_h = Huffman::new(&lit_lengths)?;
                 let dist_h = Huffman::new(&dist_lengths)?;
                 loop {
-                    if br.exhausted() {
-                        return Err("truncated stream inside a block".into());
+                    if br.at_end() {
+                        return Err("truncated Deflate64 stream inside a block".into());
                     }
                     let sym = lit_h.decode(&mut br)?;
                     match sym {
@@ -200,25 +193,25 @@ pub fn inflate64(input: &[u8]) -> Result<Vec<u8>, String> {
                         256 => break,
                         257..=285 => {
                             let i = (sym - 257) as usize;
-                            let length = LEN_START[i] + 3 + br.bits(LEN_BITS[i]);
+                            let length = LEN_START[i] + 3 + br.bits(LEN_BITS[i])?;
                             let dsym = dist_h.decode(&mut br)? as usize;
                             if dsym >= 32 {
-                                return Err(format!("invalid distance code {dsym}"));
+                                return Err(format!("invalid Deflate64 distance code {dsym}"));
                             }
-                            let dist = DIST_START[dsym] + 1 + br.bits(DIST_BITS[dsym]);
+                            let dist = DIST_START[dsym] + 1 + br.bits(DIST_BITS[dsym])?;
                             if dist as usize > out.len() {
                                 return Err(format!(
-                                    "distance {dist} exceeds output so far ({} bytes)",
+                                    "Deflate64 distance {dist} exceeds output so far ({} bytes)",
                                     out.len()
                                 ));
                             }
                             copy_overlap(&mut out, dist as usize, length as usize);
                         }
-                        _ => return Err(format!("invalid literal/length code {sym}")),
+                        _ => return Err(format!("invalid Deflate64 length code {sym}")),
                     }
                 }
             }
-            _ => return Err("reserved block type 3".into()),
+            _ => return Err("invalid Deflate64 block type 3 (reserved)".into()),
         }
         if bfinal == 1 {
             return Ok(out);
@@ -227,50 +220,44 @@ pub fn inflate64(input: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn read_dynamic_tables(br: &mut BitReader) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let hlit = br.bits(5) as usize + 257;
-    let hdist = br.bits(5) as usize + 1;
-    let hclen = br.bits(4) as usize + 4;
+    let hlit = br.bits(5)? as usize + 257;
+    let hdist = br.bits(5)? as usize + 1;
+    let hclen = br.bits(4)? as usize + 4;
     if hlit > 288 || hdist > 32 {
         return Err(format!(
-            "dynamic header out of range: HLIT {hlit} HDIST {hdist}"
+            "Deflate64 dynamic header out of range: HLIT {hlit} HDIST {hdist}"
         ));
     }
     let mut cl_lengths = [0u8; 19];
     for &ord in CODE_LENGTH_ORDER.iter().take(hclen) {
-        cl_lengths[ord] = br.bits(3) as u8;
+        cl_lengths[ord] = br.bits(3)? as u8;
     }
     let cl_h = Huffman::new(&cl_lengths)?;
-    let mut lengths: Vec<u8> = Vec::with_capacity(hlit + hdist);
-    while lengths.len() < hlit + hdist {
+    let total = hlit + hdist;
+    let mut lengths: Vec<u8> = Vec::with_capacity(total);
+    while lengths.len() < total {
         let sym = cl_h.decode(br)?;
-        match sym {
-            0..=15 => lengths.push(sym as u8),
+        let (count, value) = match sym {
+            0..=15 => {
+                lengths.push(sym as u8);
+                continue;
+            }
             16 => {
-                let prev = *lengths
-                    .last()
-                    .ok_or("code-length repeat with no previous")?;
-                let n = 3 + br.bits(2);
-                for _ in 0..n {
-                    lengths.push(prev);
-                }
+                let Some(&prev) = lengths.last() else {
+                    return Err("Deflate64 code-length repeat with no previous length".into());
+                };
+                (3 + br.bits(2)? as usize, prev)
             }
-            17 => {
-                let n = 3 + br.bits(3);
-                for _ in 0..n {
-                    lengths.push(0);
-                }
-            }
-            18 => {
-                let n = 11 + br.bits(7);
-                for _ in 0..n {
-                    lengths.push(0);
-                }
-            }
-            _ => return Err("invalid code-length symbol".into()),
+            17 => (3 + br.bits(3)? as usize, 0),
+            18 => (11 + br.bits(7)? as usize, 0),
+            _ => return Err(format!("invalid Deflate64 code-length symbol {sym}")),
+        };
+        if lengths.len() + count > total {
+            return Err("Deflate64 code-length run overflows HLIT+HDIST".into());
         }
-    }
-    if lengths.len() > hlit + hdist {
-        return Err("code-length run overflows HLIT+HDIST".into());
+        for _ in 0..count {
+            lengths.push(value);
+        }
     }
     Ok((lengths[..hlit].to_vec(), lengths[hlit..].to_vec()))
 }
@@ -363,8 +350,8 @@ impl BitWriter {
 }
 
 /// Wire length encoding under Deflate64 semantics: code 285 carries
-/// 16 extra bits (base 227) — the legacy table's "285 = fixed 258"
-/// is STANDARD deflate and would decode as 227 in a d64 reader.
+/// 16 extra bits over base 3 (lengths 3..=65 538). Standard deflate's
+/// fixed 258 for 285 does not apply.
 fn wire_length_encode(length: usize) -> (usize, u32, u8) {
     let mut idx = 0usize;
     while idx < 28 {
@@ -377,8 +364,8 @@ fn wire_length_encode(length: usize) -> (usize, u32, u8) {
         }
         idx += 1;
     }
-    // Code 285: length 227..65538 (16 extra bits).
-    (285, (length - 227) as u32, 16)
+    let clamped = length.clamp(3, 65_538);
+    (285, (clamped - 3) as u32, 16)
 }
 
 fn wire_distance_encode(distance: usize) -> (usize, u32, u8) {
