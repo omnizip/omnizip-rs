@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Close write-side parity gaps across zip, tar, cpio, and xar by @[object]
+
 ### Fixed
 
 - Tar uname/gname, RAR5 attrs, CPIO odc by @[object]

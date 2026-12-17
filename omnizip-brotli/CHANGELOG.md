@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Restore quality tiers for q2-11 defaults by @[object]
+
+### Other
+
 - Reject over-subscribed Huffman code lengths by @[object]
 
 ### Fixed
