@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Close write-side parity gaps across zip, tar, cpio, and xar by @[object]
+
 ### Fixed
 
 - #[expect(..., reason=)] is post-1.75 syntax — restore the floor by @[object]

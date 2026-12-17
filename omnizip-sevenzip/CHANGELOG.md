@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Close write-side parity gaps across zip, tar, cpio, and xar by @[object]
+
 ### Other
 
 - BCJ2 folders + cpio: old portable (odc) — the last excavate corpus gaps ([#759](https://github.com/omnizip/omnizip-rs/pull/759)) by @[object]
