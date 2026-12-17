@@ -138,14 +138,9 @@ impl BrotliCodec {
         plaintext: &[u8],
         options: BrotliOptions<'_>,
     ) -> Result<Vec<u8>, OmnizipError> {
-        let _ = (
-            options.quality,
-            options.window_size,
-            options.mode,
-            options.custom_dictionary,
-        );
-        // Use vendored encoder — produces Huffman-coded Brotli.
-        Ok(fast_encoder::vendored_compress(plaintext))
+        let _ = (options.window_size, options.mode, options.custom_dictionary);
+        let quality = options.quality.unwrap_or(DEFAULT_QUALITY).clamp(0, 11);
+        Ok(from_spec_encoder::compress_with_quality(plaintext, quality))
     }
 }
 

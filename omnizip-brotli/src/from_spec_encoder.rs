@@ -485,41 +485,27 @@ pub fn compress_with_quality(input: &[u8], quality: i32) -> Vec<u8> {
         return empty_frame();
     }
 
-    // Q1 — and, since v0.21.96, Q5 — ship the two-pass fragment tier
-    // (transliterated BrotliCompressBlockFast): byte-exact with the
-    // CLI's q1 on most content at a fraction of its time. The Q5
-    // routing is the owner-authorized size-for-time trade (task 41):
-    // the from-spec greedy tier measured I 2.1-2.5 across the q5
-    // board column (the per-position safe-Rust floor vs the
-    // reference's H6), while the two-pass tier lands I 0.12-0.43 on
-    // every cell — at the cost of q1-class output sizes (S
-    // 1.15-1.70 vs the greedy's 0.80-1.01; q5's output is no longer
-    // smaller than q4's — the tier semantic change IS the trade).
-    // BROTLI_NO_TP_Q5 restores the greedy tier; BROTLI_FS_Q1
-    // restores the from-spec path for q1.
+    // Q1 ships the two-pass fragment tier (transliterated
+    // BrotliCompressBlockFast): byte-exact with the CLI's q1 on most
+    // content at a fraction of its time. BROTLI_FS_Q1 restores the
+    // from-spec path for q1.
     if q == 1 && !env_flag!("BROTLI_FS_Q1") {
         return crate::fast_encoder::compress_two_pass_q1(input);
     }
-    // Fragment-tier band (v0.21.97, task 42): q2-9 ride the two-pass
-    // tier, and q10-11 do for inputs below the contest gate — no
-    // per-position tier crosses the I=1.3 bar (tasks 40/41: every
-    // greedy/q3/zopfli shape measures >=2.0x the reference's per-op
-    // cost; the contest's fixed emissions dominate small inputs).
-    // q10-11 keep the zopfli contest for inputs >= BROTLI_CONTEST_MIN
-    // (default 2 MiB), where the tier's ratio value is real (csv2m q11
-    // S 0.789 at 1.5 MiB, fits q11 T 0.59, words q11 1.18) — below it
-    // the contest's fixed emissions dominate and the fragment tier
-    // wins I outright. BROTLI_NO_TP_Q5 restores the greedy/zopfli
-    // tiers for q2-9; BROTLI_CONTEST_MIN=0 forces the contest for
-    // every input.
-    let contest_min: usize = std::env::var("BROTLI_CONTEST_MIN")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2 << 20);
-    let tp_band = (q >= 2 && q <= 9 && !env_flag!("BROTLI_NO_TP_Q5"))
-        || (q >= 10 && input.len() < contest_min);
-    if tp_band && !env_flag!("BROTLI_FS_Q1") {
-        return crate::fast_encoder::compress_two_pass_q1(input);
+    // Opt-in legacy fragment band (BROTLI_TP_BAND=1; default off):
+    // routes q2-9 and q10-11 below BROTLI_CONTEST_MIN through the q1
+    // two-pass tier for q1-class speed at q1-class output sizes.
+    // Kept as an escape hatch for callers that prioritise encode time
+    // over ratio; the default routing uses the quality tiers.
+    if env_flag!("BROTLI_TP_BAND") && !env_flag!("BROTLI_NO_TP_Q5") {
+        let contest_min: usize = std::env::var("BROTLI_CONTEST_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2 << 20);
+        let tp_band = (q >= 2 && q <= 9) || (q >= 10 && input.len() < contest_min);
+        if tp_band && !env_flag!("BROTLI_FS_Q1") {
+            return crate::fast_encoder::compress_two_pass_q1(input);
+        }
     }
 
     // Inputs ≤ 1 MiB: single metablock, Huffman or uncompressed.
