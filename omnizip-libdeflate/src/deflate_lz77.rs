@@ -290,9 +290,26 @@ pub fn deflate_fixed_huffman_at(input: &[u8], level: u8) -> Result<Option<Vec<u8
         return Ok(None);
     }
     let tokens = collect_tokens_with(input, &params_for_level(level));
-    let mut encoder = Lz77Encoder::new(input.len() + 32);
-    encoder.encode_tokens(&tokens)?;
-    Ok(Some(encoder.finish()))
+    Ok(Some(deflate_fixed_huffman_from_tokens(
+        input.len(),
+        &tokens,
+    )?))
+}
+
+/// Encode a precomputed token stream as a fixed-Huffman block. Lets
+/// callers reuse one LZ77 pass for the fixed and dynamic candidates.
+///
+/// # Errors
+///
+/// Returns [`OmnizipError::Corrupt`] only on arithmetic overflow
+/// (shouldn't happen for any plausible input).
+pub fn deflate_fixed_huffman_from_tokens(
+    input_len: usize,
+    tokens: &[Lz77Token],
+) -> Result<Vec<u8>, OmnizipError> {
+    let mut encoder = Lz77Encoder::new(input_len + 32);
+    encoder.encode_tokens(tokens)?;
+    Ok(encoder.finish())
 }
 
 struct Lz77Encoder {
@@ -459,13 +476,13 @@ impl MatchFinder {
             if cand + MIN_MATCH <= input.len()
                 && input[cand..cand + MIN_MATCH] == input[pos..pos + MIN_MATCH]
             {
-                let mut len = MIN_MATCH;
-                while len < max_len
-                    && cand + len < input.len()
-                    && input[cand + len] == input[pos + len]
-                {
-                    len += 1;
-                }
+                let len = MIN_MATCH
+                    + common_prefix_len(
+                        input,
+                        cand + MIN_MATCH,
+                        pos + MIN_MATCH,
+                        max_len - MIN_MATCH,
+                    );
                 if len > best_len {
                     best_len = len;
                     best_dist = dist;
@@ -485,6 +502,34 @@ impl MatchFinder {
             None
         }
     }
+}
+
+/// Length of the common prefix of `input[a..]` and `input[b..]`,
+/// capped at `max_len`. Compares eight bytes at a time.
+#[inline]
+fn common_prefix_len(input: &[u8], a: usize, b: usize, max_len: usize) -> usize {
+    let mut len = 0usize;
+    while len + 8 <= max_len {
+        let xa = u64::from_le_bytes(
+            input[a + len..a + len + 8]
+                .try_into()
+                .expect("8 bytes in bounds"),
+        );
+        let xb = u64::from_le_bytes(
+            input[b + len..b + len + 8]
+                .try_into()
+                .expect("8 bytes in bounds"),
+        );
+        let diff = xa ^ xb;
+        if diff != 0 {
+            return len + (diff.trailing_zeros() as usize / 8);
+        }
+        len += 8;
+    }
+    while len < max_len && input[a + len] == input[b + len] {
+        len += 1;
+    }
+    len
 }
 
 /// 15-bit hash of 3 bytes (DEFLATE minimum match), mirroring zlib's

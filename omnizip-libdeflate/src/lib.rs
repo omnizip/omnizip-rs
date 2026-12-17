@@ -186,10 +186,24 @@ fn deflate_wire(plaintext: &[u8], level: u8) -> Result<Vec<u8>, OmnizipError> {
             }
         }
     };
-    pick(deflate_dynamic::deflate_dynamic_huffman_at(
-        plaintext, tier,
+    // One LZ77 parse feeds both the dynamic- and fixed-Huffman
+    // candidates (previously each re-ran the match finder).
+    let tokens = if plaintext.len() >= 32 {
+        deflate_lz77::collect_tokens_with(plaintext, &deflate_lz77::params_for_level(tier))
+    } else {
+        Vec::new()
+    };
+    pick(deflate_dynamic::deflate_dynamic_huffman_from_tokens(
+        &tokens,
     )?);
-    pick(deflate_lz77::deflate_fixed_huffman_at(plaintext, tier)?);
+    pick(if plaintext.len() >= deflate_lz77::LZ77_MIN_INPUT {
+        Some(deflate_lz77::deflate_fixed_huffman_from_tokens(
+            plaintext.len(),
+            &tokens,
+        )?)
+    } else {
+        None
+    });
     pick(Some(deflate::deflate_stored(plaintext)?));
     best.ok_or_else(|| OmnizipError::EncodeFailed {
         codec: CodecId::LIBDEFLATE,
