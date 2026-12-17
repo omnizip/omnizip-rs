@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Expose the RAR4 STORE writer over FFI by @[object]
+- Complete RAR writer features and wire Rust tiers through FFI by @[object]
+
+### Fixed
+
+- Keep RAR5 encryption MSRV 1.75 compatible by @[object]
+- Tar uname/gname, RAR5 attrs, CPIO odc by @[object]
+
 ### Other
 
 - Remove TODO boards from git — local-only policy; open work to GitHub issues by @[object]

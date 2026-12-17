@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Extract_with_key_aliases matching Ruby omnizip#162 by @[object]
+
 ### Other
 
 - MS-CFB sector offsets + extended DIFAT + single-pass MSI extraction ([#772](https://github.com/omnizip/omnizip-rs/pull/772)) by @[object]

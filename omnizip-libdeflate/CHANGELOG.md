@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Always emit a distance code in dynamic blocks by @[object]
+
 ### Fixed
 
 - EOF-checked inflate + 1032:1 expansion cap close a decompression bomb by @[object]
