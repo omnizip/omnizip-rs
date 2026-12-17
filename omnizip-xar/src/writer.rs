@@ -11,17 +11,33 @@
 #![forbid(unsafe_code)]
 
 use crate::toc::{self, Toc, TocData, TocEntry};
-use crate::{zlib_compress, ENCODING_GZIP, ENCODING_NONE, HEADER_SIZE, MAGIC};
+use crate::{
+    zlib_compress, ENCODING_BZIP2, ENCODING_GZIP, ENCODING_LZMA, ENCODING_NONE, ENCODING_XZ,
+    HEADER_SIZE, MAGIC,
+};
 use omnizip_archive_core::write_options::WriteOptions;
 use omnizip_archive_core::{ArchiveError, ArchiveWriter, EntryKind, NewEntry};
 use std::collections::BTreeMap;
+
+/// Heap compression algorithm for XAR file bodies (the `<encoding>`
+/// style). Default is the historical zlib/gzip path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XarCompression {
+    Gzip,
+    Bzip2,
+    Lzma,
+    Xz,
+    None,
+}
 
 /// Builds a deterministic XAR in memory.
 pub struct XarWriter {
     files: BTreeMap<String, (NewEntry, Vec<u8>)>,
     dirs: BTreeMap<String, NewEntry>,
     symlinks: BTreeMap<String, (NewEntry, String)>,
+    hardlinks: BTreeMap<String, (NewEntry, String)>,
     store_only: bool,
+    compression: XarCompression,
 }
 
 impl XarWriter {
@@ -31,7 +47,9 @@ impl XarWriter {
             files: BTreeMap::new(),
             dirs: BTreeMap::new(),
             symlinks: BTreeMap::new(),
+            hardlinks: BTreeMap::new(),
             store_only: false,
+            compression: XarCompression::Gzip,
         }
     }
 
@@ -41,6 +59,13 @@ impl XarWriter {
     #[must_use]
     pub const fn with_store_only(mut self, store_only: bool) -> Self {
         self.store_only = store_only;
+        self
+    }
+
+    /// Select the heap encoding for file bodies.
+    #[must_use]
+    pub const fn with_compression(mut self, compression: XarCompression) -> Self {
+        self.compression = compression;
         self
     }
 
@@ -57,7 +82,11 @@ impl XarWriter {
         let mut heap: Vec<u8> = Vec::new();
         let mut entries: Vec<TocEntry> = Vec::new();
         let mut next_id = 1u64;
-        let store_only = self.store_only;
+        let compression = if self.store_only {
+            XarCompression::None
+        } else {
+            self.compression
+        };
 
         let push_file = |name: &str,
                          body: &[u8],
@@ -66,13 +95,26 @@ impl XarWriter {
                          next_id: &mut u64,
                          mtime: u64,
                          mode: u32| {
-            let (archived, encoding) = if store_only {
-                // Stored: the heap holds the plain bytes and the TOC
-                // declares octet-stream. Checksums below are computed
-                // on `archived`, so they cover exactly these bytes.
-                (body.to_vec(), ENCODING_NONE)
-            } else {
-                (zlib_compress(body)?, ENCODING_GZIP)
+            // Stored: plain bytes + octet-stream. Checksums below are
+            // computed on `archived`, so they cover exactly these bytes.
+            let (archived, encoding): (Vec<u8>, &str) = match compression {
+                XarCompression::None => (body.to_vec(), ENCODING_NONE),
+                XarCompression::Gzip => (zlib_compress(body)?, ENCODING_GZIP),
+                XarCompression::Bzip2 => (
+                    omnizip_bzip2::compress_framed(body, 9)
+                        .map_err(|e| ArchiveError::InvalidArchive(format!("xar bzip2: {e}")))?,
+                    ENCODING_BZIP2,
+                ),
+                XarCompression::Lzma => (
+                    omnizip_lzma::lzma_alone_compress(body)
+                        .map_err(|e| ArchiveError::InvalidArchive(format!("xar lzma: {e}")))?,
+                    ENCODING_LZMA,
+                ),
+                XarCompression::Xz => (
+                    omnizip_lzma::xz_compress(body)
+                        .map_err(|e| ArchiveError::InvalidArchive(format!("xar xz: {e}")))?,
+                    ENCODING_XZ,
+                ),
             };
             let offset = 20 + heap.len() as u64;
             heap.extend_from_slice(&archived);
@@ -135,10 +177,30 @@ impl XarWriter {
             });
             next_id += 1;
         }
+        for (name, (_, target)) in &self.hardlinks {
+            entries.push(TocEntry {
+                id: next_id,
+                name: name.clone(),
+                kind: "hardlink".into(),
+                mode: Some(options.file_mode),
+                uid: Some(0),
+                gid: Some(0),
+                size: Some(0),
+                mtime: Some(options.mtime as f64),
+                data: None,
+                link: Some(("hard".into(), target.clone())),
+            });
+            next_id += 1;
+        }
         // Explicit directories plus every parent implied by a file
         // path — nesting resolves full paths on read.
         let mut dir_names: Vec<String> = self.dirs.keys().cloned().collect();
-        for path in self.files.keys().chain(self.symlinks.keys()) {
+        for path in self
+            .files
+            .keys()
+            .chain(self.symlinks.keys())
+            .chain(self.hardlinks.keys())
+        {
             let mut p = path.as_str();
             while let Some(i) = p.rfind('/') {
                 p = &p[..i];
@@ -248,6 +310,24 @@ impl ArchiveWriter for XarWriter {
         Ok(())
     }
 
+    fn add_hardlink(
+        &mut self,
+        entry: &NewEntry,
+        _options: &WriteOptions,
+    ) -> Result<(), ArchiveError> {
+        let target = match &entry.kind {
+            EntryKind::HardLink(t) => t.clone(),
+            _ => {
+                return Err(ArchiveError::InvalidArchive(
+                    "add_hardlink expects a HardLink entry".into(),
+                ));
+            }
+        };
+        self.hardlinks
+            .insert(entry.name.clone(), (entry.clone(), target));
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<(), ArchiveError> {
         Ok(())
     }
@@ -341,5 +421,76 @@ mod tests {
             b"xar round trip\n".repeat(30)
         );
         assert_ne!(sha1_hex(&bytes), sha1_hex(&build()));
+    }
+}
+
+#[cfg(test)]
+mod compression_and_hardlink_tests {
+    use super::*;
+    use crate::reader::XarReader;
+    use omnizip_archive_core::security::SecurityPolicy;
+    use omnizip_archive_core::ArchiveReader;
+
+    fn build(compression: XarCompression) -> Vec<u8> {
+        let opts = WriteOptions::deterministic().with_mtime(1_700_000_000);
+        let mut w = XarWriter::new().with_compression(compression);
+        let body = b"xar compression/parity payload\n".repeat(200);
+        w.add_file(&NewEntry::file("data.txt", &opts), &body, &opts)
+            .unwrap();
+        w.add_file(&NewEntry::file("target.txt", &opts), b"target body", &opts)
+            .unwrap();
+        w.add_hardlink(&NewEntry::hardlink("link.txt", "target.txt", &opts), &opts)
+            .unwrap();
+        w.finish_bytes(&opts).unwrap()
+    }
+
+    #[test]
+    fn round_trips_all_heap_compressions() {
+        for compression in [
+            XarCompression::Gzip,
+            XarCompression::Bzip2,
+            XarCompression::Lzma,
+            XarCompression::Xz,
+            XarCompression::None,
+        ] {
+            let bytes = build(compression);
+            let mut r = XarReader::from_bytes(&bytes).unwrap();
+            let entries = r.entries().unwrap();
+            let data_idx = entries.iter().position(|e| e.name == "data.txt").unwrap();
+            let target_idx = entries.iter().position(|e| e.name == "target.txt").unwrap();
+            let link_idx = entries.iter().position(|e| e.name == "link.txt").unwrap();
+            assert_eq!(
+                r.read_entry(data_idx).unwrap(),
+                b"xar compression/parity payload\n".repeat(200),
+                "{compression:?}"
+            );
+            assert_eq!(r.read_entry(target_idx).unwrap(), b"target body");
+            assert_eq!(
+                entries[link_idx].kind,
+                EntryKind::HardLink("target.txt".into()),
+                "{compression:?}"
+            );
+            assert_eq!(build(compression), bytes, "determinism {compression:?}");
+        }
+    }
+
+    #[test]
+    fn extracts_hardlinks_after_regular_targets() {
+        let opts = WriteOptions::deterministic();
+        let mut w = XarWriter::new().with_compression(XarCompression::None);
+        w.add_file(&NewEntry::file("a-link", &opts), b"", &opts)
+            .unwrap();
+        w.add_hardlink(&NewEntry::hardlink("a-link", "z-target", &opts), &opts)
+            .unwrap();
+        w.add_file(&NewEntry::file("z-target", &opts), b"hard target", &opts)
+            .unwrap();
+        let bytes = w.finish_bytes(&opts).unwrap();
+        let mut r = XarReader::from_bytes(&bytes).unwrap();
+        let out = std::env::temp_dir().join(format!("omnizip-xar-hl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        r.extract_to(&out, &SecurityPolicy::default()).unwrap();
+        assert_eq!(std::fs::read(out.join("a-link")).unwrap(), b"hard target");
+        assert_eq!(std::fs::read(out.join("z-target")).unwrap(), b"hard target");
+        let _ = std::fs::remove_dir_all(&out);
     }
 }

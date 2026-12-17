@@ -375,6 +375,11 @@ impl ArchiveReader for SevenZipReader {
                 uname: String::new(),
                 gname: String::new(),
                 method: None,
+                nlink: None,
+                dev_major: None,
+                dev_minor: None,
+                rdev_major: None,
+                rdev_minor: None,
             })
             .collect())
     }

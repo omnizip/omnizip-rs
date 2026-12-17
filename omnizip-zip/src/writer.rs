@@ -5,20 +5,25 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    ATTR_DIRECTORY, CENTRAL_SIG, EOCD_SIG, FLAG_UTF8, LOCAL_SIG, METHOD_BZIP2, METHOD_DEFLATE,
-    METHOD_STORE, METHOD_ZSTD, UNIX_DIR_MODE, UNIX_FILE_MODE, UNIX_SYMLINK_MODE, VERSION_BZIP2,
-    VERSION_DEFAULT, VERSION_ZIP64, VERSION_ZSTD, ZIP64_EOCD_SIG, ZIP64_EXTRA_TAG,
-    ZIP64_LOCATOR_SIG,
+    ATTR_DIRECTORY, CENTRAL_SIG, EOCD_SIG, FLAG_ENCRYPTED, FLAG_LZMA_EOS, FLAG_UTF8, LOCAL_SIG,
+    METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA, METHOD_STORE, METHOD_ZSTD,
+    UNIX_DIR_MODE, UNIX_EXTRA_FIELD_TAG, UNIX_FILE_MODE, UNIX_SYMLINK_MODE, VERSION_BZIP2,
+    VERSION_DEFAULT, VERSION_DEFLATE64, VERSION_LZMA, VERSION_ZIP64, VERSION_ZSTD, ZIP64_EOCD_SIG,
+    ZIP64_EXTRA_TAG, ZIP64_LOCATOR_SIG,
 };
 use omnizip_archive_core::crc32;
-use omnizip_archive_core::{ArchiveError, ArchiveWriter, NewEntry, WriteOptions};
+use omnizip_archive_core::{ArchiveError, ArchiveWriter, EntryKind, NewEntry, WriteOptions};
+use omnizip_codecs::{Codec, CompressionLevel};
+use std::collections::BTreeMap;
 
 /// Compression methods the writer emits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZipMethod {
     Store,
     Deflate,
+    Deflate64,
     Bzip2,
+    Lzma,
     Zstd,
 }
 
@@ -27,7 +32,9 @@ impl ZipMethod {
         match self {
             Self::Store => METHOD_STORE,
             Self::Deflate => METHOD_DEFLATE,
+            Self::Deflate64 => METHOD_DEFLATE64,
             Self::Bzip2 => METHOD_BZIP2,
+            Self::Lzma => METHOD_LZMA,
             Self::Zstd => METHOD_ZSTD,
         }
     }
@@ -35,7 +42,9 @@ impl ZipMethod {
     fn version_needed(self) -> u16 {
         match self {
             Self::Store | Self::Deflate => VERSION_DEFAULT,
+            Self::Deflate64 => VERSION_DEFLATE64,
             Self::Bzip2 => VERSION_BZIP2,
+            Self::Lzma => VERSION_LZMA,
             Self::Zstd => VERSION_ZSTD,
         }
     }
@@ -56,6 +65,7 @@ struct WrittenEntry {
     local_offset: u64,
     external_attrs: u32,
     zip64: bool,
+    extra_central: Vec<u8>,
 }
 
 /// Builds an in-memory ZIP.
@@ -63,6 +73,7 @@ pub struct ZipWriter {
     out: Vec<u8>,
     entries: Vec<WrittenEntry>,
     method: ZipMethod,
+    entry_methods: BTreeMap<String, ZipMethod>,
     password: Option<String>,
     aes_version: u16,
     aes_strength: crate::aes::AesStrength,
@@ -76,6 +87,7 @@ impl ZipWriter {
             out: Vec::new(),
             entries: Vec::new(),
             method: ZipMethod::Deflate,
+            entry_methods: BTreeMap::new(),
             password: None,
             aes_version: 2,
             aes_strength: crate::aes::AesStrength::Aes256,
@@ -97,6 +109,14 @@ impl ZipWriter {
     #[must_use]
     pub const fn with_method(mut self, method: ZipMethod) -> Self {
         self.method = method;
+        self
+    }
+
+    /// Override the compression method for one entry name (per-entry
+    /// `compression_method:` in the Ruby writer).
+    #[must_use]
+    pub fn with_entry_method(mut self, name: impl Into<String>, method: ZipMethod) -> Self {
+        self.entry_methods.insert(name.into(), method);
         self
     }
 
@@ -165,16 +185,25 @@ impl ZipWriter {
         options: &WriteOptions,
         prepared: Option<&PreparedEntry>,
     ) -> Result<(), ArchiveError> {
-        use omnizip_archive_core::EntryKind;
         let is_dir = kind_marker == 1;
         let is_link = matches!(entry.kind, EntryKind::Symlink(_));
+        let hardlink_target = match &entry.kind {
+            EntryKind::HardLink(t) => Some(t.clone()),
+            _ => None,
+        };
+        let is_hardlink = hardlink_target.is_some();
+        let entry_method = self
+            .entry_methods
+            .get(&entry.name)
+            .copied()
+            .unwrap_or(self.method);
 
-        let method = if is_dir {
+        let method = if is_dir || is_hardlink {
             METHOD_STORE
         } else {
-            self.method.code()
+            entry_method.code()
         };
-        let content_crc = if is_dir {
+        let content_crc = if is_dir || is_hardlink {
             0
         } else {
             prepared.map_or_else(|| crc32(data), |p| p.crc32)
@@ -182,12 +211,12 @@ impl ZipWriter {
         let mut stored_crc = content_crc;
         let mut stored_method = method;
         let mut version_needed_override: Option<u16> = None;
-        let mut payload = if is_dir {
+        let mut payload = if is_dir || is_hardlink {
             Vec::new()
         } else {
             match prepared {
                 Some(p) => p.payload.clone(),
-                None => compress_with(self.method, data)?,
+                None => compress_with(entry_method, data)?,
             }
         };
         if let Some(pw) = self.password.clone() {
@@ -210,15 +239,17 @@ impl ZipWriter {
         }
 
         let crc = stored_crc;
-        let flags = if stored_method == crate::aes::METHOD_AES {
-            FLAG_UTF8 | crate::FLAG_ENCRYPTED
-        } else {
-            FLAG_UTF8
-        };
-        let version = if is_dir {
+        let mut flags = FLAG_UTF8;
+        if entry_method == ZipMethod::Lzma && !is_dir && !is_hardlink {
+            flags |= FLAG_LZMA_EOS;
+        }
+        if stored_method == crate::aes::METHOD_AES {
+            flags |= FLAG_ENCRYPTED;
+        }
+        let version = if is_dir || is_hardlink {
             VERSION_DEFAULT
         } else {
-            version_needed_override.unwrap_or_else(|| self.method.version_needed())
+            version_needed_override.unwrap_or_else(|| entry_method.version_needed())
         };
         let csize = payload.len() as u64;
         let usize_ = match prepared {
@@ -239,6 +270,15 @@ impl ZipWriter {
         // Local-header extras: ZIP64 sizes on overflow, and the
         // WinZip AES marker on encrypted entries.
         let mut extra: Vec<u8> = Vec::new();
+        let mut extra_central: Vec<u8> = Vec::new();
+        if let Some(target) = &hardlink_target {
+            // unix extra field: version 1, empty uid/gid, target path.
+            let mut body = vec![1u8, 0, 0];
+            body.extend_from_slice(target.as_bytes());
+            extra_central.extend_from_slice(&UNIX_EXTRA_FIELD_TAG.to_le_bytes());
+            extra_central.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            extra_central.extend_from_slice(&body);
+        }
         if zip64 {
             extra.extend_from_slice(&ZIP64_EXTRA_TAG.to_le_bytes());
             extra.extend_from_slice(&16u16.to_le_bytes());
@@ -249,7 +289,7 @@ impl ZipWriter {
             extra.extend_from_slice(&crate::aes::extra_bytes(
                 self.aes_version,
                 self.aes_strength,
-                self.method.code(),
+                entry_method.code(),
             ));
         }
 
@@ -288,7 +328,7 @@ impl ZipWriter {
             name: entry.name.clone(),
             method: stored_method,
             aes: stored_method == crate::aes::METHOD_AES,
-            real_method: self.method.code(),
+            real_method: entry_method.code(),
             flags,
             version_needed: if zip64 {
                 VERSION_ZIP64.max(version)
@@ -303,6 +343,7 @@ impl ZipWriter {
             local_offset,
             external_attrs,
             zip64,
+            extra_central,
         });
         Ok(())
     }
@@ -318,8 +359,28 @@ fn compress_with(method: ZipMethod, data: &[u8]) -> Result<Vec<u8>, ArchiveError
                 omnizip_libdeflate::deflate::deflate_stored(data).unwrap_or_else(|_| data.to_vec())
             }))
         }
+        ZipMethod::Deflate64 => omnizip_deflate64::Deflate64Codec
+            .compress(data, CompressionLevel::new(6))
+            .map_err(|e| ArchiveError::InvalidArchive(format!("deflate64: {e}"))),
         ZipMethod::Bzip2 => omnizip_bzip2::compress_framed(data, 9)
             .map_err(|e| ArchiveError::InvalidArchive(format!("bzip2: {e}"))),
+        ZipMethod::Lzma => {
+            // PKWARE APPNOTE method 14 payload: version info (2),
+            // properties size (2), LZMA properties (5), raw LZMA1
+            // stream with the EOS marker (flag bit 1 set).
+            let lc = 3u32;
+            let lp = 0u32;
+            let pb = 2u32;
+            let dict_size = 1u32 << 23;
+            let stream =
+                omnizip_lzma::Lzma1Encoder::with_dict_size(lc, lp, pb, dict_size).encode(data);
+            let mut out = Vec::with_capacity(9 + stream.len());
+            out.extend_from_slice(&[0x1a, 0x00, 0x05, 0x00]);
+            out.push((lc + 9 * lp + 45 * pb) as u8);
+            out.extend_from_slice(&dict_size.to_le_bytes());
+            out.extend_from_slice(&stream);
+            Ok(out)
+        }
         ZipMethod::Zstd => omnizip_zstd::compress(data, omnizip_zstd::ZstdLevel::Default)
             .map_err(|e| ArchiveError::InvalidArchive(format!("zstd: {e}"))),
     }
@@ -406,7 +467,7 @@ impl ArchiveWriter for ZipWriter {
         options: &WriteOptions,
     ) -> Result<(), ArchiveError> {
         let target = match &entry.kind {
-            omnizip_archive_core::EntryKind::Symlink(t) => t.clone(),
+            EntryKind::Symlink(t) => t.clone(),
             _ => {
                 return Err(ArchiveError::InvalidArchive(
                     "add_symlink expects a Symlink entry".into(),
@@ -419,6 +480,19 @@ impl ArchiveWriter for ZipWriter {
         let result = self.write_entry(entry, 0, target.as_bytes(), options);
         self.method = saved;
         result
+    }
+
+    fn add_hardlink(
+        &mut self,
+        entry: &NewEntry,
+        options: &WriteOptions,
+    ) -> Result<(), ArchiveError> {
+        if !matches!(entry.kind, EntryKind::HardLink(_)) {
+            return Err(ArchiveError::InvalidArchive(
+                "add_hardlink expects a HardLink entry".into(),
+            ));
+        }
+        self.write_entry(entry, 0, &[], options)
     }
 
     fn finish(&mut self) -> Result<(), ArchiveError> {
@@ -436,7 +510,7 @@ impl ArchiveWriter for ZipWriter {
 
         for e in &self.entries {
             let name = e.name.as_bytes();
-            let mut extra: Vec<u8> = Vec::new();
+            let mut extra: Vec<u8> = e.extra_central.clone();
             if e.aes {
                 extra.extend_from_slice(&crate::aes::extra_bytes(
                     self.aes_version,
@@ -542,7 +616,9 @@ mod tests {
         for m in [
             ZipMethod::Store,
             ZipMethod::Deflate,
+            ZipMethod::Deflate64,
             ZipMethod::Bzip2,
+            ZipMethod::Lzma,
             ZipMethod::Zstd,
         ] {
             let bytes = demo(m);
@@ -821,5 +897,70 @@ mod parallel_aes_tests {
         for (i, (_, data)) in files.iter().enumerate() {
             assert_eq!(&r.read_entry(i).unwrap(), data);
         }
+    }
+}
+
+#[cfg(test)]
+mod parity_methods_tests {
+    use super::*;
+    use crate::ZipReader;
+    use omnizip_archive_core::ArchiveReader;
+
+    fn opts() -> WriteOptions {
+        WriteOptions::deterministic().with_mtime(1_700_000_000)
+    }
+
+    #[test]
+    fn methods_9_and_14_round_trip_large_payloads() {
+        let data: Vec<u8> = (0..90_000u32)
+            .map(|i| ((i * 7) % 251) as u8 ^ ((i / 97) as u8))
+            .collect();
+        for method in [ZipMethod::Deflate64, ZipMethod::Lzma] {
+            let o = opts();
+            let mut w = ZipWriter::new().with_method(method);
+            w.add_file(&NewEntry::file("payload.bin", &o), &data, &o)
+                .unwrap();
+            let bytes = w.finish_bytes().unwrap();
+            let mut r = ZipReader::from_bytes(&bytes).unwrap();
+            let entries = r.entries().unwrap();
+            assert_eq!(entries[0].method, Some(method.code()), "{method:?}");
+            assert_eq!(r.read_entry(0).unwrap(), data, "{method:?}");
+        }
+    }
+
+    #[test]
+    fn per_entry_method_override() {
+        let o = opts();
+        let mut w = ZipWriter::new()
+            .with_method(ZipMethod::Deflate)
+            .with_entry_method("stored.bin", ZipMethod::Store)
+            .with_entry_method("lzma.bin", ZipMethod::Lzma);
+        w.add_file(&NewEntry::file("stored.bin", &o), b"plain", &o)
+            .unwrap();
+        w.add_file(&NewEntry::file("lzma.bin", &o), &vec![b'x'; 2000], &o)
+            .unwrap();
+        w.add_file(&NewEntry::file("deflate.bin", &o), &vec![b'y'; 2000], &o)
+            .unwrap();
+        let bytes = w.finish_bytes().unwrap();
+        let mut r = ZipReader::from_bytes(&bytes).unwrap();
+        let entries = r.entries().unwrap();
+        assert_eq!(entries[0].method, Some(METHOD_STORE));
+        assert_eq!(entries[1].method, Some(METHOD_LZMA));
+        assert_eq!(entries[2].method, Some(METHOD_DEFLATE));
+        assert_eq!(r.read_entry(1).unwrap(), vec![b'x'; 2000]);
+    }
+
+    #[test]
+    fn hardlink_round_trips() {
+        let o = opts();
+        let mut w = ZipWriter::new().with_method(ZipMethod::Store);
+        w.add_file(&NewEntry::file("target.txt", &o), b"target", &o)
+            .unwrap();
+        w.add_hardlink(&NewEntry::hardlink("link.txt", "target.txt", &o), &o)
+            .unwrap();
+        let bytes = w.finish_bytes().unwrap();
+        let mut r = ZipReader::from_bytes(&bytes).unwrap();
+        let entries = r.entries().unwrap();
+        assert_eq!(entries[1].kind, EntryKind::HardLink("target.txt".into()));
     }
 }

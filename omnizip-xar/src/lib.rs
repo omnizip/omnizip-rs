@@ -27,6 +27,9 @@ pub mod cksum {
 /// Encoding styles used in `<encoding style=…/>`.
 pub const ENCODING_NONE: &str = "application/octet-stream";
 pub const ENCODING_GZIP: &str = "application/x-gzip";
+pub const ENCODING_BZIP2: &str = "application/x-bzip2";
+pub const ENCODING_LZMA: &str = "application/x-lzma";
+pub const ENCODING_XZ: &str = "application/x-xz";
 
 /// The parsed XAR header.
 #[derive(Clone, Copy, Debug)]
