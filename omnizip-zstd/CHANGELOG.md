@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Plain decode rejects Dictionary_ID frames again by @[object]
+
+### Other
+
+- Cargo fmt by @[object]
+- Merge pull request #793 from omnizip/fix/zstd-block-max-size by @[object]
+- Enforce Block_Maximum_Size on compressed block output by @[object]
+
 ### Other
 
 - Table-drive the LL/ML code lookups below 256 by @[object]

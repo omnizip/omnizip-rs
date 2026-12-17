@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Tar uname/gname, RAR5 attrs, CPIO odc by @[object]
+- CRC in the header check field, zero trailer fields by @[object]
+
 ### Other
 
 - BCJ2 folders + cpio: old portable (odc) — the last excavate corpus gaps ([#759](https://github.com/omnizip/omnizip-rs/pull/759)) by @[object]

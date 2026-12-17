@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Expose raw LZMA/LZMA2, Ruby-compatible filters, and checksum surfaces by @[object]
+- Expose the RAR4 STORE writer over FFI by @[object]
+- Complete RAR writer features and wire Rust tiers through FFI by @[object]
+
 ### Other
 
 - MSI install-level surface (ozip_msi_*) ([#770](https://github.com/omnizip/omnizip-rs/pull/770)) by @[object]

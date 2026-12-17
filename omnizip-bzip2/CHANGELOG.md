@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Radix-sort the BWT rank pairs by @[object]
+
 ### Added
 
 - Per-member incremental emission for bzip2 + deflate by @[object]
