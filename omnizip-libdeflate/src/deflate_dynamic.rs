@@ -74,6 +74,18 @@ pub fn deflate_dynamic_huffman_at(
     }
 
     let tokens = collect_tokens_with(input, &params_for_level(level));
+    deflate_dynamic_huffman_from_tokens(&tokens)
+}
+
+/// Encode a precomputed token stream as dynamic-Huffman blocks. Lets
+/// callers reuse one LZ77 pass for the fixed and dynamic candidates.
+///
+/// # Errors
+///
+/// Returns [`OmnizipError::Corrupt`] on internal arithmetic overflow.
+pub fn deflate_dynamic_huffman_from_tokens(
+    tokens: &[Lz77Token],
+) -> Result<Option<Vec<u8>>, OmnizipError> {
     if tokens.is_empty() {
         return Ok(None);
     }
