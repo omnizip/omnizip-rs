@@ -5,29 +5,29 @@
   "results": {
     "brotli/q11/csv_100k": {
       "input_bytes": 65768,
-      "output_bytes": 21043,
-      "ratio": 0.3199580343023963,
+      "output_bytes": 8356,
+      "ratio": 0.12705266999148523,
       "elapsed_ms": 0,
       "mbps": 165.97602523659305
     },
     "brotli/q5/binary_100k": {
       "input_bytes": 25600,
-      "output_bytes": 1167,
-      "ratio": 0.0455859375,
+      "output_bytes": 705,
+      "ratio": 0.0275390625,
       "elapsed_ms": 0,
       "mbps": 849.792531120332
     },
     "brotli/q5/csv_100k": {
       "input_bytes": 65768,
-      "output_bytes": 21043,
-      "ratio": 0.3199580343023963,
+      "output_bytes": 11863,
+      "ratio": 0.1803764748814013,
       "elapsed_ms": 0,
       "mbps": 108.43107319855838
     },
     "brotli/q5/text_100k": {
       "input_bytes": 102400,
-      "output_bytes": 168,
-      "ratio": 0.001640625,
+      "output_bytes": 187,
+      "ratio": 0.001826171875,
       "elapsed_ms": 0,
       "mbps": 1800.4395604395604
     },
