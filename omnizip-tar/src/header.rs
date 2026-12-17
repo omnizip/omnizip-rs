@@ -151,6 +151,11 @@ pub(crate) fn to_entry(raw: &RawHeader) -> ArchiveEntry {
         uname: raw.uname.clone(),
         gname: raw.gname.clone(),
         method: None,
+        nlink: None,
+        dev_major: None,
+        dev_minor: None,
+        rdev_major: None,
+        rdev_minor: None,
     }
 }
 

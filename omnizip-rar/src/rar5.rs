@@ -827,6 +827,11 @@ impl ArchiveReader for Rar5Reader {
                 uname: String::new(),
                 gname: String::new(),
                 method: Some(e.method as u16),
+                nlink: None,
+                dev_major: None,
+                dev_minor: None,
+                rdev_major: None,
+                rdev_minor: None,
             })
             .collect())
     }

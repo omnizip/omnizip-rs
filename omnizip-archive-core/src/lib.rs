@@ -59,6 +59,14 @@ pub struct ArchiveEntry {
     pub gname: String,
     /// Format-specific compression method id (e.g. ZIP method).
     pub method: Option<u16>,
+    /// Hard-link count (CPIO/TAR metadata when available).
+    pub nlink: Option<u32>,
+    /// Device major/minor numbers (CPIO/TAR metadata).
+    pub dev_major: Option<u32>,
+    pub dev_minor: Option<u32>,
+    /// Special-device major/minor numbers (CPIO/TAR metadata).
+    pub rdev_major: Option<u32>,
+    pub rdev_minor: Option<u32>,
 }
 
 impl ArchiveEntry {
@@ -76,6 +84,11 @@ impl ArchiveEntry {
             uname: String::new(),
             gname: String::new(),
             method: None,
+            nlink: None,
+            dev_major: None,
+            dev_minor: None,
+            rdev_major: None,
+            rdev_minor: None,
         }
     }
 
@@ -93,6 +106,11 @@ impl ArchiveEntry {
             uname: String::new(),
             gname: String::new(),
             method: None,
+            nlink: None,
+            dev_major: None,
+            dev_minor: None,
+            rdev_major: None,
+            rdev_minor: None,
         }
     }
 
@@ -124,13 +142,22 @@ pub trait ArchiveReader {
         // Serialized path through the SHARED security helper — the
         // same write_entry_secured the parallel extractor uses.
         // Symlinks stay ordered after their containing entries in
-        // archive order (entry list order preserved).
+        // archive order (entry list order preserved). Hard links run
+        // last so targets later in the archive already exist.
         for (index, entry) in entries.iter().enumerate() {
+            if matches!(entry.kind, EntryKind::HardLink(_)) {
+                continue;
+            }
             if matches!(entry.kind, EntryKind::Directory | EntryKind::Symlink(_)) {
                 write_entry_secured(output_dir, policy, entry, None)?;
             } else {
                 let data = self.read_entry(index)?;
                 write_entry_secured(output_dir, policy, entry, Some(&data))?;
+            }
+        }
+        for entry in &entries {
+            if matches!(entry.kind, EntryKind::HardLink(_)) {
+                write_entry_secured(output_dir, policy, entry, None)?;
             }
         }
         Ok(())
@@ -172,6 +199,20 @@ fn write_entry_secured(
             return Err(ArchiveError::UnsupportedFeature {
                 reason: "symlink extraction requires a unix host".into(),
             });
+        }
+        EntryKind::HardLink(ref target) => {
+            let Some(safe_target) = policy.sanitize_entry(target)? else {
+                return Ok(());
+            };
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| ArchiveError::io("mkdir", parent, e))?;
+            }
+            let src = output_dir.join(safe_target);
+            if dest.exists() {
+                std::fs::remove_file(&dest).map_err(|e| ArchiveError::io("remove", &dest, e))?;
+            }
+            std::fs::hard_link(&src, &dest).map_err(|e| ArchiveError::io("hard link", &dest, e))?;
         }
         _ => {
             let data = data.ok_or_else(|| {
@@ -240,13 +281,23 @@ pub fn extract_parallel<R: ParallelReader + Sync>(
     let files: Vec<usize> = entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| !matches!(e.kind, EntryKind::Directory | EntryKind::Symlink(_)))
+        .filter(|(_, e)| {
+            !matches!(
+                e.kind,
+                EntryKind::Directory | EntryKind::Symlink(_) | EntryKind::HardLink(_)
+            )
+        })
         .map(|(i, _)| i)
         .collect();
     if threads <= 1 || files.len() <= 1 {
         for &index in &files {
             let data = reader.read_entry_shared(index)?;
             write_entry_secured(output_dir, policy, &entries[index], Some(&data))?;
+        }
+        for entry in entries {
+            if matches!(entry.kind, EntryKind::HardLink(_)) {
+                write_entry_secured(output_dir, policy, entry, None)?;
+            }
         }
         return Ok(());
     }
@@ -286,6 +337,11 @@ pub fn extract_parallel<R: ParallelReader + Sync>(
             return Err(e);
         }
     }
+    for entry in entries {
+        if matches!(entry.kind, EntryKind::HardLink(_)) {
+            write_entry_secured(output_dir, policy, entry, None)?;
+        }
+    }
     Ok(())
 }
 
@@ -321,6 +377,11 @@ pub struct NewEntry {
     pub gid: u32,
     pub uname: String,
     pub gname: String,
+    pub nlink: u32,
+    pub dev_major: u32,
+    pub dev_minor: u32,
+    pub rdev_major: u32,
+    pub rdev_minor: u32,
 }
 
 impl NewEntry {
@@ -346,6 +407,16 @@ impl NewEntry {
         Self::new(name, EntryKind::Symlink(target.into()), options)
     }
 
+    /// A hard-link entry pointing at another archive member.
+    #[must_use]
+    pub fn hardlink(
+        name: impl Into<String>,
+        target: impl Into<String>,
+        options: &WriteOptions,
+    ) -> Self {
+        Self::new(name, EntryKind::HardLink(target.into()), options)
+    }
+
     #[must_use]
     pub fn new(name: impl Into<String>, kind: EntryKind, options: &WriteOptions) -> Self {
         Self {
@@ -360,6 +431,11 @@ impl NewEntry {
             gid: options.gid,
             uname: options.uname.clone(),
             gname: options.gname.clone(),
+            nlink: 1,
+            dev_major: 0,
+            dev_minor: 0,
+            rdev_major: 0,
+            rdev_minor: 0,
         }
     }
 }
@@ -397,6 +473,24 @@ pub trait ArchiveWriter {
     /// Format-specific.
     fn add_symlink(&mut self, entry: &NewEntry, options: &WriteOptions)
         -> Result<(), ArchiveError>;
+
+    /// Append a hard-link entry (target in `entry.kind`). Formats
+    /// without a hard-link representation return
+    /// [`ArchiveError::UnsupportedFeature`].
+    ///
+    /// # Errors
+    ///
+    /// Format-specific.
+    fn add_hardlink(
+        &mut self,
+        entry: &NewEntry,
+        options: &WriteOptions,
+    ) -> Result<(), ArchiveError> {
+        let _ = (entry, options);
+        Err(ArchiveError::UnsupportedFeature {
+            reason: "hard links are not supported by this archive format".into(),
+        })
+    }
 
     /// Finish the archive (trailers, central directory, …). Consuming.
     ///

@@ -57,7 +57,12 @@ impl CpioReader {
                 let record = data.get(cursor..cursor + 76).ok_or_else(|| {
                     ArchiveError::InvalidArchive("truncated cpio odc header".into())
                 })?;
+                let dev = parse_octal_at(record, 6, 6) as u32;
                 let mode = parse_octal_at(record, 18, 6) as u32;
+                let uid = parse_octal_at(record, 24, 6) as u32;
+                let gid = parse_octal_at(record, 30, 6) as u32;
+                let nlink = parse_octal_at(record, 36, 6) as u32;
+                let rdev = parse_octal_at(record, 42, 6) as u32;
                 let mtime = parse_octal_at(record, 48, 11);
                 let namesize = parse_octal_at(record, 59, 6) as usize;
                 let filesize = parse_octal_at(record, 65, 11) as usize;
@@ -87,11 +92,16 @@ impl CpioReader {
                     mtime: Some(mtime),
                     mode: Some(mode & 0o7777),
                     kind,
-                    uid: Some(0),
-                    gid: Some(0),
+                    uid: Some(uid),
+                    gid: Some(gid),
                     uname: String::new(),
                     gname: String::new(),
                     method: Some(0),
+                    nlink: Some(nlink),
+                    dev_major: Some(dev >> 8),
+                    dev_minor: Some(dev & 0xFF),
+                    rdev_major: Some(rdev >> 8),
+                    rdev_minor: Some(rdev & 0xFF),
                 });
                 spans.push((body_start, filesize));
                 cursor = body_start + filesize;
@@ -111,11 +121,15 @@ impl CpioReader {
             let ino = parse_hex_at(data, cursor + 6, 8);
             let mode = parse_hex_at(data, cursor + 14, 8) as u32;
             let uid = parse_hex_at(data, cursor + 22, 8) as u32;
-            let _ = uid;
-            let _ = ino;
+            let gid = parse_hex_at(data, cursor + 30, 8) as u32;
+            let nlink = parse_hex_at(data, cursor + 38, 8) as u32;
             let mtime = parse_hex_at(data, cursor + 46, 8);
             let filesize = parse_hex_at(data, cursor + 54, 8) as usize;
-            let _ = mode;
+            let dev_major = parse_hex_at(data, cursor + 62, 8) as u32;
+            let dev_minor = parse_hex_at(data, cursor + 70, 8) as u32;
+            let rdev_major = parse_hex_at(data, cursor + 78, 8) as u32;
+            let rdev_minor = parse_hex_at(data, cursor + 86, 8) as u32;
+            let _ = ino;
             let namesize = parse_hex_at(data, cursor + 94, 8) as usize;
             let check = parse_crc(data, cursor + 102, 8);
 
@@ -157,11 +171,16 @@ impl CpioReader {
                 mtime: Some(mtime),
                 mode: Some(mode & 0o7777),
                 kind,
-                uid: Some(0),
-                gid: Some(0),
+                uid: Some(uid),
+                gid: Some(gid),
                 uname: String::new(),
                 gname: String::new(),
                 method: Some(0),
+                nlink: Some(nlink),
+                dev_major: Some(dev_major),
+                dev_minor: Some(dev_minor),
+                rdev_major: Some(rdev_major),
+                rdev_minor: Some(rdev_minor),
             });
             spans.push((body_start, filesize));
             let _ = check;

@@ -6,7 +6,8 @@
 
 use crate::header::{build, padding_len};
 use crate::{
-    BLOCK_SIZE, TYPE_DIRECTORY, TYPE_GNU_LONGNAME, TYPE_PAX_EXTENDED, TYPE_REGULAR, TYPE_SYMLINK,
+    BLOCK_SIZE, TYPE_DIRECTORY, TYPE_GNU_LONGNAME, TYPE_HARD_LINK, TYPE_PAX_EXTENDED, TYPE_REGULAR,
+    TYPE_SYMLINK,
 };
 use omnizip_archive_core::{ArchiveError, ArchiveWriter, EntryKind, NewEntry, WriteOptions};
 
@@ -79,6 +80,22 @@ impl ArchiveWriter for TarWriter {
             }
         };
         self.write_named(&entry.name, TYPE_SYMLINK, &target, &[], entry, options)
+    }
+
+    fn add_hardlink(
+        &mut self,
+        entry: &NewEntry,
+        options: &WriteOptions,
+    ) -> Result<(), ArchiveError> {
+        let target = match &entry.kind {
+            EntryKind::HardLink(t) => t.clone(),
+            _ => {
+                return Err(ArchiveError::InvalidArchive(
+                    "add_hardlink expects a HardLink entry".into(),
+                ));
+            }
+        };
+        self.write_named(&entry.name, TYPE_HARD_LINK, &target, &[], entry, options)
     }
 
     fn finish(&mut self) -> Result<(), ArchiveError> {
@@ -170,5 +187,27 @@ impl TarWriter {
         }
         let _ = TYPE_PAX_EXTENDED;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod hardlink_tests {
+    use super::*;
+    use crate::TarReader;
+    use omnizip_archive_core::ArchiveReader;
+
+    #[test]
+    fn hardlink_round_trips() {
+        let opts = WriteOptions::deterministic().with_mtime(1_700_000_000);
+        let mut w = TarWriter::new();
+        w.add_file(&NewEntry::file("target.txt", &opts), b"target", &opts)
+            .unwrap();
+        w.add_hardlink(&NewEntry::hardlink("link.txt", "target.txt", &opts), &opts)
+            .unwrap();
+        let bytes = w.finish_bytes().unwrap();
+        let mut r = TarReader::from_bytes(&bytes).unwrap();
+        let entries = r.entries().unwrap();
+        assert_eq!(entries[1].kind, EntryKind::HardLink("target.txt".into()));
+        assert_eq!(r.read_entry(0).unwrap(), b"target");
     }
 }

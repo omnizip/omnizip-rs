@@ -672,6 +672,11 @@ impl ArchiveReader for Rar4Reader {
                 uname: String::new(),
                 gname: String::new(),
                 method: Some(u16::from(e.method)),
+                nlink: None,
+                dev_major: None,
+                dev_minor: None,
+                rdev_major: None,
+                rdev_minor: None,
             })
             .collect())
     }

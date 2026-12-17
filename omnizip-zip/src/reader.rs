@@ -3,11 +3,13 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    CENTRAL_SIG, EOCD_SIG, LOCAL_SIG, METHOD_BZIP2, METHOD_DEFLATE, METHOD_STORE, METHOD_ZSTD,
-    ZIP64_EOCD_SIG, ZIP64_EXTRA_TAG, ZIP64_LOCATOR_SIG,
+    CENTRAL_SIG, EOCD_SIG, LOCAL_SIG, METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA,
+    METHOD_STORE, METHOD_ZSTD, UNIX_EXTRA_FIELD_TAG, ZIP64_EOCD_SIG, ZIP64_EXTRA_TAG,
+    ZIP64_LOCATOR_SIG,
 };
 use omnizip_archive_core::crc32;
 use omnizip_archive_core::{ArchiveEntry, ArchiveError, ArchiveReader};
+use omnizip_codecs::Codec;
 use std::path::Path;
 
 struct StoredEntry {
@@ -91,8 +93,11 @@ impl ZipReader {
             let name = String::from_utf8_lossy(&rest[..name_len]).into_owned();
 
             // ZIP64 extra field overrides saturated values; the
-            // WinZip AES extra carries strength + real method.
+            // WinZip AES extra carries strength + real method; the
+            // Info-ZIP unix extra carries a link target (including our
+            // hardlink representation).
             let mut aes = None;
+            let mut unix_link = None;
             let mut off = name_len;
             while off + 4 <= name_len + extra_len {
                 let tag = u16::from_le_bytes([rest[off], rest[off + 1]]);
@@ -100,6 +105,11 @@ impl ZipReader {
                 if tag == crate::aes::AES_EXTRA_TAG {
                     if let Some(body) = rest.get(off + 4..off + 4 + sz) {
                         aes = crate::aes::parse_extra(body).ok();
+                    }
+                }
+                if tag == UNIX_EXTRA_FIELD_TAG {
+                    if let Some(body) = rest.get(off + 4..off + 4 + sz) {
+                        unix_link = parse_unix_link_target(body);
                     }
                 }
                 if tag == ZIP64_EXTRA_TAG {
@@ -124,8 +134,11 @@ impl ZipReader {
             let unix_mode = (ext_attrs >> 16) & 0o7777;
             let is_symlink = (ext_attrs >> 16) & 0o170000 == 0o120000;
             let kind = if is_symlink {
-                // Target read lazily via the entry body.
-                omnizip_archive_core::EntryKind::Symlink(String::new())
+                // Target from the unix extra, or read lazily via the
+                // entry body (Info-ZIP symlink convention).
+                omnizip_archive_core::EntryKind::Symlink(unix_link.unwrap_or_default())
+            } else if let Some(target) = unix_link.filter(|t| !t.is_empty()) {
+                omnizip_archive_core::EntryKind::HardLink(target)
             } else if is_dir {
                 omnizip_archive_core::EntryKind::Directory
             } else {
@@ -144,6 +157,11 @@ impl ZipReader {
                     uname: String::new(),
                     gname: String::new(),
                     method: Some(aes.map(|a| a.real_method).unwrap_or(method)),
+                    nlink: None,
+                    dev_major: None,
+                    dev_minor: None,
+                    rdev_major: None,
+                    rdev_minor: None,
                 },
                 method,
                 aes,
@@ -175,6 +193,20 @@ impl ZipReader {
         let data = std::fs::read(path).map_err(|e| ArchiveError::io("read", path, e))?;
         Self::from_bytes(&data)
     }
+}
+
+/// Parse an Info-ZIP unix extra field body for its optional link
+/// target (after version, uid, gid).
+fn parse_unix_link_target(body: &[u8]) -> Option<String> {
+    let mut i = 1usize; // version byte
+    let uid_len = usize::from(*body.get(i)?);
+    i = i.checked_add(1)?.checked_add(uid_len)?;
+    let gid_len = usize::from(*body.get(i)?);
+    i = i.checked_add(1)?.checked_add(gid_len)?;
+    if i >= body.len() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&body[i..]).into_owned())
 }
 
 fn find_eocd(data: &[u8]) -> Option<usize> {
@@ -341,6 +373,42 @@ impl ZipReader {
                 };
                 omnizip_libdeflate::inflate::inflate(raw, hint)
                     .map_err(|e| ArchiveError::InvalidArchive(format!("inflate: {e}")))?
+            }
+            METHOD_DEFLATE64 => {
+                let declared = u32::try_from(st_ref.entry.size.unwrap_or(0)).unwrap_or(u32::MAX);
+                omnizip_deflate64::Deflate64Codec
+                    .decompress(raw, declared)
+                    .map_err(|e| ArchiveError::InvalidArchive(format!("deflate64: {e}")))?
+            }
+            METHOD_LZMA => {
+                if raw.len() < 4 {
+                    return Err(ArchiveError::InvalidArchive(
+                        "zip lzma: truncated version/properties header".into(),
+                    ));
+                }
+                let props_len = usize::from(u16::from_le_bytes([raw[2], raw[3]]));
+                let body_start = 4 + props_len;
+                if props_len < 5 || body_start > raw.len() {
+                    return Err(ArchiveError::InvalidArchive(
+                        "zip lzma: invalid properties length".into(),
+                    ));
+                }
+                let props = &raw[4..body_start];
+                let prop = u32::from(props[0]);
+                let lc = prop % 9;
+                let lp = (prop / 9) % 5;
+                let pb = (prop / 9) / 5;
+                if lc > 8 || lp > 4 || pb > 4 || lc + lp > 8 {
+                    return Err(ArchiveError::InvalidArchive(format!(
+                        "zip lzma: invalid LZMA properties lc={lc} lp={lp} pb={pb}"
+                    )));
+                }
+                let dict_size = u32::from_le_bytes([props[1], props[2], props[3], props[4]]);
+                let declared = st_ref.entry.size.unwrap_or(0);
+                let mut decoder = omnizip_lzma::Lzma1Decoder::new(lc, lp, pb, dict_size.max(1));
+                decoder
+                    .decode(&raw[body_start..], Some(declared), true)
+                    .map_err(|e| ArchiveError::InvalidArchive(format!("zip lzma: {e}")))?
             }
             METHOD_BZIP2 => omnizip_bzip2::decompress_framed(raw)
                 .map_err(|e| ArchiveError::InvalidArchive(format!("bzip2: {e}")))?,

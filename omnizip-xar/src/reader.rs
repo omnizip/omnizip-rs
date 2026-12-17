@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 use crate::toc::{self, Toc};
-use crate::{parse_header, zlib_decompress, ENCODING_GZIP, ENCODING_NONE, HEADER_SIZE};
+use crate::{
+    parse_header, zlib_decompress, ENCODING_BZIP2, ENCODING_GZIP, ENCODING_LZMA, ENCODING_NONE,
+    ENCODING_XZ, HEADER_SIZE,
+};
 use omnizip_archive_core::{ArchiveEntry, ArchiveError, ArchiveReader, EntryKind};
 use std::path::Path;
 
@@ -113,6 +116,9 @@ impl ArchiveReader for XarReader {
                     "symlink" => EntryKind::Symlink(
                         e.link.as_ref().map(|(_, t)| t.clone()).unwrap_or_default(),
                     ),
+                    "hardlink" => EntryKind::HardLink(
+                        e.link.as_ref().map(|(_, t)| t.clone()).unwrap_or_default(),
+                    ),
                     _ => EntryKind::Regular,
                 },
                 uid: e.uid.map(|x| x as u32),
@@ -120,6 +126,11 @@ impl ArchiveReader for XarReader {
                 uname: String::new(),
                 gname: String::new(),
                 method: None,
+                nlink: None,
+                dev_major: None,
+                dev_minor: None,
+                rdev_major: None,
+                rdev_minor: None,
             })
             .collect())
     }
@@ -140,6 +151,12 @@ impl ArchiveReader for XarReader {
         let out = match data.encoding.as_str() {
             "" | ENCODING_NONE => raw,
             ENCODING_GZIP => zlib_decompress(&raw)?,
+            ENCODING_BZIP2 => omnizip_bzip2::decompress_framed(&raw)
+                .map_err(|e| ArchiveError::InvalidArchive(format!("xar bzip2: {e}")))?,
+            ENCODING_LZMA | "lzma" => omnizip_lzma::lzma_alone_decompress(&raw)
+                .map_err(|e| ArchiveError::InvalidArchive(format!("xar lzma: {e}")))?,
+            ENCODING_XZ | "xz" => omnizip_lzma::xz_decompress(&raw)
+                .map_err(|e| ArchiveError::InvalidArchive(format!("xar xz: {e}")))?,
             other => {
                 return Err(ArchiveError::UnsupportedFeature {
                     reason: format!("xar: encoding '{other}' not supported"),

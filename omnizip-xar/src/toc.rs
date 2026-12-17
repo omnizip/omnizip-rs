@@ -54,6 +54,8 @@ struct Frame {
     element: String,
     /// Enclosing file-entry name (for path building).
     file_name: Option<String>,
+    /// `<link type=…>` captured on the start event.
+    link_type: Option<String>,
     /// A `<file>` under construction in this frame.
     entry: Option<TocEntry>,
     /// Where this directory should insert (before its first child,
@@ -100,6 +102,11 @@ pub fn parse_toc(xml: &[u8]) -> Result<Toc, quick_xml::Error> {
                             ..Frame::default()
                         });
                     }
+                    "link" => stack.push(Frame {
+                        element: name,
+                        link_type: attr(&e, "type"),
+                        ..Frame::default()
+                    }),
                     _ => stack.push(Frame {
                         element: name,
                         ..Frame::default()
@@ -158,8 +165,14 @@ pub fn parse_toc(xml: &[u8]) -> Result<Toc, quick_xml::Error> {
                         assign_data(&mut stack, |d| d.extracted_checksum = Some(text.clone()))
                     }
                     "link" => {
+                        let link_type = stack
+                            .iter()
+                            .rev()
+                            .find(|f| f.element == "link")
+                            .and_then(|f| f.link_type.clone())
+                            .unwrap_or_else(|| "symbolic".into());
                         assign(&mut stack, |entry| {
-                            entry.link = Some(("symbolic".into(), text.clone()));
+                            entry.link = Some((link_type.clone(), text.clone()));
                         });
                     }
                     _ => {}
