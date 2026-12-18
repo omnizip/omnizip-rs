@@ -41,7 +41,9 @@ pub const MAX_PARTITION_ORDER: u8 = 6;
 ///
 /// `block_size` is the subframe's block size in samples
 /// (= `residuals.len() + predictor_order`); `predictor_order` is the
-/// predictor order (FIXED or LPC). The cost estimation uses the libFLAC
+/// predictor order (FIXED or LPC). Only orders whose partition count
+/// divides `block_size` are considered (FLAC partition size is
+/// `block_size >> order`), and the cost estimation uses the libFLAC
 /// partition layout (`predictor_order` subtraction in partition 0).
 ///
 /// Returns `(order, total_bits_including_header)`.
@@ -59,14 +61,18 @@ pub fn best_partition_order(
     let mut best_bits = u64::MAX;
     for order in 0..=MAX_PARTITION_ORDER {
         let n_parts = 1usize << order;
-        if n_parts > block_size {
+        // Each partition holds `block_size >> order` samples, so the
+        // partition count must divide the block size. Divisibility is
+        // monotone in `order` (2^(k+1) | n implies 2^k | n), so stop at
+        // the first failure.
+        if n_parts > block_size || block_size % n_parts != 0 {
             break;
         }
-        let samples_per_partition = block_size.div_ceil(n_parts);
+        let samples_per_partition = block_size >> order;
         // libFLAC rejects layouts where partition 0 would have zero
-        // or negative residuals (samples_per_partition <
+        // or negative residuals (samples_per_partition <=
         // predictor_order). Skip those orders entirely.
-        if samples_per_partition < predictor_order as usize {
+        if samples_per_partition <= predictor_order as usize {
             break;
         }
         let bits = encoded_bits_for_order(residuals, block_size, order, predictor_order);
@@ -93,17 +99,17 @@ fn encoded_bits_for_order(
     predictor_order: u32,
 ) -> u64 {
     let n_parts = 1usize << partition_order;
-    let samples_per_partition = block_size.div_ceil(n_parts);
+    let samples_per_partition = block_size >> partition_order;
 
     let mut total: u64 = 10; // method (2) + partition_order (4) + reserved
     let mut offset = 0usize;
     for part_idx in 0..n_parts {
         let part_size = if part_idx == 0 {
-            samples_per_partition.saturating_sub(predictor_order as usize)
+            samples_per_partition - predictor_order as usize
         } else {
             samples_per_partition
         };
-        let part_end = (offset + part_size).min(residuals.len());
+        let part_end = offset + part_size;
         let part = &residuals[offset..part_end];
         offset = part_end;
         if part.is_empty() {
@@ -152,9 +158,21 @@ pub fn encode_residuals(
     if residuals.is_empty() {
         return Err("residuals must be non-empty".into());
     }
-    if n_parts > block_size {
+    if n_parts > block_size || block_size % n_parts != 0 {
         return Err(format!(
-            "partition count {n_parts} exceeds block size {block_size}"
+            "partition count {n_parts} does not divide block size {block_size}"
+        ));
+    }
+    let samples_per_partition = block_size >> partition_order;
+    if samples_per_partition <= predictor_order as usize {
+        return Err(format!(
+            "partition size {samples_per_partition} must exceed predictor order {predictor_order}"
+        ));
+    }
+    if residuals.len() != block_size - predictor_order as usize {
+        return Err(format!(
+            "residual count {} does not match block size {block_size} minus predictor order {predictor_order}",
+            residuals.len()
         ));
     }
 
@@ -166,17 +184,14 @@ pub fn encode_residuals(
     // NOT `residuals.len() >> partition_order`. The libFLAC spec subtracts
     // `predictor_order` from partition 0's residual count separately,
     // so the partition sizing is based on the full block size.
-    let samples_per_partition = block_size.div_ceil(n_parts);
     let mut offset = 0usize;
     for part_idx in 0..n_parts {
         let part_size = if part_idx == 0 {
-            samples_per_partition.saturating_sub(predictor_order as usize)
+            samples_per_partition - predictor_order as usize
         } else {
             samples_per_partition
         };
-        // The last partition may need fewer residuals if there aren't
-        // enough left.
-        let part_end = (offset + part_size).min(residuals.len());
+        let part_end = offset + part_size;
         let part = &residuals[offset..part_end];
         offset = part_end;
 
@@ -388,6 +403,64 @@ mod tests {
         let mut reader = BitReader::new(&bytes);
         let decoded = rice::decode_residual(&mut reader, residuals.len(), 0).expect("decode");
         assert_eq!(decoded, residuals);
+    }
+
+    #[test]
+    fn best_partition_order_only_picks_divisors() {
+        // 235 residuals from a 235-sample block: the quiet first half and
+        // loud second half make higher partition orders look cheaper, but
+        // 235 is odd so only partition order 0 is legal (issue #831).
+        let residuals: Vec<i32> = (0..235).map(|i| if i < 117 { 0 } else { i * 7 }).collect();
+        let (order, _) = best_partition_order(&residuals, 235, 0);
+        assert_eq!(order, 0);
+
+        let mut w = BitWriter::new();
+        encode_residuals(&mut w, &residuals, 235, 0, order, 16).expect("encode");
+        w.flush_byte_aligned();
+        let bytes = w.finish();
+
+        let mut reader = BitReader::new(&bytes);
+        let decoded = rice::decode_residual(&mut reader, 235, 0).expect("decode");
+        assert_eq!(decoded, residuals);
+    }
+
+    #[test]
+    fn best_partition_order_skips_non_divisible_orders() {
+        // 250 = 2 × 125: partition orders 1 is legal, 2..7 are not.
+        let residuals: Vec<i32> = (0..250).map(|i| if i < 125 { 0 } else { i * 5 }).collect();
+        let (order, _) = best_partition_order(&residuals, 250, 0);
+        assert!(order <= 1, "picked illegal partition order {order}");
+        let mut w = BitWriter::new();
+        encode_residuals(&mut w, &residuals, 250, 0, order, 16).expect("encode");
+        w.flush_byte_aligned();
+        let bytes = w.finish();
+
+        let mut reader = BitReader::new(&bytes);
+        let decoded = rice::decode_residual(&mut reader, 250, 0).expect("decode");
+        assert_eq!(decoded, residuals);
+    }
+
+    #[test]
+    fn encode_residuals_rejects_nondivisible_partition_order() {
+        let residuals = vec![0i32; 235];
+        let mut w = BitWriter::new();
+        let err = encode_residuals(&mut w, &residuals, 235, 0, 2, 16);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn decode_residual_rejects_nondivisible_partition_order() {
+        // method 0, partition order 2 (4 partitions), rice param 0.
+        let mut w = BitWriter::new();
+        w.write_bits(0, 2);
+        w.write_bits(2, 4);
+        w.write_bits(0, 4);
+        w.flush_byte_aligned();
+        let bytes = w.finish();
+
+        let mut reader = BitReader::new(&bytes);
+        let result = rice::decode_residual(&mut reader, 235, 0);
+        assert!(result.is_err());
     }
 
     /// Reference implementation of `best_rice_parameter` using the

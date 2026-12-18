@@ -144,6 +144,10 @@ pub fn decode_frame(
     let _crc16 = reader.read_bits(16);
     let _ = crc::crc16(&[]);
 
+    if reader.overread() {
+        return Err("truncated frame".into());
+    }
+
     let bytes_consumed = reader.byte_position() - frame_start;
 
     Ok((

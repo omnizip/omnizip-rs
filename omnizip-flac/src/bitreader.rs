@@ -14,6 +14,10 @@ pub struct BitReader<'a> {
     byte_pos: usize,
     /// Current bit position within the byte (0 = MSB, 7 = LSB).
     bit_pos: u8,
+    /// Set when a read went past the end of the buffer. Reads past the
+    /// end still return zero bits, but callers can reject truncated
+    /// streams by checking [`BitReader::overread`].
+    overread: bool,
 }
 
 impl<'a> BitReader<'a> {
@@ -23,7 +27,14 @@ impl<'a> BitReader<'a> {
             data,
             byte_pos: 0,
             bit_pos: 0,
+            overread: false,
         }
+    }
+
+    /// Whether any read consumed bits past the end of the buffer.
+    #[must_use]
+    pub fn overread(&self) -> bool {
+        self.overread
     }
 
     /// Read `n` bits MSB-first. Returns 0 if `n == 0`.
@@ -37,6 +48,7 @@ impl<'a> BitReader<'a> {
         let mut remaining = n;
         while remaining > 0 {
             if self.byte_pos >= self.data.len() {
+                self.overread = true;
                 break;
             }
             let byte = self.data[self.byte_pos];
@@ -76,6 +88,7 @@ impl<'a> BitReader<'a> {
         let mut count = 0u32;
         loop {
             if self.byte_pos >= self.data.len() {
+                self.overread = true;
                 break;
             }
             let bit = self.read_bits(1);

@@ -90,12 +90,16 @@ pub fn decode_stream(input: &[u8]) -> Result<Vec<u8>, String> {
                 pos += consumed;
             }
             Err(e) => {
-                // If we've decoded enough samples, the remaining bytes
-                // might be padding or padding artifacts.
-                if total_samples_decoded > 0 {
-                    break;
+                // A stream that declares more samples than were decoded is
+                // truncated or corrupt — surface the error instead of
+                // silently returning a partial PCM buffer. Otherwise the
+                // remaining bytes may be trailing padding.
+                let truncated =
+                    info.total_samples > 0 && total_samples_decoded < info.total_samples;
+                if truncated || total_samples_decoded == 0 {
+                    return Err(format!("frame decode error at offset {pos}: {e}"));
                 }
-                return Err(format!("frame decode error at offset {pos}: {e}"));
+                break;
             }
         }
     }

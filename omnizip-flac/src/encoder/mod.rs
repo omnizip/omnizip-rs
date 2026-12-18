@@ -518,4 +518,49 @@ mod tests {
         let dec_heur = decoder::decode_stream(&encoded_heur).expect("decode");
         assert_eq!(dec_heur, pcm);
     }
+
+    #[test]
+    fn partial_tail_block_with_odd_length_round_trips() {
+        // 3307 frames with a 256-sample block size leaves a 235-sample
+        // tail block. 235 is not divisible by any partition count > 1,
+        // so the encoder must fall back to partition order 0 for it
+        // (issue #831).
+        let frames = 3_307;
+        let mut pcm = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let t = i as f64 / 44_100.0;
+            let left = ((t * 440.0 * std::f64::consts::TAU).sin() * 12_000.0) as i16;
+            let right = ((t * 660.0 * std::f64::consts::TAU).sin() * 9_000.0) as i16;
+            pcm.extend_from_slice(&left.to_le_bytes());
+            pcm.extend_from_slice(&right.to_le_bytes());
+        }
+        let params = PcmParams {
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 16,
+            endianness: Endianness::LittleEndian,
+            sample_count: frames as u32,
+        };
+        let encoded = encode_stream_with_block_size(&pcm, &params, 256).expect("encode");
+        let decoded = decoder::decode_stream(&encoded).expect("decode");
+        assert_eq!(decoded.len(), pcm.len());
+        assert_eq!(decoded, pcm);
+    }
+
+    #[test]
+    fn truncated_stream_is_an_error_not_a_partial_decode() {
+        // Cut a valid stream mid-frame: the decoder must return Err
+        // rather than silently returning only the leading blocks.
+        let pcm = mono_sine(440.0, 8_000, 600);
+        let params = PcmParams {
+            sample_rate: 8_000,
+            channels: 1,
+            bits_per_sample: 16,
+            endianness: Endianness::LittleEndian,
+            sample_count: 600,
+        };
+        let encoded = encode_stream_with_block_size(&pcm, &params, 256).expect("encode");
+        let truncated = &encoded[..encoded.len() - 64];
+        assert!(decoder::decode_stream(truncated).is_err());
+    }
 }
