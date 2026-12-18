@@ -91,77 +91,109 @@ pub fn bwt_decode(last_column: &[u8], primary_index: u32) -> Result<Vec<u8>, Str
 /// per round.
 fn build_suffix_array(data: &[u8]) -> Vec<usize> {
     let n = data.len();
-    // rank[i] = lexicographic rank of rotation starting at i, at the current
-    // doubling step. Initialised from the first byte of each rotation.
-    let mut rank: Vec<u32> = data.iter().map(|&b| u32::from(b)).collect();
-    let mut sa: Vec<usize> = (0..n).collect();
-    let mut tmp = vec![0u32; n];
-    let mut sorted = vec![0usize; n];
-    let mut count = vec![0usize; n.max(256) + 1];
+    if n == 0 {
+        return Vec::new();
+    }
+    // Counting-sort the single-byte rotations.
+    let mut counts = [0u32; 256];
+    for &b in data {
+        counts[b as usize] += 1;
+    }
+    let mut offsets = [0u32; 256];
+    let mut sum = 0u32;
+    for i in 0..256 {
+        offsets[i] = sum;
+        sum += counts[i];
+    }
+    let mut sa = vec![0u32; n];
+    let mut cursor = offsets;
+    for (i, &b) in data.iter().enumerate() {
+        let slot = cursor[b as usize] as usize;
+        sa[slot] = i as u32;
+        cursor[b as usize] += 1;
+    }
+    let mut classes = vec![0u32; n];
+    let mut num_classes = 1u32;
+    classes[sa[0] as usize] = 0;
+    for i in 1..n {
+        if data[sa[i] as usize] != data[sa[i - 1] as usize] {
+            num_classes += 1;
+        }
+        classes[sa[i] as usize] = num_classes - 1;
+    }
 
+    let mut shifted = vec![0u32; n];
+    let mut new_classes = vec![0u32; n];
     let mut k = 1usize;
-    while k < n {
-        // Sort by (rank[i], rank[(i+k) % n]) with two stable counting
-        // passes: the second key first, then the first key.
-        count.fill(0);
-        for &i in &sa {
-            let j = i + k;
-            let j = if j >= n { j - n } else { j };
-            count[rank[j] as usize] += 1;
+    while k < n && (num_classes as usize) < n {
+        // `sa` is sorted by the first half class; subtracting k gives the
+        // order by the second half class, so one stable counting sort on
+        // the first class yields the sorted (class[i], class[i+k]) pairs.
+        for i in 0..n {
+            let pos = sa[i] as usize;
+            shifted[i] = if pos >= k {
+                (pos - k) as u32
+            } else {
+                (pos + n - k) as u32
+            };
         }
-        let mut total = 0;
-        for c in &mut count {
+        let class_count = num_classes as usize;
+        let mut counts = vec![0u32; class_count];
+        for &p in &shifted {
+            counts[classes[p as usize] as usize] += 1;
+        }
+        let mut sum = 0u32;
+        for c in &mut counts {
             let v = *c;
-            *c = total;
-            total += v;
+            *c = sum;
+            sum += v;
         }
-        for &i in &sa {
-            let j = i + k;
-            let j = if j >= n { j - n } else { j };
-            let key = rank[j] as usize;
-            sorted[count[key]] = i;
-            count[key] += 1;
+        for &p in &shifted {
+            let c = classes[p as usize] as usize;
+            sa[counts[c] as usize] = p;
+            counts[c] += 1;
         }
 
-        count.fill(0);
-        for &i in &sorted {
-            count[rank[i] as usize] += 1;
-        }
-        let mut total = 0;
-        for c in &mut count {
-            let v = *c;
-            *c = total;
-            total += v;
-        }
-        for &i in &sorted {
-            let key = rank[i] as usize;
-            sa[count[key]] = i;
-            count[key] += 1;
-        }
-
-        // Recompute ranks.
-        tmp[sa[0]] = 0;
+        // Recompute classes.
+        new_classes[sa[0] as usize] = 0;
+        let mut next_classes = 1u32;
         for i in 1..n {
-            let prev = sa[i - 1];
-            let cur = sa[i];
-            let pj = prev + k;
-            let pj = if pj >= n { pj - n } else { pj };
-            let cj = cur + k;
-            let cj = if cj >= n { cj - n } else { cj };
-            let prev_key = (rank[prev], rank[pj]);
-            let cur_key = (rank[cur], rank[cj]);
-            tmp[cur] = tmp[prev] + u32::from(cur_key != prev_key);
+            let prev = sa[i - 1] as usize;
+            let cur = sa[i] as usize;
+            let prev_second = if prev + k >= n {
+                prev + k - n
+            } else {
+                prev + k
+            };
+            let cur_second = if cur + k >= n { cur + k - n } else { cur + k };
+            if classes[prev] != classes[cur] || classes[prev_second] != classes[cur_second] {
+                next_classes += 1;
+            }
+            new_classes[cur] = next_classes - 1;
         }
-        rank.copy_from_slice(&tmp);
-
-        // If every rotation has a unique rank, the sort is complete.
-        if rank[sa[n - 1]] == (n - 1) as u32 {
-            break;
-        }
+        std::mem::swap(&mut classes, &mut new_classes);
+        num_classes = next_classes;
         k *= 2;
     }
 
-    sa
+    // Identical rotations (periodic data) tie on every key; restore the
+    // stable ascending start-index order the previous radix sort produced.
+    if (num_classes as usize) < n {
+        let mut start = 0usize;
+        while start < n {
+            let class = classes[sa[start] as usize];
+            let mut end = start + 1;
+            while end < n && classes[sa[end] as usize] == class {
+                end += 1;
+            }
+            if end - start > 1 {
+                sa[start..end].sort_unstable();
+            }
+            start = end;
+        }
+    }
+
+    sa.into_iter().map(|v| v as usize).collect()
 }
 
 /// Build the LF (Last-to-First) mapping used by inverse BWT.
