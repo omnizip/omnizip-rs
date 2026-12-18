@@ -231,3 +231,47 @@ fn interop_with_system_bzip2() {
         }
     }
 }
+
+/// Our decoder must accept streams produced by the reference `bzip2`
+/// CLI, not only our own encoder's output. Mixed-entropy data produces
+/// Huffman code lengths beyond the 10-bit fast lookup table, exercising
+/// the canonical slow path.
+#[test]
+fn decodes_system_bzip2_output() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    if !system_bzip2_available() {
+        eprintln!("skipping: system bzip2 not found");
+        return;
+    }
+    let mut data = Vec::new();
+    for i in 0..4000u32 {
+        data.extend_from_slice(format!("{i},alpha,beta,{},{}\n", i % 97, i % 13).as_bytes());
+    }
+    data.extend((0..=255u32).cycle().take(20_000).map(|i| i as u8));
+
+    for level in ["-1", "-9"] {
+        let mut child = Command::new("bzip2")
+            .arg(level)
+            .arg("-c")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn bzip2");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&data)
+            .expect("write bzip2 stdin");
+        let out = child.wait_with_output().expect("wait bzip2");
+        assert!(out.status.success(), "bzip2 {level} failed");
+
+        let decoded = codec()
+            .decompress(&out.stdout, data.len() as u32)
+            .unwrap_or_else(|e| panic!("decompress bzip2 {level} stream: {e}"));
+        assert_eq!(decoded, data, "decode mismatch for bzip2 {level}");
+    }
+}
