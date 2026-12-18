@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Single-pass cyclic-shift BWT counting sort by @[object]
+
+### Other
+
 - Radix-sort the BWT rank pairs by @[object]
 
 ### Added
