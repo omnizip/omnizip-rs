@@ -44,14 +44,26 @@ pub fn decode_residual(
     let num_partitions = 1usize << partition_order;
 
     // Samples per partition (based on block_size, not residual_count).
-    // Partition 0 has `samples_per_partition - predictor_order`
-    // residuals; later partitions each have `samples_per_partition`.
-    let samples_per_partition = block_size.div_ceil(num_partitions);
+    // The partition count must divide the block size so each partition
+    // holds exactly `block_size >> partition_order` samples; partition 0
+    // has `samples_per_partition - predictor_order` residuals, later
+    // partitions each have `samples_per_partition`.
+    if block_size % num_partitions != 0 {
+        return Err(format!(
+            "block size {block_size} not divisible by partition count {num_partitions}"
+        ));
+    }
+    let samples_per_partition = block_size >> partition_order;
+    if samples_per_partition < predictor_order as usize {
+        return Err(format!(
+            "partition size {samples_per_partition} smaller than predictor order {predictor_order}"
+        ));
+    }
     let mut residual = Vec::with_capacity(block_size);
 
     for part_idx in 0..num_partitions {
         let part_size = if part_idx == 0 {
-            samples_per_partition.saturating_sub(predictor_order as usize)
+            samples_per_partition - predictor_order as usize
         } else {
             samples_per_partition
         };
