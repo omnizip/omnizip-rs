@@ -215,12 +215,17 @@ impl MatchState {
     }
 
     /// Allocate the reference-shaped hash chain for the lazy parser
-    /// (`1 << chain_log` entries, masked indexing).
+    /// (`1 << chain_log` entries, masked indexing). Also used by the
+    /// DoubleFast parser as its `hashSmall` table. Grows the table if a
+    /// reused [`MatchState`] previously ran with a smaller `chain_log`
+    /// (a larger table is kept; callers index within `chain_log` or the
+    /// mask).
     pub fn enable_hc(&mut self, chain_log: u32) {
-        if self.chain_table.is_empty() {
-            self.chain_table = vec![0; 1usize << chain_log];
+        let size = 1usize << chain_log;
+        if self.chain_table.len() < size {
+            self.chain_table = vec![0; size];
         }
-        self.chain_mask = (1usize << chain_log) - 1;
+        self.chain_mask = size - 1;
     }
 
     /// Enable hash chain walking. Allocates the chain table.
