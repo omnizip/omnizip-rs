@@ -28,8 +28,10 @@ const K_SEARCH_STRENGTH: usize = 8;
 const K_LAZY_SKIPPING_STEP: usize = 8;
 
 const PRIME4_BYTES: u32 = 2_654_435_761;
-const PRIME5_BYTES: u64 = 0xCF1B_BCDC_B7A5_6463;
-const PRIME6_BYTES: u64 = 0x22FE_FFC9_944C_8DDD;
+/// `prime5bytes` (`zstd_compress_internal.h`).
+const PRIME5_BYTES: u64 = 889_523_592_379;
+/// `prime6bytes` (`zstd_compress_internal.h`).
+const PRIME6_BYTES: u64 = 227_718_039_650_203;
 
 /// One bounds check per call (slice), not one per byte — these are
 /// the per-position hot loads; the array-of-indexed-bytes form kept
@@ -474,6 +476,20 @@ mod tests {
                 assert!(super::hash_ptr(src, pos, 12, mls) < (1 << 12));
             }
         }
+    }
+
+    /// The mls-4/5/6 hashes must use the C reference primes
+    /// (`prime4bytes`/`prime5bytes`/`prime6bytes` in
+    /// `zstd_compress_internal.h`) so the hash buckets — and therefore
+    /// the match candidates and chain lengths — match the reference.
+    #[test]
+    fn hash_ptr_matches_reference_primes() {
+        let src = b"abcde1234567890";
+        assert_eq!(super::hash_ptr(src, 0, 12, 4), 1584);
+        assert_eq!(super::hash_ptr(src, 0, 12, 5), 531);
+        assert_eq!(super::hash_ptr(src, 0, 20, 5), 136_054);
+        assert_eq!(super::hash_ptr(src, 0, 12, 6), 2546);
+        assert_eq!(super::hash_ptr(src, 0, 20, 6), 651_979);
     }
 
     fn roundtrip(data: &[u8], level: u8) {
