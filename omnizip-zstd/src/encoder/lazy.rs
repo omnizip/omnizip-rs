@@ -66,7 +66,7 @@ fn hash_ptr(src: &[u8], pos: usize, h_bits: u32, mls: usize) -> usize {
 /// the same shape as the bank finder's `match_len_scan` (measured
 /// 5-8x over per-byte indexing there). `match_pos < ip` guarantees
 /// `match_pos + limit <= iend`, so both slices are the same length.
-fn count(src: &[u8], ip: usize, match_pos: usize, iend: usize) -> usize {
+pub(crate) fn count(src: &[u8], ip: usize, match_pos: usize, iend: usize) -> usize {
     let limit = iend - ip;
     let a = &src[ip..iend];
     let b = &src[match_pos..match_pos + limit];

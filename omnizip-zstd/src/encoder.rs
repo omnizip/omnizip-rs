@@ -12,6 +12,7 @@
 
 pub mod block;
 pub mod cparams;
+pub mod double_fast;
 pub mod lazy;
 pub mod ldm;
 pub mod match_finder;

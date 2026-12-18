@@ -206,22 +206,21 @@ fn encode_frame_into(
     // binary-tree state and does not consume LDM sequences; the tree
     // window already covers everything the windowLog allows.
     // Greedy/lazy/lazy2 (L5-12) run the reference-shaped hash-chain
-    // parser (encoder::lazy) — the parse shape the reference runs at
-    // those levels. DoubleFast (L3-4) and Btlazy2 (L13-15) still
-    // share the opt DP: the reference dfast/btlazy2 parse shapes are
-    // not ported yet, and the opt DP beats them on size (ref-parity
-    // task 03 follow-up).
+    // parser (encoder::lazy) and DoubleFast (L2-4 where the tables
+    // select it) runs the reference-shaped two-hash parser
+    // (encoder::double_fast). Btlazy2 (L13-15) still shares the opt DP:
+    // its reference parse shape is not ported yet.
     let uses_opt = matches!(
         params.strategy,
-        crate::encoder::cparams::Strategy::DoubleFast
-            | crate::encoder::cparams::Strategy::Btlazy2
+        crate::encoder::cparams::Strategy::Btlazy2
             | crate::encoder::cparams::Strategy::Btopt
             | crate::encoder::cparams::Strategy::Btultra
             | crate::encoder::cparams::Strategy::Btultra2
     );
     if matches!(
         params.strategy,
-        crate::encoder::cparams::Strategy::Greedy
+        crate::encoder::cparams::Strategy::DoubleFast
+            | crate::encoder::cparams::Strategy::Greedy
             | crate::encoder::cparams::Strategy::Lazy
             | crate::encoder::cparams::Strategy::Lazy2
     ) {
@@ -1115,11 +1114,16 @@ fn write_block_cross(
     let src = &plaintext[..block_end];
     use crate::encoder::cparams::Strategy;
     match params.strategy {
-        Strategy::DoubleFast
-        | Strategy::Btlazy2
-        | Strategy::Btopt
-        | Strategy::Btultra
-        | Strategy::Btultra2
+        Strategy::DoubleFast => {
+            crate::encoder::double_fast::compress_block_double_fast_with_prefix(
+                src,
+                block_start,
+                &mut seq_store,
+                ms,
+                params,
+            );
+        }
+        Strategy::Btlazy2 | Strategy::Btopt | Strategy::Btultra | Strategy::Btultra2
             if uses_opt =>
         {
             let st = opt_state
