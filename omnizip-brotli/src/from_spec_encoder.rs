@@ -51,11 +51,11 @@ use crate::encoder::emission::{
     write_huffman_table,
 };
 
-/// Brotli window bits for the encoder (24 = 16 MB window).
+/// Brotli window bits emitted by the encoder (24 = 16 MB window).
 /// The C reference uses WBITS=22 (4 MB) for quality < 10 and
 /// WBITS=24 (16 MB) for quality >= 10. We use 24 for all qualities
 /// to maximize match distance.
-const WINDOW_BITS: u8 = 24;
+pub const WINDOW_BITS: u8 = 24;
 
 /// Window gap per upstream brotli (`kBrotliWindowGap = 16`): the
 /// reserved bytes that disambiguate dictionary references from LZ77
@@ -4774,20 +4774,33 @@ pub(crate) fn build_greedy_bank(
     let env_block = std::env::var("BROTLI_BLOCK_BITS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok());
+    let env_dists = std::env::var("BROTLI_DISTS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok());
     let (block_bits, dists) = if let Some(b) = env_block {
-        (b as u32, 4u32)
+        (b as u32, env_dists.unwrap_or(4))
     } else if is_text_like(input) {
-        // q8-9 hold the q7 shape: the candidate inflation that was
-        // q8+ defaults (block 7-8, dists 10/16, hash5) measurably
-        // REGRESSES the rep-chain-driven parse (271-292K class vs
-        // 214-220K) — every extra explicit-distance candidate seduces
-        // the greedy walk off the periodic structure's rep
-        // continuations.
-        let b = if q >= 6 { 5 } else { (q - 1).min(9) };
-        let d = std::env::var("BROTLI_DISTS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4);
+        // q8-9 hold the q7 shape for >=1 MiB inputs: the candidate
+        // inflation that was q8+ defaults (block 7-8, dists 10/16,
+        // hash5) measurably REGRESSES the rep-chain-driven parse on
+        // periodic CSV (271-292K class vs 214-220K) — every extra
+        // explicit-distance candidate seduces the greedy walk off the
+        // periodic structure's rep continuations.
+        //
+        // Small q9 inputs (< 1 MiB) instead follow the reference H5
+        // hasher shape (block 8, 16 last distances — upstream
+        // ChooseHasher: block_bits = quality - 1): measured on Calgary
+        // 960,205 bytes (0.2953) vs 977,377 (0.3006) with the 5/4
+        // shape, and on par with the reference CLI (960,391).
+        let small_q9 = q == 9 && n < (1 << 20);
+        let b = if small_q9 {
+            8
+        } else if q >= 6 {
+            5
+        } else {
+            (q - 1).min(9)
+        };
+        let d = env_dists.unwrap_or(if small_q9 { 16 } else { 4 });
         (b as u32, d)
     } else {
         // Binary: 16-slot bank at q5-8 (block_bits=4). The old 2-slot

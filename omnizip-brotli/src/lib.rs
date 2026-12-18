@@ -65,15 +65,24 @@ pub enum BrotliMode {
 /// All fields are optional; `Default` produces the same output as
 /// [`BrotliCodec::compress`] at `CompressionLevel::default()`.
 ///
+/// The from-spec encoder emits window bits 24 for every quality. Option
+/// combinations it cannot honour are rejected with an explicit error rather
+/// than silently ignored:
+///
+/// - `window_size`: rejected with `LevelOutOfRange` outside 10..=24 and
+///   with `Unsupported` for values other than 24.
+/// - `mode`: `Text`/`Font` are rejected with `Unsupported` (the encoder
+///   uses a single generic context model).
+/// - `custom_dictionary`: rejected with `Unsupported`.
+///
 /// ```rust
-/// use omnizip_brotli::{BrotliCodec, BrotliOptions, BrotliMode};
+/// use omnizip_brotli::{BrotliCodec, BrotliOptions};
 /// use omnizip_codecs::Codec;
 ///
 /// let opts = BrotliOptions {
 ///     quality: Some(11),
-///     window_size: Some(20),       // 1 MB window
-///     mode: BrotliMode::Text,
-///     custom_dictionary: None,     // or Some(&dict_bytes)
+///     window_size: Some(24),       // the encoder's emitted window
+///     ..BrotliOptions::default()
 /// };
 /// let input = b"hello world".repeat(1000);
 /// let bytes = BrotliCodec::new().compress_with_options(&input, opts).unwrap();
@@ -131,15 +140,58 @@ impl BrotliCodec {
     ///
     /// # Errors
     ///
-    /// Returns [`OmnizipError::EncodeFailed`] on internal encoder error
-    /// or [`OmnizipError::LevelOutOfRange`] if `window_size` is out of range.
+    /// Returns [`OmnizipError::LevelOutOfRange`] for an out-of-range quality
+    /// or window size, and [`OmnizipError::Unsupported`] for options the
+    /// from-spec encoder cannot honour (non-24 window sizes, non-generic
+    /// modes, custom dictionaries).
     pub fn compress_with_options(
         &self,
         plaintext: &[u8],
         options: BrotliOptions<'_>,
     ) -> Result<Vec<u8>, OmnizipError> {
-        let _ = (options.window_size, options.mode, options.custom_dictionary);
-        let quality = options.quality.unwrap_or(DEFAULT_QUALITY).clamp(0, 11);
+        let quality = options.quality.unwrap_or(DEFAULT_QUALITY);
+        if !(0..=11).contains(&quality) {
+            return Err(OmnizipError::LevelOutOfRange {
+                codec: CodecId::BROTLI,
+                level: u8::try_from(quality).unwrap_or(u8::MAX),
+                min: 0,
+                max: 11,
+            });
+        }
+        if let Some(window_size) = options.window_size {
+            if !(MIN_WINDOW_SIZE..=MAX_WINDOW_SIZE).contains(&window_size) {
+                return Err(OmnizipError::LevelOutOfRange {
+                    codec: CodecId::BROTLI,
+                    level: window_size,
+                    min: MIN_WINDOW_SIZE,
+                    max: MAX_WINDOW_SIZE,
+                });
+            }
+            if window_size != from_spec_encoder::WINDOW_BITS {
+                return Err(OmnizipError::unsupported(
+                    CodecId::BROTLI,
+                    format!(
+                        "window_size {window_size} is not emitted by the from-spec encoder (it emits {})",
+                        from_spec_encoder::WINDOW_BITS
+                    ),
+                ));
+            }
+        }
+        if options.mode != BrotliMode::Generic {
+            return Err(OmnizipError::unsupported(
+                CodecId::BROTLI,
+                format!(
+                    "mode {:?} context/prefix selection is not implemented; use BrotliMode::Generic",
+                    options.mode
+                ),
+            ));
+        }
+        if options.custom_dictionary.is_some() {
+            return Err(OmnizipError::unsupported(
+                CodecId::BROTLI,
+                "custom_dictionary history is not implemented by the encoder",
+            ));
+        }
         Ok(from_spec_encoder::compress_with_quality(plaintext, quality))
     }
 }
@@ -261,6 +313,88 @@ mod tests {
             .compress(&data, CompressionLevel::new(11))
             .expect("second");
         assert_eq!(a, b, "compression must be deterministic");
+    }
+
+    #[test]
+    fn options_validate_and_affect_output() {
+        let data = b"The quick brown fox jumps over the lazy dog. ".repeat(50);
+        let default = BrotliCodec
+            .compress_with_options(&data, BrotliOptions::default())
+            .expect("default options");
+        let explicit = BrotliCodec
+            .compress_with_options(
+                &data,
+                BrotliOptions {
+                    quality: Some(11),
+                    window_size: Some(24),
+                    ..BrotliOptions::default()
+                },
+            )
+            .expect("explicit defaults");
+        assert_eq!(default, explicit);
+        assert_eq!(decoder::decode(&explicit).unwrap(), data);
+
+        let q5 = BrotliCodec
+            .compress_with_options(
+                &data,
+                BrotliOptions {
+                    quality: Some(5),
+                    ..BrotliOptions::default()
+                },
+            )
+            .expect("q5");
+        assert_eq!(decoder::decode(&q5).unwrap(), data);
+        assert_ne!(q5, default, "quality must affect output");
+
+        let out_of_range = BrotliCodec.compress_with_options(
+            &data,
+            BrotliOptions {
+                quality: Some(12),
+                ..BrotliOptions::default()
+            },
+        );
+        assert!(matches!(
+            out_of_range,
+            Err(OmnizipError::LevelOutOfRange { .. })
+        ));
+        let bad_window = BrotliCodec.compress_with_options(
+            &data,
+            BrotliOptions {
+                window_size: Some(9),
+                ..BrotliOptions::default()
+            },
+        );
+        assert!(matches!(
+            bad_window,
+            Err(OmnizipError::LevelOutOfRange { .. })
+        ));
+        let unsupported_window = BrotliCodec.compress_with_options(
+            &data,
+            BrotliOptions {
+                window_size: Some(20),
+                ..BrotliOptions::default()
+            },
+        );
+        assert!(matches!(
+            unsupported_window,
+            Err(OmnizipError::Unsupported { .. })
+        ));
+        let text_mode = BrotliCodec.compress_with_options(
+            &data,
+            BrotliOptions {
+                mode: BrotliMode::Text,
+                ..BrotliOptions::default()
+            },
+        );
+        assert!(matches!(text_mode, Err(OmnizipError::Unsupported { .. })));
+        let dict = BrotliCodec.compress_with_options(
+            &data,
+            BrotliOptions {
+                custom_dictionary: Some(b"dictionary"),
+                ..BrotliOptions::default()
+            },
+        );
+        assert!(matches!(dict, Err(OmnizipError::Unsupported { .. })));
     }
 
     #[test]
