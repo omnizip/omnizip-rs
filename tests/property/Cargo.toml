@@ -20,10 +20,10 @@ name = "proptest_round_trip"
 path = "proptest_round_trip.rs"
 
 [dev-dependencies]
-omnizip-codecs = { path = "../../omnizip-codecs", version = "0.21.127" }
-omnizip-lzma = { path = "../../omnizip-lzma", version = "0.21.127" }
-omnizip-zstd = { path = "../../omnizip-zstd", version = "0.21.127" }
-omnizip-brotli = { path = "../../omnizip-brotli", version = "0.21.127" }
-omnizip-lz4 = { path = "../../omnizip-lz4", version = "0.21.127" }
-omnizip-deflate = { path = "../../omnizip-deflate", version = "0.21.127" }
+omnizip-codecs = { path = "../../omnizip-codecs", version = "0.21.128" }
+omnizip-lzma = { path = "../../omnizip-lzma", version = "0.21.128" }
+omnizip-zstd = { path = "../../omnizip-zstd", version = "0.21.128" }
+omnizip-brotli = { path = "../../omnizip-brotli", version = "0.21.128" }
+omnizip-lz4 = { path = "../../omnizip-lz4", version = "0.21.128" }
+omnizip-deflate = { path = "../../omnizip-deflate", version = "0.21.128" }
 proptest = "1"
