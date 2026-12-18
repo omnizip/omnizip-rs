@@ -26,7 +26,7 @@ fn err(reason: impl Into<String>) -> OmnizipError {
     }
 }
 
-/// MSB-first bit reader.
+/// MSB-first bit reader with a 64-bit refill buffer.
 struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -44,24 +44,55 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    fn read_bit(&mut self) -> Result<bool, OmnizipError> {
-        if self.nbits == 0 {
-            if self.pos >= self.data.len() {
-                return Err(err("unexpected end of bitstream"));
-            }
-            self.bits = u64::from(self.data[self.pos]);
+    /// Top up the buffer to at least 57 bits (or to end of input).
+    #[inline]
+    fn fill(&mut self) {
+        while self.nbits <= 56 && self.pos < self.data.len() {
+            self.bits = (self.bits << 8) | u64::from(self.data[self.pos]);
             self.pos += 1;
-            self.nbits = 8;
+            self.nbits += 8;
         }
-        self.nbits -= 1;
-        Ok(self.bits & (1 << self.nbits) != 0)
     }
 
-    fn read_bits(&mut self, n: u32) -> Result<u32, OmnizipError> {
-        let mut v = 0u32;
-        for _ in 0..n {
-            v = (v << 1) | u32::from(self.read_bit()?);
+    /// Peek the next `n` bits, or `None` if the input is shorter than `n`
+    /// bits. `n` must be <= 56.
+    #[inline]
+    fn try_peek_bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
         }
+        if self.nbits < n {
+            self.fill();
+            if self.nbits < n {
+                return None;
+            }
+        }
+        Some(((self.bits >> (self.nbits - n)) & ((1u64 << n) - 1)) as u32)
+    }
+
+    /// Peek the next `n` bits without consuming them (`n <= 56`).
+    #[inline]
+    fn peek_bits(&mut self, n: u32) -> Result<u32, OmnizipError> {
+        self.try_peek_bits(n)
+            .ok_or_else(|| err("unexpected end of bitstream"))
+    }
+
+    /// Consume `n` bits previously returned by [`Self::peek_bits`] or
+    /// [`Self::read_bits`].
+    #[inline]
+    fn drop_bits(&mut self, n: u32) {
+        self.nbits -= n;
+    }
+
+    #[inline]
+    fn read_bit(&mut self) -> Result<bool, OmnizipError> {
+        Ok(self.read_bits(1)? != 0)
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: u32) -> Result<u32, OmnizipError> {
+        let v = self.peek_bits(n)?;
+        self.nbits -= n;
         Ok(v)
     }
 
@@ -69,35 +100,138 @@ impl<'a> BitReader<'a> {
         Ok(u64::from(self.read_bits(24)?) << 24 | u64::from(self.read_bits(24)?))
     }
 
-    /// Bytes consumed, rounded up to the byte holding unread bits.
+    /// Bytes covered by the bits consumed so far, rounded up to a byte.
+    ///
+    /// This is the offset of the next member in a concatenated stream:
+    /// the bits left in the final byte are member padding. It differs
+    /// from `pos`, which may have read ahead into the next member.
     fn consumed(&self) -> usize {
-        self.pos - usize::from(self.nbits > 0)
+        (self.pos * 8 - self.nbits as usize).div_ceil(8)
     }
 }
 
-/// One decoded Huffman table: (symbol, code, len) triples; symbols
-/// are matched by walking bits one at a time and comparing the
-/// accumulated (code, len) pair.
+/// Width of the direct-mapped Huffman lookup table (bits).
+const HUFF_FAST_BITS: u32 = 10;
+/// Longest legal bzip2 Huffman code length (the header decoder caps at
+/// 24; the format's canonical maximum is 23).
+const HUFF_MAX_LEN: usize = 24;
+/// Sentinel/layout of a fast-table entry: `(len << 9) | symbol`.
+/// Zero means "code longer than `HUFF_FAST_BITS` — use the slow path".
+/// Symbols are at most `n_in_use + 2 <= 258`, which fits in 9 bits.
+const HUFF_SYM_BITS: u32 = 9;
+
+/// One decoded Huffman table.
+///
+/// Built from the per-symbol code lengths into canonical code arrays: a
+/// direct-mapped `HUFF_FAST_BITS`-bit prefix table resolves all short
+/// codes in one lookup, and longer codes fall back to canonical
+/// range-walking (`count` / `first_code` / `first_symbol`).
 struct HufTable {
-    entries: Vec<(u16, u32, u8)>,
+    fast: Vec<u16>,
+    count: [u32; HUFF_MAX_LEN + 1],
+    first_code: [u64; HUFF_MAX_LEN + 1],
+    first_symbol: [u32; HUFF_MAX_LEN + 1],
+    symbols: Vec<u16>,
 }
 
 impl HufTable {
-    fn decode_symbol(&self, r: &mut BitReader<'_>) -> Result<u16, OmnizipError> {
-        let mut code = 0u32;
-        let mut len = 0u8;
-        loop {
-            code = (code << 1) | u32::from(r.read_bit()?);
-            len += 1;
-            if len > 24 {
-                return Err(err("huffman code longer than 24 bits"));
+    /// Build a decoding table from per-symbol code lengths (0 = unused).
+    fn new(lengths: &[u8]) -> Result<Self, OmnizipError> {
+        let max_len = usize::from(lengths.iter().copied().max().unwrap_or(0));
+        if max_len == 0 || max_len > HUFF_MAX_LEN {
+            return Err(err("huffman code length out of range"));
+        }
+        let mut count = [0u32; HUFF_MAX_LEN + 1];
+        for &l in lengths {
+            if usize::from(l) > HUFF_MAX_LEN {
+                return Err(err("huffman code length out of range"));
             }
-            for &(sym, c, l) in &self.entries {
-                if l == len && c == code {
-                    return Ok(sym);
+            if l > 0 {
+                count[usize::from(l)] += 1;
+            }
+        }
+        let mut first_code = [0u64; HUFF_MAX_LEN + 1];
+        let mut first_symbol = [0u32; HUFF_MAX_LEN + 1];
+        let mut code = 0u64;
+        let mut sym_idx = 0u32;
+        for l in 1..=max_len {
+            first_code[l] = code;
+            first_symbol[l] = sym_idx;
+            sym_idx += count[l];
+            code = (code + u64::from(count[l])) << 1;
+        }
+        debug_assert_eq!(sym_idx as usize, lengths.iter().filter(|&&l| l > 0).count());
+
+        // Symbols ordered by (length, symbol index) — the order canonical
+        // codes are assigned in.
+        let mut symbols = vec![0u16; sym_idx as usize];
+        let mut next = first_symbol;
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l > 0 {
+                let li = usize::from(l);
+                symbols[next[li] as usize] = sym as u16;
+                next[li] += 1;
+            }
+        }
+
+        // Direct-mapped fast table. Codes that fall outside the `l`-bit
+        // range (only possible with oversubscribed lengths) can never
+        // match a code of length `l`; leave them out (slow path rejects
+        // them exactly as the old linear scan did).
+        let mut fast = vec![0u16; 1usize << HUFF_FAST_BITS];
+        for l in 1..=max_len.min(HUFF_FAST_BITS as usize) {
+            let span = 1usize << (HUFF_FAST_BITS as usize - l);
+            for k in 0..count[l] {
+                let sym = symbols[(first_symbol[l] + k) as usize];
+                let code_l = first_code[l] + u64::from(k);
+                let Some(idx) = usize::try_from(code_l << (HUFF_FAST_BITS as usize - l)).ok()
+                else {
+                    continue;
+                };
+                if idx + span > fast.len() {
+                    continue;
+                }
+                let entry = ((l as u16) << HUFF_SYM_BITS) | sym;
+                for slot in &mut fast[idx..idx + span] {
+                    *slot = entry;
                 }
             }
         }
+
+        Ok(Self {
+            fast,
+            count,
+            first_code,
+            first_symbol,
+            symbols,
+        })
+    }
+
+    #[inline]
+    fn decode_symbol(&self, r: &mut BitReader<'_>) -> Result<u16, OmnizipError> {
+        if let Some(bits) = r.try_peek_bits(HUFF_FAST_BITS) {
+            let entry = self.fast[bits as usize];
+            if entry != 0 {
+                r.drop_bits(u32::from(entry >> HUFF_SYM_BITS));
+                return Ok(entry & ((1 << HUFF_SYM_BITS) - 1));
+            }
+        }
+        // Slow path: codes longer than HUFF_FAST_BITS (or a short tail
+        // with fewer than HUFF_FAST_BITS bits left). Walk canonical
+        // code ranges one bit at a time.
+        let mut code = 0u64;
+        for len in 1..=HUFF_MAX_LEN {
+            code = (code << 1) | u64::from(r.read_bit()?);
+            let count = u64::from(self.count[len]);
+            if count != 0 {
+                let first = self.first_code[len];
+                if code >= first && code < first + count {
+                    let idx = self.first_symbol[len] + (code - first) as u32;
+                    return Ok(self.symbols[idx as usize]);
+                }
+            }
+        }
+        Err(err("huffman code longer than 24 bits"))
     }
 }
 
@@ -141,9 +275,10 @@ pub fn decompress_one_stream(input: &[u8]) -> Result<(Vec<u8>, usize), OmnizipEr
                 )));
             }
             // Members are byte-aligned: the final byte's unread bits are
-            // member padding, so the next member starts at `r.pos` — NOT
-            // at `r.consumed()`, which steps back onto the pad byte.
-            let consumed = 4 + r.pos;
+            // member padding, so the next member starts at the byte after
+            // the last consumed bit — NOT at `r.pos`, which may have read
+            // ahead into the next member.
+            let consumed = 4 + r.consumed();
             return Ok((out, consumed));
         }
         if magic != BLOCK_MAGIC {
@@ -232,26 +367,8 @@ pub fn decompress_one_stream(input: &[u8]) -> Result<(Vec<u8>, usize), OmnizipEr
                 }
                 *slot = cur as u8;
             }
-            // Canonical codes for this table.
-            let mut entries = Vec::with_capacity(alphabet);
-            let mut code = 0u32;
-            let mut length = 0u8;
-            // Assign codes in symbol order at each length (lengths are
-            // already sorted-friendly for canonical assignment: iterate
-            // lengths ascending).
-            let mut order: Vec<usize> = (0..alphabet).collect();
-            order.sort_by_key(|&i| lengths[i]);
-            for &i in &order {
-                while length < lengths[i] {
-                    code <<= 1;
-                    length += 1;
-                }
-                if lengths[i] > 0 {
-                    entries.push((i as u16, code, lengths[i]));
-                    code += 1;
-                }
-            }
-            tables.push(HufTable { entries });
+            // Canonical codes + fast lookup table for this table.
+            tables.push(HufTable::new(&lengths)?);
         }
 
         // Decode the symbol stream group by group until EOB.
@@ -349,13 +466,19 @@ fn symbols_to_mtf(symbols: &[u16], n_in_use: usize) -> Result<Vec<u8>, OmnizipEr
 /// Seed-aware MTF inverse: the MTF list starts as `sequence` (the
 /// active bytes in byte order), not the full 0..255 alphabet.
 fn mtf_decode_seeded(data: &[u8], sequence: &[u8]) -> Vec<u8> {
-    let mut list: Vec<u8> = sequence.to_vec();
+    let n = sequence.len().min(256);
+    let mut list = [0u8; 256];
+    list[..n].copy_from_slice(&sequence[..n]);
     let mut out = Vec::with_capacity(data.len());
     for &v in data {
         let idx = usize::from(v);
-        if idx < list.len() {
-            let b = list.remove(idx);
-            list.insert(0, b);
+        if idx < n {
+            let b = list[idx];
+            if idx != 0 {
+                // Single shift instead of Vec::remove + insert (two memmoves).
+                list.copy_within(0..idx, 1);
+                list[0] = b;
+            }
             out.push(b);
         } else {
             out.push(0);
@@ -369,6 +492,25 @@ mod tests {
     use super::*;
     use crate::bz2::compress;
 
+    /// Pack `(value, bit_length)` codes MSB-first into bytes.
+    fn pack(codes: &[(u32, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut acc: u64 = 0;
+        let mut nbits: u32 = 0;
+        for &(value, len) in codes {
+            acc = (acc << len) | u64::from(value);
+            nbits += len;
+            while nbits >= 8 {
+                nbits -= 8;
+                out.push((acc >> nbits) as u8);
+            }
+        }
+        if nbits > 0 {
+            out.push(((acc << (8 - nbits)) & 0xFF) as u8);
+        }
+        out
+    }
+
     #[test]
     fn round_trips_wire_format() {
         let data = b"hello hello hello bzip2 wire format round trip".repeat(30);
@@ -376,6 +518,52 @@ mod tests {
         assert!(bz.starts_with(b"BZh9"));
         let back = decompress_framed(&bz).unwrap();
         assert_eq!(back, data);
+    }
+
+    #[test]
+    fn huffman_fast_and_long_codes_decode() {
+        // Symbols 0/1/2 at lengths 1/2/3 (fast table), symbols 3..=6 at
+        // length 12 (slow canonical path): codes are 0, 2, 6 and
+        // 3584..=3587 respectively.
+        let mut lengths = vec![12u8; 7];
+        lengths[0] = 1;
+        lengths[1] = 2;
+        lengths[2] = 3;
+        let table = HufTable::new(&lengths).unwrap();
+        let bytes = pack(&[(0, 1), (2, 2), (6, 3), (3584, 12), (3585, 12)]);
+        let mut r = BitReader::new(&bytes);
+        let mut got = Vec::new();
+        for _ in 0..5 {
+            got.push(table.decode_symbol(&mut r).unwrap());
+        }
+        assert_eq!(got, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn huffman_oversubscribed_lengths_do_not_panic() {
+        // An invalid table whose 1-bit codes exceed the 1-bit capacity:
+        // building and decoding reachable symbols must not panic.
+        let table = HufTable::new(&[1, 1, 1]).unwrap();
+        let bytes = pack(&[(0, 1)]);
+        let mut r = BitReader::new(&bytes);
+        assert_eq!(table.decode_symbol(&mut r).unwrap(), 0);
+    }
+
+    #[test]
+    fn bit_reader_rejects_truncated_input() {
+        assert!(BitReader::new(&[]).peek_bits(1).is_err());
+        let mut r = BitReader::new(&[0xFF]);
+        assert!(r.read_bits(9).is_err());
+    }
+
+    #[test]
+    fn bit_reader_reads_across_byte_boundaries() {
+        let data = [0b1010_0101u8, 0b1100_0011, 0b0000_1111];
+        let mut r = BitReader::new(&data);
+        assert_eq!(r.read_bits(3).unwrap(), 0b101);
+        assert_eq!(r.read_bits(7).unwrap(), 0b0010_111);
+        assert_eq!(r.read_bits(14).unwrap(), 0b0011_0000_1111);
+        assert_eq!(r.consumed(), 3);
     }
 }
 

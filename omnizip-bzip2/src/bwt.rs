@@ -69,18 +69,55 @@ pub fn bwt_decode(last_column: &[u8], primary_index: u32) -> Result<Vec<u8>, Str
         ));
     }
 
-    let lf = build_lf_mapping(last_column);
-
-    // Walk the LF chain. At each step the byte we want is the one whose
-    // cumulative range in the sorted order contains the current index — i.e.
-    // the sorted (first-column) byte at that position.
-    let first_column = sorted_bytes(last_column);
+    let mut counts = [0usize; 256];
+    for &b in last_column {
+        counts[b as usize] += 1;
+    }
+    let mut cumulative = [0usize; 256];
+    let mut sum = 0usize;
+    for i in 0..256 {
+        cumulative[i] = sum;
+        sum += counts[i];
+    }
 
     let mut result = Vec::with_capacity(n);
     let mut idx = primary;
-    for _ in 0..n {
-        result.push(first_column[idx]);
-        idx = lf[idx];
+
+    // Combined LF-mapping table: `tt[p] = (lf[p] << 8) | first_column[p]`.
+    // Each LF-walk step is then a single cache miss instead of two arrays.
+    // `lf[p]` is the row index in the last column for sorted position `p`;
+    // `first_column[p]` is the byte of last-column entry `p`, which is
+    // exactly the sorted first-column byte at `p`.
+    if n < (1 << 24) {
+        let mut tt = vec![0u32; n];
+        let mut occurrence = [0usize; 256];
+        for (i, &byte) in last_column.iter().enumerate() {
+            let bi = byte as usize;
+            let pos = cumulative[bi] + occurrence[bi];
+            occurrence[bi] += 1;
+            tt[pos] = ((i as u32) << 8) | u32::from(byte);
+        }
+        for _ in 0..n {
+            let t = tt[idx];
+            result.push((t & 0xFF) as u8);
+            idx = (t >> 8) as usize;
+        }
+    } else {
+        // Blocks this large exceed bzip2's 900 KiB limit; keep a 64-bit
+        // table so the public helper still handles arbitrary input.
+        let mut tt = vec![0u64; n];
+        let mut occurrence = [0usize; 256];
+        for (i, &byte) in last_column.iter().enumerate() {
+            let bi = byte as usize;
+            let pos = cumulative[bi] + occurrence[bi];
+            occurrence[bi] += 1;
+            tt[pos] = ((i as u64) << 8) | u64::from(byte);
+        }
+        for _ in 0..n {
+            let t = tt[idx];
+            result.push((t & 0xFF) as u8);
+            idx = (t >> 8) as usize;
+        }
     }
     Ok(result)
 }
@@ -194,43 +231,6 @@ fn build_suffix_array(data: &[u8]) -> Vec<usize> {
     }
 
     sa.into_iter().map(|v| v as usize).collect()
-}
-
-/// Build the LF (Last-to-First) mapping used by inverse BWT.
-///
-/// For each sorted position `p` in the first column, `lf[p]` is the index in
-/// the last column that occupies the same row.
-fn build_lf_mapping(last_column: &[u8]) -> Vec<usize> {
-    let n = last_column.len();
-
-    let mut counts = [0usize; 256];
-    for &b in last_column {
-        counts[b as usize] += 1;
-    }
-
-    let mut cumulative = [0usize; 256];
-    let mut sum = 0;
-    for i in 0..256 {
-        cumulative[i] = sum;
-        sum += counts[i];
-    }
-
-    let mut lf = vec![0usize; n];
-    let mut occurrence = [0usize; 256];
-    for (i, &byte) in last_column.iter().enumerate() {
-        let bi = byte as usize;
-        let pos_in_first = cumulative[bi] + occurrence[bi];
-        occurrence[bi] += 1;
-        lf[pos_in_first] = i;
-    }
-    lf
-}
-
-/// Sorted copy of `bytes` — the first column of the BWT rotation matrix.
-fn sorted_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut v = bytes.to_vec();
-    v.sort_unstable();
-    v
 }
 
 #[cfg(test)]
