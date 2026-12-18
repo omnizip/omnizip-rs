@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Reference DoubleFast parser for levels 2-4 by @[object]
+- Use the reference mls-5/6 hash primes in the lazy parser by @[object]
+
 ### Fixed
 
 - Plain decode rejects Dictionary_ID frames again by @[object]

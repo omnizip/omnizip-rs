@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Fast Huffman lookup and combined LF table in decoder by @[object]
+
+### Other
+
 - Single-pass cyclic-shift BWT counting sort by @[object]
 
 ### Other
