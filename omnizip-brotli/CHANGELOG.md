@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Close the q9 Calgary gap and validate encoder options by @[object]
+
+### Other
+
 - Restore quality tiers for q2-11 defaults by @[object]
 
 ### Other
