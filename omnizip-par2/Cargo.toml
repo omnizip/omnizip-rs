@@ -14,8 +14,8 @@ name = "omnizip_par2"
 path = "src/lib.rs"
 
 [dependencies]
-omnizip-archive-core = { path = "../omnizip-archive-core", version = "0.21.126" }
-omnizip-crypto = { path = "../omnizip-crypto", version = "0.21.126" }
+omnizip-archive-core = { path = "../omnizip-archive-core", version = "0.21.127" }
+omnizip-crypto = { path = "../omnizip-crypto", version = "0.21.127" }
 
 [lints]
 workspace = true
