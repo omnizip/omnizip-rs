@@ -220,11 +220,22 @@ fn encode_frame_into(
     if matches!(
         params.strategy,
         crate::encoder::cparams::Strategy::DoubleFast
-            | crate::encoder::cparams::Strategy::Greedy
+    ) {
+        match_state.enable_hc(params.chain_log);
+    } else if matches!(
+        params.strategy,
+        crate::encoder::cparams::Strategy::Greedy
             | crate::encoder::cparams::Strategy::Lazy
             | crate::encoder::cparams::Strategy::Lazy2
     ) {
-        match_state.enable_hc(params.chain_log);
+        // The reference resolves the row-based match finder for the
+        // lazy family when windowLog > 14 (levels 5-12 above 16 KiB);
+        // smaller windows keep the hash-chain walk.
+        if params.window_log > 14 {
+            match_state.enable_row(params.hash_log);
+        } else {
+            match_state.enable_hc(params.chain_log);
+        }
     }
     let ldm_enabled = ldm_enabled && !uses_opt;
     let mut opt_state = uses_opt.then(|| {

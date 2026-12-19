@@ -36,60 +36,78 @@ const PRIME6_BYTES: u64 = 227_718_039_650_203;
 /// One bounds check per call (slice), not one per byte — these are
 /// the per-position hot loads; the array-of-indexed-bytes form kept
 /// up to 8 panic checks per load in the generated code.
-fn read32(src: &[u8], pos: usize) -> u32 {
+#[inline(always)]
+pub(crate) fn read32(src: &[u8], pos: usize) -> u32 {
     u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap())
 }
 
+#[inline(always)]
 fn read64(src: &[u8], pos: usize) -> u64 {
     u64::from_le_bytes(src[pos..pos + 8].try_into().unwrap())
 }
 
-/// `ZSTD_hashPtr` for mls = 4/5/6. Reading 8 bytes at `pos` is safe:
-/// hash positions are always < ilimit = iend - 8.
+/// `ZSTD_hashPtr` for mls = 4/5/6. `MLS` is a const generic so the
+/// tier dispatch folds at compile time (the C reference templates the
+/// lazy parser per mls; a runtime `mls` parameter left two branches on
+/// every hash in the catch-up insert loop). Reading 8 bytes at `pos`
+/// is safe: hash positions are always < ilimit = iend - 8.
 #[inline(always)]
-fn hash_ptr(src: &[u8], pos: usize, h_bits: u32, mls: usize) -> usize {
-    // L5/L6 lazy tiers are loop-invariant; specialize mls=4 (the
-    // common L6 path) before the general dispatch. One 32-bit load,
-    // one multiply, one shift — matching ZSTD_hashPtr.
-    if mls == 4 {
-        return (read32(src, pos).wrapping_mul(PRIME4_BYTES) >> (32 - h_bits)) as usize;
-    }
-    let h = if mls == 6 {
-        (read64(src, pos) << 16).wrapping_mul(PRIME6_BYTES) >> (64 - h_bits)
+pub(crate) fn hash_ptr<const MLS: usize>(src: &[u8], pos: usize, h_bits: u32) -> usize {
+    if MLS == 4 {
+        (read32(src, pos).wrapping_mul(PRIME4_BYTES) >> (32 - h_bits)) as usize
+    } else if MLS == 6 {
+        ((read64(src, pos) << 16).wrapping_mul(PRIME6_BYTES) >> (64 - h_bits)) as usize
     } else {
-        (read64(src, pos) << 24).wrapping_mul(PRIME5_BYTES) >> (64 - h_bits)
-    };
-    h as usize
+        ((read64(src, pos) << 24).wrapping_mul(PRIME5_BYTES) >> (64 - h_bits)) as usize
+    }
 }
 
 /// `ZSTD_count`: bytes in common between `[ip..iend)` and
-/// `[match_pos..)`. Both windows are sliced out ONCE (one bounds
-/// check per side) and stepped as equal-length chunk iterators —
-/// the same shape as the bank finder's `match_len_scan` (measured
-/// 5-8x over per-byte indexing there). `match_pos < ip` guarantees
-/// `match_pos + limit <= iend`, so both slices are the same length.
+/// `[match_pos..)`. Both windows are known in bounds (`match_pos < ip`,
+/// `iend <= src.len()`), so the windows are sliced out once. Mirrors
+/// the reference shape: 8-byte word compare loop, then 4/2/1-byte
+/// trailing checks (the old `chunks_exact` iterator form left a large
+/// bounds-check and iterator setup on every candidate).
+#[inline(always)]
 pub(crate) fn count(src: &[u8], ip: usize, match_pos: usize, iend: usize) -> usize {
     let limit = iend - ip;
     let a = &src[ip..iend];
-    let b = &src[match_pos..match_pos + limit];
-    let mut ai = a.chunks_exact(8);
-    let mut bi = b.chunks_exact(8);
-    let mut len = 0usize;
-    while let (Some(x), Some(y)) = (ai.next(), bi.next()) {
-        let wa = u64::from_le_bytes(x.try_into().unwrap());
-        let wb = u64::from_le_bytes(y.try_into().unwrap());
-        if wa != wb {
-            return len + (wa ^ wb).trailing_zeros() as usize / 8;
+    let b = &src[match_pos..][..limit];
+    count_against(a, b)
+}
+
+/// [`count`] with both windows already sliced to the same length
+/// (`a.len() == b.len() == iend - ip`). The row match finder hoists
+/// the `a` slice and `limit` out of its candidate loop.
+#[inline(always)]
+pub(crate) fn count_against(a: &[u8], b: &[u8]) -> usize {
+    let limit = a.len();
+    let mut i = 0usize;
+    while i + 8 <= limit {
+        let wa = u64::from_le_bytes(a[i..i + 8].try_into().unwrap());
+        let wb = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        let diff = wa ^ wb;
+        if diff != 0 {
+            return i + ((diff.trailing_zeros() as usize) >> 3);
         }
-        len += 8;
+        i += 8;
     }
-    for (&x, &y) in ai.remainder().iter().zip(bi.remainder()) {
-        if x != y {
-            break;
-        }
-        len += 1;
+    if i + 4 <= limit
+        && u32::from_le_bytes(a[i..i + 4].try_into().unwrap())
+            == u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+    {
+        i += 4;
     }
-    len
+    if i + 2 <= limit
+        && u16::from_le_bytes(a[i..i + 2].try_into().unwrap())
+            == u16::from_le_bytes(b[i..i + 2].try_into().unwrap())
+    {
+        i += 2;
+    }
+    if i < limit && a[i] == b[i] {
+        i += 1;
+    }
+    i
 }
 
 fn highbit32(v: u32) -> i32 {
@@ -99,25 +117,32 @@ fn highbit32(v: u32) -> i32 {
 /// `ZSTD_insertAndFindFirstIndex_internal`: catch `next_to_update`
 /// up to `target`, inserting each position into the hash + chain
 /// tables, then return the hash-table head for `target`.
-fn insert_and_find_first_index(
+fn insert_and_find_first_index<const MLS: usize>(
     src: &[u8],
     ms: &mut MatchState,
     target: usize,
-    mls: usize,
     lazy_skipping: bool,
 ) -> u32 {
+    let hash_log = ms.hash_log;
+    // `hash_table.len()` is `1 << hash_log` (a power of two), so
+    // masking the hash with `len - 1` is a no-op that also lets the
+    // compiler drop the per-insert bounds check.
+    let hash_mask = ms.hash_table.len() - 1;
+    let chain_mask = ms.chain_mask;
+    let hash_table = &mut ms.hash_table;
+    let chain = &mut ms.chain_table[..=chain_mask];
     let mut idx = ms.next_to_update as usize;
     while idx < target {
-        let h = hash_ptr(src, idx, ms.hash_log, mls);
-        ms.chain_table[idx & ms.chain_mask] = ms.hash_table[h];
-        ms.hash_table[h] = idx as u32;
+        let h = hash_ptr::<MLS>(src, idx, hash_log) & hash_mask;
+        chain[idx & chain_mask] = hash_table[h];
+        hash_table[h] = idx as u32;
         idx += 1;
         if lazy_skipping {
             break;
         }
     }
     ms.next_to_update = target as u32;
-    ms.hash_table[hash_ptr(src, target, ms.hash_log, mls)]
+    hash_table[hash_ptr::<MLS>(src, target, hash_log) & hash_mask]
 }
 
 /// `ZSTD_HcFindBestMatch` (`noDict`): walk the hash chain from the
@@ -125,12 +150,11 @@ fn insert_and_find_first_index(
 /// `(match_length, off_base)` where off_base is `offset + 3` for a
 /// real offset (0 when no candidate was long enough; the caller
 /// gates on `ml >= 4` before using it).
-fn hc_find_best_match(
+fn hc_find_best_match<const MLS: usize>(
     src: &[u8],
     ms: &mut MatchState,
     ip: usize,
     iend: usize,
-    mls: usize,
     params: &CompressionParams,
 ) -> (usize, u32) {
     let chain_mask = ms.chain_mask;
@@ -152,7 +176,11 @@ fn hc_find_best_match(
     let mut ml = 4usize - 1;
     let mut off_base = 0u32;
 
-    let mut match_index = insert_and_find_first_index(src, ms, ip, mls, ms.lazy_skipping);
+    let mut match_index = insert_and_find_first_index::<MLS>(src, ms, ip, ms.lazy_skipping);
+
+    // Slice to the live mask: the masked chain index is then provably
+    // in bounds, so the walk carries no per-candidate bounds check.
+    let chain_table = &ms.chain_table[..=chain_mask];
 
     while match_index >= low_limit && nb_attempts > 0 {
         let m = match_index as usize;
@@ -160,7 +188,10 @@ fn hc_find_best_match(
         // Quick reject: compare the 4 bytes at match+ml-3; on pass,
         // count the FULL match from byte 0 (the quick check skips
         // the first ml-3 bytes, so it is only a heuristic gate).
-        if ip + ml < iend && src[m + ml - 3..m + ml + 1] == src[ip + ml - 3..ip + ml + 1] {
+        // `ip + ml < iend` means the match can still grow; when it
+        // does not hold the quick reject is skipped (nothing can
+        // beat `ml`).
+        if ip + ml < iend && read32(src, m + ml - 3) == read32(src, ip + ml - 3) {
             current_ml = count(src, ip, m, iend);
         }
 
@@ -175,7 +206,7 @@ fn hc_find_best_match(
         if match_index <= min_chain {
             break;
         }
-        match_index = ms.chain_table[(match_index & chain_mask as u32) as usize];
+        match_index = chain_table[(match_index & chain_mask as u32) as usize];
         nb_attempts -= 1;
     }
 
@@ -226,8 +257,73 @@ pub fn compress_block_lazy_generic(
     params: &CompressionParams,
     depth: u32,
 ) -> usize {
+    // Specialize the parser on mls (4/5/6) — the reference templates it
+    // per mls so the hash family is compile-time constant — and on the
+    // match finder: the reference resolves the row finder for the
+    // lazy family whenever windowLog > 14 (`ZSTD_resolveRowMatchFinderMode`).
+    let row = params.window_log > 14;
+    match (params.min_match.clamp(4, 6), row) {
+        (4, true) => compress_block_lazy_generic_impl::<4, true>(
+            src,
+            block_start,
+            seq_store,
+            ms,
+            params,
+            depth,
+        ),
+        (4, false) => compress_block_lazy_generic_impl::<4, false>(
+            src,
+            block_start,
+            seq_store,
+            ms,
+            params,
+            depth,
+        ),
+        (6, true) => compress_block_lazy_generic_impl::<6, true>(
+            src,
+            block_start,
+            seq_store,
+            ms,
+            params,
+            depth,
+        ),
+        (6, false) => compress_block_lazy_generic_impl::<6, false>(
+            src,
+            block_start,
+            seq_store,
+            ms,
+            params,
+            depth,
+        ),
+        (_, true) => compress_block_lazy_generic_impl::<5, true>(
+            src,
+            block_start,
+            seq_store,
+            ms,
+            params,
+            depth,
+        ),
+        (_, false) => compress_block_lazy_generic_impl::<5, false>(
+            src,
+            block_start,
+            seq_store,
+            ms,
+            params,
+            depth,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn compress_block_lazy_generic_impl<const MLS: usize, const ROW: bool>(
+    src: &[u8],
+    block_start: usize,
+    seq_store: &mut SeqStore,
+    ms: &mut MatchState,
+    params: &CompressionParams,
+    depth: u32,
+) -> usize {
     let iend = src.len();
-    let mls = params.min_match.clamp(4, 6) as usize;
     let ilimit = iend.saturating_sub(8);
     let max_distance = 1usize << params.window_log;
 
@@ -298,7 +394,11 @@ pub fn compress_block_lazy_generic(
         }
 
         // first search
-        let (ml2, ofb) = hc_find_best_match(src, ms, ip, iend, mls, params);
+        let (ml2, ofb) = if ROW {
+            crate::encoder::row::row_find_best_match::<MLS>(src, ms, ip, params)
+        } else {
+            hc_find_best_match::<MLS>(src, ms, ip, iend, params)
+        };
         if ml2 > match_length {
             match_length = ml2;
             start = ip;
@@ -332,7 +432,11 @@ pub fn compress_block_lazy_generic(
                     }
                 }
                 // search at ip
-                let (ml2, ofb) = hc_find_best_match(src, ms, ip, iend, mls, params);
+                let (ml2, ofb) = if ROW {
+                    crate::encoder::row::row_find_best_match::<MLS>(src, ms, ip, params)
+                } else {
+                    hc_find_best_match::<MLS>(src, ms, ip, iend, params)
+                };
                 let gain2 = (ml2 * 4) as i32 - highbit32(ofb.max(1));
                 let gain1 = (match_length * 4) as i32 - highbit32(off_base) + 4;
                 if ml2 >= 4 && gain2 > gain1 {
@@ -359,7 +463,11 @@ pub fn compress_block_lazy_generic(
                             }
                         }
                     }
-                    let (ml2, ofb) = hc_find_best_match(src, ms, ip, iend, mls, params);
+                    let (ml2, ofb) = if ROW {
+                        crate::encoder::row::row_find_best_match::<MLS>(src, ms, ip, params)
+                    } else {
+                        hc_find_best_match::<MLS>(src, ms, ip, iend, params)
+                    };
                     let gain2 = (ml2 * 4) as i32 - highbit32(ofb.max(1));
                     let gain1 = (match_length * 4) as i32 - highbit32(off_base) + 7;
                     if ml2 >= 4 && gain2 > gain1 {
@@ -472,9 +580,9 @@ mod tests {
     fn hash_ptr_stays_in_range() {
         let src = b"abcdefgh12345678";
         for pos in 0..8 {
-            for mls in [4usize, 5, 6] {
-                assert!(super::hash_ptr(src, pos, 12, mls) < (1 << 12));
-            }
+            assert!(super::hash_ptr::<4>(src, pos, 12) < (1 << 12));
+            assert!(super::hash_ptr::<5>(src, pos, 12) < (1 << 12));
+            assert!(super::hash_ptr::<6>(src, pos, 12) < (1 << 12));
         }
     }
 
@@ -485,11 +593,11 @@ mod tests {
     #[test]
     fn hash_ptr_matches_reference_primes() {
         let src = b"abcde1234567890";
-        assert_eq!(super::hash_ptr(src, 0, 12, 4), 1584);
-        assert_eq!(super::hash_ptr(src, 0, 12, 5), 531);
-        assert_eq!(super::hash_ptr(src, 0, 20, 5), 136_054);
-        assert_eq!(super::hash_ptr(src, 0, 12, 6), 2546);
-        assert_eq!(super::hash_ptr(src, 0, 20, 6), 651_979);
+        assert_eq!(super::hash_ptr::<4>(src, 0, 12), 1584);
+        assert_eq!(super::hash_ptr::<5>(src, 0, 12), 531);
+        assert_eq!(super::hash_ptr::<5>(src, 0, 20), 136_054);
+        assert_eq!(super::hash_ptr::<6>(src, 0, 12), 2546);
+        assert_eq!(super::hash_ptr::<6>(src, 0, 20), 651_979);
     }
 
     fn roundtrip(data: &[u8], level: u8) {
