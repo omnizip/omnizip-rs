@@ -14,12 +14,12 @@ name = "omnizip_sevenzip"
 path = "src/lib.rs"
 
 [dependencies]
-omnizip-archive-core = { path = "../omnizip-archive-core", version = "0.21.132" }
-omnizip-lzma = { path = "../omnizip-lzma", version = "0.21.132" }
-omnizip-bzip2 = { path = "../omnizip-bzip2", version = "0.21.132" }
-omnizip-libdeflate = { path = "../omnizip-libdeflate", version = "0.21.132" }
-omnizip-filters = { path = "../omnizip-filters", version = "0.21.132" }
-omnizip-crypto = { path = "../omnizip-crypto", version = "0.21.132" }
+omnizip-archive-core = { path = "../omnizip-archive-core", version = "0.21.133" }
+omnizip-lzma = { path = "../omnizip-lzma", version = "0.21.133" }
+omnizip-bzip2 = { path = "../omnizip-bzip2", version = "0.21.133" }
+omnizip-libdeflate = { path = "../omnizip-libdeflate", version = "0.21.133" }
+omnizip-filters = { path = "../omnizip-filters", version = "0.21.133" }
+omnizip-crypto = { path = "../omnizip-crypto", version = "0.21.133" }
 
 [lints]
 workspace = true

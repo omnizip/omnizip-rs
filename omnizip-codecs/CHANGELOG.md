@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Word-at-a-time BT4 walk and slice-window match lengths by @[object]
+
+### Other
+
 - Reference-faithful q11 parsing across lgblock input blocks by @[object]
 
 ### Other
