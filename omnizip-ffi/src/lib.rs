@@ -347,6 +347,7 @@ pub struct ArchHandle {
     reader: Box<dyn omnizip_archive_core::ArchiveReader>,
     entries: Vec<omnizip_archive_core::ArchiveEntry>,
     last_name: CString,
+    last_link: CString,
 }
 
 fn open_archive_reader(
@@ -458,6 +459,7 @@ unsafe fn try_arch_open(
             reader,
             entries,
             last_name: CString::new("no entry").expect("static"),
+            last_link: CString::new("").expect("static"),
         })
     });
     match result {
@@ -523,6 +525,214 @@ pub unsafe extern "C" fn ozip_arch_entry_size(handle: *const ArchHandle, index: 
         .get(index)
         .and_then(|e| e.size)
         .unwrap_or(0)
+}
+
+/// Entry compressed size (u64). 0 when the format records none or
+/// the index is out of range.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_arch_entry_compressed_size(
+    handle: *const ArchHandle,
+    index: usize,
+) -> u64 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: handle from ozip_arch_open.
+    (unsafe { &*handle })
+        .entries
+        .get(index)
+        .and_then(|e| e.compressed_size)
+        .unwrap_or(0)
+}
+
+/// Entry CRC-32, or -1 when the format records none.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_arch_entry_crc32(handle: *const ArchHandle, index: usize) -> i64 {
+    if handle.is_null() {
+        return -1;
+    }
+    // SAFETY: handle from ozip_arch_open.
+    (unsafe { &*handle })
+        .entries
+        .get(index)
+        .and_then(|e| e.crc32)
+        .map_or(-1, i64::from)
+}
+
+/// Entry modification time (unix seconds), or -1 when the format
+/// records none.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_arch_entry_mtime(handle: *const ArchHandle, index: usize) -> i64 {
+    if handle.is_null() {
+        return -1;
+    }
+    // SAFETY: handle from ozip_arch_open.
+    (unsafe { &*handle })
+        .entries
+        .get(index)
+        .and_then(|e| e.mtime)
+        .and_then(|v| i64::try_from(v).ok())
+        .unwrap_or(-1)
+}
+
+/// Entry DOS modification time field (u16), or -1 when absent.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_arch_entry_dos_time(handle: *const ArchHandle, index: usize) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    // SAFETY: handle from ozip_arch_open.
+    (unsafe { &*handle })
+        .entries
+        .get(index)
+        .and_then(|e| e.dos_time)
+        .map_or(-1, i32::from)
+}
+
+/// Entry DOS modification date field (u16), or -1 when absent.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_arch_entry_dos_date(handle: *const ArchHandle, index: usize) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    // SAFETY: handle from ozip_arch_open.
+    (unsafe { &*handle })
+        .entries
+        .get(index)
+        .and_then(|e| e.dos_date)
+        .map_or(-1, i32::from)
+}
+
+/// Entry permission mode, or -1 when absent.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_arch_entry_mode(handle: *const ArchHandle, index: usize) -> i64 {
+    if handle.is_null() {
+        return -1;
+    }
+    // SAFETY: handle from ozip_arch_open.
+    (unsafe { &*handle })
+        .entries
+        .get(index)
+        .and_then(|e| e.mode)
+        .map_or(-1, i64::from)
+}
+
+/// Entry format compression method id, or -1 when absent.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_arch_entry_method(handle: *const ArchHandle, index: usize) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    // SAFETY: handle from ozip_arch_open.
+    (unsafe { &*handle })
+        .entries
+        .get(index)
+        .and_then(|e| e.method)
+        .map_or(-1, i32::from)
+}
+
+/// Entry kind code: 0 regular, 1 directory, 2 symlink, 3 hard link,
+/// 4 other. -1 on out-of-range.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_arch_entry_kind(handle: *const ArchHandle, index: usize) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    // SAFETY: handle from ozip_arch_open.
+    match (unsafe { &*handle }).entries.get(index) {
+        None => -1,
+        Some(e) => match &e.kind {
+            omnizip_archive_core::EntryKind::Regular => 0,
+            omnizip_archive_core::EntryKind::Directory => 1,
+            omnizip_archive_core::EntryKind::Symlink(_) => 2,
+            omnizip_archive_core::EntryKind::HardLink(_) => 3,
+            omnizip_archive_core::EntryKind::Other(_) => 4,
+        },
+    }
+}
+
+/// Link target of a symlink/hard-link entry (NUL-terminated, valid
+/// until the next call on this handle). NULL when the entry is not a
+/// link or has no target.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_arch_entry_link_target(
+    handle: *mut ArchHandle,
+    index: usize,
+) -> *const c_char {
+    if handle.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: handle came from ozip_arch_open and was not closed.
+    let h = unsafe { &mut *handle };
+    match h.entries.get(index) {
+        Some(e) => match &e.kind {
+            omnizip_archive_core::EntryKind::Symlink(t)
+            | omnizip_archive_core::EntryKind::HardLink(t)
+                if !t.is_empty() =>
+            {
+                h.last_link = CString::new(t.clone())
+                    .unwrap_or_else(|_| CString::new("bad link target").expect("static"));
+                h.last_link.as_ptr()
+            }
+            _ => std::ptr::null(),
+        },
+        None => std::ptr::null(),
+    }
+}
+
+/// Raw format attributes bitmask, or -1 when absent.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_arch_entry_attributes(
+    handle: *const ArchHandle,
+    index: usize,
+) -> i64 {
+    if handle.is_null() {
+        return -1;
+    }
+    // SAFETY: handle from ozip_arch_open.
+    (unsafe { &*handle })
+        .entries
+        .get(index)
+        .and_then(|e| e.attributes)
+        .map_or(-1, i64::from)
+}
+
+/// Optional entry-state flags: bit 0 = has_stream, bit 1 = is_empty,
+/// bit 2 = is_anti. -1 when the format reports none of them.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_arch_entry_flags(handle: *const ArchHandle, index: usize) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    // SAFETY: handle from ozip_arch_open.
+    let Some(e) = (unsafe { &*handle }).entries.get(index) else {
+        return -1;
+    };
+    if e.has_stream.is_none() && e.is_empty.is_none() && e.is_anti.is_none() {
+        return -1;
+    }
+    let mut flags = 0;
+    if e.has_stream == Some(true) {
+        flags |= 1;
+    }
+    if e.is_empty == Some(true) {
+        flags |= 2;
+    }
+    if e.is_anti == Some(true) {
+        flags |= 4;
+    }
+    flags
 }
 
 /// Read one entry's uncompressed bytes; free the buffer with
@@ -3567,6 +3777,102 @@ mod tests {
             b"hello archive tier"
         );
         unsafe { ozip_free(b2, l2) };
+        unsafe { ozip_arch_close(h) };
+    }
+
+    #[test]
+    fn archive_entry_metadata_accessors() {
+        let bytes = zip_archive();
+        let h = unsafe { ozip_arch_open(bytes.as_ptr(), bytes.len(), std::ptr::null()) };
+        assert!(!h.is_null());
+        let body: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
+        let csize = unsafe { ozip_arch_entry_compressed_size(h, 0) };
+        assert!(csize > 0 && csize < 30_000, "compressed size {csize}");
+        assert_eq!(
+            unsafe { ozip_arch_entry_crc32(h, 0) },
+            i64::from(omnizip_archive_core::crc32(&body))
+        );
+        assert_eq!(unsafe { ozip_arch_entry_method(h, 0) }, i32::from(8u16));
+        assert_eq!(unsafe { ozip_arch_entry_kind(h, 0) }, 0);
+        assert_eq!(unsafe { ozip_arch_entry_mtime(h, 0) }, -1);
+        assert!(unsafe { ozip_arch_entry_dos_time(h, 0) } >= 0);
+        assert!(unsafe { ozip_arch_entry_dos_date(h, 0) } >= 0);
+        assert!(unsafe { ozip_arch_entry_attributes(h, 0) } >= 0);
+        assert_eq!(unsafe { ozip_arch_entry_flags(h, 0) }, -1);
+        assert!(unsafe { ozip_arch_entry_link_target(h, 0) }.is_null());
+        // Out-of-range sentinels.
+        assert_eq!(unsafe { ozip_arch_entry_compressed_size(h, 99) }, 0);
+        assert_eq!(unsafe { ozip_arch_entry_crc32(h, 99) }, -1);
+        assert_eq!(unsafe { ozip_arch_entry_kind(h, 99) }, -1);
+        assert_eq!(unsafe { ozip_arch_entry_flags(h, 99) }, -1);
+        unsafe { ozip_arch_close(h) };
+    }
+
+    #[test]
+    fn sevenzip_entry_metadata_accessors() {
+        use omnizip_archive_core::{NewEntry, WriteOptions};
+        use omnizip_sevenzip::writer::{SevenZipMethod, SevenZipWriter};
+        let opts = WriteOptions::deterministic().with_mtime(1_700_000_000);
+        let data = b"sevenzip metadata tier payload ".repeat(40);
+        let mut w = SevenZipWriter::new(SevenZipMethod::Lzma2);
+        w.add_file(&NewEntry::file("payload.txt", &opts), &data, &opts)
+            .unwrap();
+        let bytes = w.finish_bytes(&opts).unwrap();
+
+        let h = unsafe { ozip_arch_open(bytes.as_ptr(), bytes.len(), std::ptr::null()) };
+        assert!(!h.is_null());
+        assert_eq!(unsafe { ozip_arch_count(h) }, 1);
+        assert_eq!(unsafe { ozip_arch_entry_size(h, 0) }, data.len() as u64);
+        let csize = unsafe { ozip_arch_entry_compressed_size(h, 0) };
+        assert!(csize > 0 && csize < data.len() as u64, "csize {csize}");
+        // Single-stream folders record the folder CRC, not a substream
+        // digest — same as the Ruby reader (crc nil).
+        assert_eq!(unsafe { ozip_arch_entry_crc32(h, 0) }, -1);
+        assert_eq!(unsafe { ozip_arch_entry_mtime(h, 0) }, 1_700_000_000);
+        assert_eq!(unsafe { ozip_arch_entry_kind(h, 0) }, 0);
+        assert_eq!(unsafe { ozip_arch_entry_method(h, 0) }, -1);
+        // has_stream set; is_empty / is_anti clear.
+        assert_eq!(unsafe { ozip_arch_entry_flags(h, 0) } & 7, 1);
+        unsafe { ozip_arch_close(h) };
+
+        // Solid archives share packed bytes: no per-entry compressed
+        // size, but substream CRCs are present.
+        let mut w = SevenZipWriter::new(SevenZipMethod::Lzma2).with_solid(true);
+        w.add_file(&NewEntry::file("a.txt", &opts), b"alpha ", &opts)
+            .unwrap();
+        w.add_file(&NewEntry::file("b.txt", &opts), b"beta ", &opts)
+            .unwrap();
+        let bytes = w.finish_bytes(&opts).unwrap();
+        let h = unsafe { ozip_arch_open(bytes.as_ptr(), bytes.len(), std::ptr::null()) };
+        assert!(!h.is_null());
+        assert_eq!(unsafe { ozip_arch_count(h) }, 2);
+        assert_eq!(unsafe { ozip_arch_entry_compressed_size(h, 0) }, 0);
+        assert_eq!(unsafe { ozip_arch_entry_compressed_size(h, 1) }, 0);
+        assert_eq!(
+            unsafe { ozip_arch_entry_crc32(h, 0) },
+            i64::from(omnizip_archive_core::crc32(b"alpha "))
+        );
+        assert_eq!(
+            unsafe { ozip_arch_entry_crc32(h, 1) },
+            i64::from(omnizip_archive_core::crc32(b"beta "))
+        );
+        unsafe { ozip_arch_close(h) };
+
+        // Directory / empty-file state flags: dir = kind 1, flags 0;
+        // empty file = flags bit 1 (is_empty) only.
+        let mut w = SevenZipWriter::new(SevenZipMethod::Copy);
+        w.add_directory(&NewEntry::directory("dir/", &opts), &opts)
+            .unwrap();
+        w.add_file(&NewEntry::file("empty.txt", &opts), b"", &opts)
+            .unwrap();
+        let bytes = w.finish_bytes(&opts).unwrap();
+        let h = unsafe { ozip_arch_open(bytes.as_ptr(), bytes.len(), std::ptr::null()) };
+        assert!(!h.is_null());
+        assert_eq!(unsafe { ozip_arch_count(h) }, 2);
+        assert_eq!(unsafe { ozip_arch_entry_kind(h, 0) }, 1);
+        assert_eq!(unsafe { ozip_arch_entry_flags(h, 0) } & 7, 0);
+        assert_eq!(unsafe { ozip_arch_entry_kind(h, 1) }, 0);
+        assert_eq!(unsafe { ozip_arch_entry_flags(h, 1) } & 7, 2);
         unsafe { ozip_arch_close(h) };
     }
 

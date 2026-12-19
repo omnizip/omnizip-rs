@@ -59,6 +59,24 @@ pub struct ArchiveEntry {
     pub gname: String,
     /// Format-specific compression method id (e.g. ZIP method).
     pub method: Option<u16>,
+    /// Compressed size in bytes, if recorded by the format.
+    pub compressed_size: Option<u64>,
+    /// CRC-32 of the uncompressed data, if recorded.
+    pub crc32: Option<u32>,
+    /// Raw DOS modification time field (ZIP central directory).
+    pub dos_time: Option<u16>,
+    /// Raw DOS modification date field (ZIP central directory).
+    pub dos_date: Option<u16>,
+    /// Raw format attributes bitmask (ZIP external attributes, 7z
+    /// Windows attributes, …).
+    pub attributes: Option<u32>,
+    /// Whether the format records a data stream for the entry (7z
+    /// empty-stream flag).
+    pub has_stream: Option<bool>,
+    /// Whether the entry is an empty file without a stream (7z).
+    pub is_empty: Option<bool>,
+    /// Whether the entry is an anti-entry (7z).
+    pub is_anti: Option<bool>,
     /// Hard-link count (CPIO/TAR metadata when available).
     pub nlink: Option<u32>,
     /// Device major/minor numbers (CPIO/TAR metadata).
@@ -84,6 +102,14 @@ impl ArchiveEntry {
             uname: String::new(),
             gname: String::new(),
             method: None,
+            compressed_size: None,
+            crc32: None,
+            dos_time: None,
+            dos_date: None,
+            attributes: None,
+            has_stream: None,
+            is_empty: None,
+            is_anti: None,
             nlink: None,
             dev_major: None,
             dev_minor: None,
@@ -106,6 +132,14 @@ impl ArchiveEntry {
             uname: String::new(),
             gname: String::new(),
             method: None,
+            compressed_size: None,
+            crc32: None,
+            dos_time: None,
+            dos_date: None,
+            attributes: None,
+            has_stream: None,
+            is_empty: None,
+            is_anti: None,
             nlink: None,
             dev_major: None,
             dev_minor: None,

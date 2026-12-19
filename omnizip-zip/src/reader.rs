@@ -75,7 +75,8 @@ impl ZipReader {
                 ));
             }
             let method = u16::from_le_bytes([rec[10], rec[11]]);
-            let mtime = u32::from_le_bytes(rec[12..16].try_into().expect("4"));
+            let dos_time = u16::from_le_bytes([rec[12], rec[13]]);
+            let dos_date = u16::from_le_bytes([rec[14], rec[15]]);
             let crc = u32::from_le_bytes(rec[16..20].try_into().expect("4"));
             let mut csize = u32::from_le_bytes(rec[20..24].try_into().expect("4")) as u64;
             let mut usize_ = u32::from_le_bytes(rec[24..28].try_into().expect("4")) as u64;
@@ -130,7 +131,9 @@ impl ZipReader {
                 off += 4 + sz;
             }
 
-            let is_dir = name.ends_with('/');
+            // DOS directory attribute (Ruby `ATTR_DIRECTORY`),
+            // matching the central directory's `directory?` rule.
+            let is_dir = name.ends_with('/') || ext_attrs & 0x10 != 0;
             let unix_mode = (ext_attrs >> 16) & 0o7777;
             let is_symlink = (ext_attrs >> 16) & 0o170000 == 0o120000;
             let kind = if is_symlink {
@@ -149,14 +152,22 @@ impl ZipReader {
                 entry: ArchiveEntry {
                     name,
                     size: Some(usize_),
-                    mtime: Some(u64::from(mtime)),
+                    mtime: None,
                     mode: Some(unix_mode),
                     kind,
                     uid: None,
                     gid: None,
                     uname: String::new(),
                     gname: String::new(),
-                    method: Some(aes.map(|a| a.real_method).unwrap_or(method)),
+                    method: Some(method),
+                    compressed_size: Some(csize),
+                    crc32: Some(crc),
+                    dos_time: Some(dos_time),
+                    dos_date: Some(dos_date),
+                    attributes: Some(ext_attrs),
+                    has_stream: None,
+                    is_empty: None,
+                    is_anti: None,
                     nlink: None,
                     dev_major: None,
                     dev_minor: None,
@@ -343,11 +354,13 @@ impl ZipReader {
                     self.entries[index].entry.name
                 ))
             })?;
+            let dos_mtime = u32::from(st_ref.entry.dos_time.unwrap_or(0))
+                | (u32::from(st_ref.entry.dos_date.unwrap_or(0)) << 16);
             let plain = crate::zipcrypto::decrypt(
                 password.as_bytes(),
                 raw,
                 st_ref.crc32,
-                st_ref.entry.mtime.unwrap_or(0) as u32,
+                dos_mtime,
                 flags,
                 &st_ref.entry.name,
             )?;
