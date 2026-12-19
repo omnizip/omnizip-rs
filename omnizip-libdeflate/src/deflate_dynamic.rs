@@ -28,7 +28,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::cast_possible_truncation)]
 
-use super::deflate_lz77::{collect_tokens_with, params_for_level, Lz77Token};
+use super::deflate_lz77::{collect_tokens_with, params_for_level, reverse_bits, Lz77Token};
 use omnizip_codecs::OmnizipError;
 
 /// Maximum Huffman code length for literal/length and distance codes
@@ -361,43 +361,6 @@ fn count_trailing_zeros(lengths: &[u8], min_count: usize) -> usize {
     min_count
 }
 
-/// DEFLATE length symbol table (RFC 1951 §3.2.5).
-///
-/// Returns `(symbol, extra_bits, base_length)`.
-fn length_table() -> &'static [(u16, u8, u16)] {
-    &[
-        (257, 0, 3),
-        (258, 0, 4),
-        (259, 0, 5),
-        (260, 0, 6),
-        (261, 0, 7),
-        (262, 0, 8),
-        (263, 0, 9),
-        (264, 0, 10),
-        (265, 1, 11),
-        (266, 1, 13),
-        (267, 1, 15),
-        (268, 1, 17),
-        (269, 2, 19),
-        (270, 2, 23),
-        (271, 2, 27),
-        (272, 2, 31),
-        (273, 3, 35),
-        (274, 3, 43),
-        (275, 3, 51),
-        (276, 3, 59),
-        (277, 4, 67),
-        (278, 4, 83),
-        (279, 4, 99),
-        (280, 4, 115),
-        (281, 5, 131),
-        (282, 5, 163),
-        (283, 5, 195),
-        (284, 5, 227),
-        (285, 0, 258),
-    ]
-}
-
 /// DEFLATE distance symbol table (RFC 1951 §3.2.5).
 fn distance_table() -> &'static [(u8, u8, u16)] {
     &[
@@ -434,64 +397,100 @@ fn distance_table() -> &'static [(u8, u8, u16)] {
     ]
 }
 
+/// `(symbol, extra_bits, base)` for every match length 3..=258,
+/// indexed by length.
+static LEN_LUT: [(u16, u8, u16); 259] = build_len_lut();
+
+const fn build_len_lut() -> [(u16, u8, u16); 259] {
+    // (symbol, extra_bits, base) per RFC 1951 §3.2.5.
+    const TBL: [(u16, u8, u16); 29] = [
+        (257, 0, 3),
+        (258, 0, 4),
+        (259, 0, 5),
+        (260, 0, 6),
+        (261, 0, 7),
+        (262, 0, 8),
+        (263, 0, 9),
+        (264, 0, 10),
+        (265, 1, 11),
+        (266, 1, 13),
+        (267, 1, 15),
+        (268, 1, 17),
+        (269, 2, 19),
+        (270, 2, 23),
+        (271, 2, 27),
+        (272, 2, 31),
+        (273, 3, 35),
+        (274, 3, 43),
+        (275, 3, 51),
+        (276, 3, 59),
+        (277, 4, 67),
+        (278, 4, 83),
+        (279, 4, 99),
+        (280, 4, 115),
+        (281, 5, 131),
+        (282, 5, 163),
+        (283, 5, 195),
+        (284, 5, 227),
+        (285, 0, 258),
+    ];
+    let mut lut = [(0u16, 0u8, 0u16); 259];
+    let mut idx = 0usize;
+    while idx < TBL.len() {
+        let (sym, extra, base) = TBL[idx];
+        let next_base = if idx + 1 < TBL.len() {
+            TBL[idx + 1].2
+        } else {
+            259u16
+        };
+        let mut len = base as usize;
+        let nb = next_base as usize;
+        let end = if nb < 259 { nb } else { 259 };
+        while len < end {
+            lut[len] = (sym, extra, base);
+            len += 1;
+        }
+        idx += 1;
+    }
+    lut
+}
+
+#[inline]
 fn length_to_symbol(length: u16) -> usize {
-    let table = length_table();
-    for (i, (sym, _, base)) in table.iter().enumerate() {
-        let next_base = if i + 1 < table.len() {
-            table[i + 1].2
-        } else {
-            u16::MAX
-        };
-        if length >= *base && length < next_base {
-            return usize::from(*sym);
-        }
+    if length < 3 || length > 258 {
+        return 285;
     }
-    285
+    usize::from(LEN_LUT[usize::from(length)].0)
 }
 
+#[inline]
 fn length_to_symbol_full(length: u16) -> (usize, u32, u16) {
-    let table = length_table();
-    for (sym, extra, base) in table {
-        let next_base = if usize::from(*sym) - 257 + 1 < table.len() {
-            table[usize::from(*sym) - 257 + 1].2
-        } else {
-            u16::MAX
-        };
-        if length >= *base && length < next_base {
-            return (usize::from(*sym), u32::from(*extra), length - base);
-        }
+    if length < 3 || length > 258 {
+        return (285, 0, 0);
     }
-    (285, 0, 0)
+    let (sym, extra, base) = LEN_LUT[usize::from(length)];
+    (usize::from(sym), u32::from(extra), length - base)
 }
 
+#[inline]
 fn distance_to_symbol(distance: u16) -> usize {
-    let table = distance_table();
-    for (i, (sym, _, base)) in table.iter().enumerate() {
-        let next_base = if i + 1 < table.len() {
-            table[i + 1].2
-        } else {
-            u16::MAX
-        };
-        if distance >= *base && distance < next_base {
-            return usize::from(*sym);
-        }
-    }
-    29
+    distance_to_symbol_full(distance).0
 }
 
+#[inline]
 fn distance_to_symbol_full(distance: u16) -> (usize, u32, u16) {
-    let table = distance_table();
-    for (sym, extra, base) in table {
-        let next_base = if usize::from(*sym) + 1 < table.len() {
-            table[usize::from(*sym) + 1].2
-        } else {
-            u16::MAX
-        };
-        if distance >= *base && distance < next_base {
-            return (usize::from(*sym), u32::from(*extra), distance - base);
-        }
+    if distance == 0 {
+        return (29, 0, 0);
     }
-    (29, 0, 0)
+    let d = u32::from(distance - 1);
+    if d < 4 {
+        return (d as usize, 0, 0);
+    }
+    let bits = d.ilog2();
+    let slot = (bits as usize) * 2 + ((d >> (bits - 1)) & 1) as usize;
+    let sym = slot.min(29);
+    let (_, extra_bits, base) = distance_table()[sym];
+    (sym, u32::from(extra_bits), distance - base)
 }
 
 /// LSB-first bit writer. Huffman codes are emitted MSB-first (reversed)
@@ -545,15 +544,6 @@ impl BitWriter {
     fn finish(self) -> Vec<u8> {
         self.out
     }
-}
-
-fn reverse_bits(mut v: u32, nbits: u8) -> u32 {
-    let mut r = 0u32;
-    for _ in 0..nbits {
-        r = (r << 1) | (v & 1);
-        v >>= 1;
-    }
-    r
 }
 
 #[cfg(test)]
@@ -664,5 +654,91 @@ mod tests {
         assert_eq!(length_to_symbol(3), 257);
         assert_eq!(length_to_symbol(10), 264);
         assert_eq!(length_to_symbol(258), 285);
+    }
+
+    /// The lookup tables must agree with a brute-force scan of the
+    /// RFC 1951 length/distance tables for every legal value.
+    #[test]
+    fn symbol_lookups_match_reference_tables() {
+        const REF_LEN: [(u16, u8, u16); 29] = [
+            (257, 0, 3),
+            (258, 0, 4),
+            (259, 0, 5),
+            (260, 0, 6),
+            (261, 0, 7),
+            (262, 0, 8),
+            (263, 0, 9),
+            (264, 0, 10),
+            (265, 1, 11),
+            (266, 1, 13),
+            (267, 1, 15),
+            (268, 1, 17),
+            (269, 2, 19),
+            (270, 2, 23),
+            (271, 2, 27),
+            (272, 2, 31),
+            (273, 3, 35),
+            (274, 3, 43),
+            (275, 3, 51),
+            (276, 3, 59),
+            (277, 4, 67),
+            (278, 4, 83),
+            (279, 4, 99),
+            (280, 4, 115),
+            (281, 5, 131),
+            (282, 5, 163),
+            (283, 5, 195),
+            (284, 5, 227),
+            (285, 0, 258),
+        ];
+        for len in 3..=258u16 {
+            // Find the table row covering `len`: base <= len < next base.
+            let (rsym, rextra, rbase) = REF_LEN
+                .iter()
+                .enumerate()
+                .find(|(i, (_, _, b))| {
+                    let next = if i + 1 < REF_LEN.len() {
+                        REF_LEN[i + 1].2
+                    } else {
+                        259
+                    };
+                    len >= *b && len < next
+                })
+                .map(|(_, e)| *e)
+                .expect("covering row");
+            let (sym, extra_bits, extra_val) = length_to_symbol_full(len);
+            assert_eq!(
+                (sym as u16, extra_bits as u8, extra_val),
+                (rsym, rextra, len - rbase),
+                "length {len}"
+            );
+            assert_eq!(length_to_symbol(len), usize::from(rsym), "length {len}");
+        }
+        for dist in 1..=32768u16 {
+            let (sym, extra_bits, extra_val) = distance_to_symbol_full(dist);
+            let (rsym, rbits, rbase) = distance_table()[sym];
+            assert_eq!(usize::from(rsym), sym, "distance {dist}");
+            assert_eq!(u32::from(rbits), extra_bits, "distance {dist}");
+            assert_eq!(dist - rbase, extra_val, "distance {dist}");
+            assert!(extra_val < (1u16 << rbits), "distance {dist}");
+            assert_eq!(distance_to_symbol(dist), sym, "distance {dist}");
+        }
+    }
+
+    #[test]
+    fn reverse_bits_table_matches_loop() {
+        fn naive(mut v: u32, n: u8) -> u32 {
+            let mut r = 0u32;
+            for _ in 0..n {
+                r = (r << 1) | (v & 1);
+                v >>= 1;
+            }
+            r
+        }
+        for n in 1..=15u8 {
+            for v in 0..(1u32 << n) {
+                assert_eq!(super::reverse_bits(v, n), naive(v, n), "v={v} n={n}");
+            }
+        }
     }
 }

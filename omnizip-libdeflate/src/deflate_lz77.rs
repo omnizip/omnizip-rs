@@ -171,7 +171,7 @@ pub fn collect_tokens_with(input: &[u8], params: &Lz77Params) -> Vec<Lz77Token> 
     if input.is_empty() {
         return Vec::new();
     }
-    let mut mf = MatchFinder::new();
+    let mut mf = MatchFinder::new(input.len());
     let mut out = Vec::with_capacity(input.len() / 2);
     let mut i = 0;
 
@@ -423,24 +423,23 @@ impl Lz77Encoder {
 /// Hash-chain match finder (similar to my LZ4 HC encoder).
 struct MatchFinder {
     head: Vec<i32>,
+    /// `chain[pos]` = previous position with the same hash, or -1.
+    /// Preallocated to the input length so inserts are a single
+    /// indexed write.
     chain: Vec<i32>,
 }
 
 impl MatchFinder {
-    fn new() -> Self {
+    fn new(input_len: usize) -> Self {
         Self {
             head: vec![-1; HASH_SIZE],
-            chain: Vec::new(),
+            chain: vec![-1; input_len],
         }
     }
 
     fn insert(&mut self, input: &[u8], pos: usize) {
         if pos + MIN_MATCH > input.len() {
             return;
-        }
-        // Lazily resize the chain.
-        while self.chain.len() <= pos {
-            self.chain.push(-1);
         }
         let h = hash(input, pos);
         self.chain[pos] = self.head[h];
@@ -464,18 +463,20 @@ impl MatchFinder {
         let mut best_dist = 0usize;
         let max_len = (input.len() - pos).min(MAX_MATCH);
 
-        for _ in 0..max_chain {
-            if candidate < 0 {
-                break;
-            }
+        let mut attempts = max_chain;
+        while attempts > 0 && candidate >= 0 {
             let cand = candidate as usize;
-            let dist = pos.saturating_sub(cand);
-            if dist == 0 || dist > WINDOW_SIZE {
+            // `insert` only records positions with MIN_MATCH readable
+            // bytes, so every candidate satisfies
+            // `cand + MIN_MATCH <= input.len()`. Distances are
+            // positive by construction; the wrapping `- 1` folds the
+            // `dist == 0` and `dist > WINDOW_SIZE` rejects into one
+            // compare.
+            let dist = pos.wrapping_sub(cand);
+            if dist.wrapping_sub(1) >= WINDOW_SIZE {
                 break;
             }
-            if cand + MIN_MATCH <= input.len()
-                && input[cand..cand + MIN_MATCH] == input[pos..pos + MIN_MATCH]
-            {
+            if input[cand..cand + MIN_MATCH] == input[pos..pos + MIN_MATCH] {
                 let len = MIN_MATCH
                     + common_prefix_len(
                         input,
@@ -492,6 +493,7 @@ impl MatchFinder {
                 }
             }
             candidate = self.chain[cand];
+            attempts -= 1;
         }
 
         // zlib rejects 3-byte matches beyond TOO_FAR: the token costs
@@ -505,31 +507,45 @@ impl MatchFinder {
 }
 
 /// Length of the common prefix of `input[a..]` and `input[b..]`,
-/// capped at `max_len`. Compares eight bytes at a time.
+/// capped at `max_len`. Compares eight bytes at a time, then 4/2/1
+/// on the tail; both windows are sliced once so the loop carries no
+/// per-iteration bounds checks.
 #[inline]
 fn common_prefix_len(input: &[u8], a: usize, b: usize, max_len: usize) -> usize {
-    let mut len = 0usize;
-    while len + 8 <= max_len {
-        let xa = u64::from_le_bytes(
-            input[a + len..a + len + 8]
-                .try_into()
-                .expect("8 bytes in bounds"),
-        );
-        let xb = u64::from_le_bytes(
-            input[b + len..b + len + 8]
-                .try_into()
-                .expect("8 bytes in bounds"),
-        );
-        let diff = xa ^ xb;
+    let xa = &input[a..a + max_len];
+    let xb = &input[b..b + max_len];
+    let mut i = 0usize;
+    while i + 8 <= max_len {
+        let wa = u64::from_le_bytes(xa[i..i + 8].try_into().expect("8 bytes in bounds"));
+        let wb = u64::from_le_bytes(xb[i..i + 8].try_into().expect("8 bytes in bounds"));
+        let diff = wa ^ wb;
         if diff != 0 {
-            return len + (diff.trailing_zeros() as usize / 8);
+            return i + ((diff.trailing_zeros() as usize) >> 3);
         }
-        len += 8;
+        i += 8;
     }
-    while len < max_len && input[a + len] == input[b + len] {
-        len += 1;
+    if i + 4 <= max_len {
+        let wa = u32::from_le_bytes(xa[i..i + 4].try_into().expect("4 bytes in bounds"));
+        let wb = u32::from_le_bytes(xb[i..i + 4].try_into().expect("4 bytes in bounds"));
+        let diff = wa ^ wb;
+        if diff != 0 {
+            return i + ((diff.trailing_zeros() as usize) >> 3);
+        }
+        i += 4;
     }
-    len
+    if i + 2 <= max_len {
+        let wa = u16::from_le_bytes(xa[i..i + 2].try_into().expect("2 bytes in bounds"));
+        let wb = u16::from_le_bytes(xb[i..i + 2].try_into().expect("2 bytes in bounds"));
+        let diff = wa ^ wb;
+        if diff != 0 {
+            return i + usize::from((diff & 0xFF) == 0);
+        }
+        i += 2;
+    }
+    if i < max_len && xa[i] == xb[i] {
+        i += 1;
+    }
+    i
 }
 
 /// 15-bit hash of 3 bytes (DEFLATE minimum match), mirroring zlib's
@@ -541,15 +557,37 @@ fn hash(input: &[u8], pos: usize) -> usize {
     (v & ((HASH_SIZE - 1) as u32)) as usize
 }
 
-/// Reverse the low `n` bits of `v`.
-fn reverse_bits(v: u32, n: u8) -> u32 {
-    let mut value = v;
-    let mut r = 0u32;
-    for _ in 0..n {
-        r = (r << 1) | (value & 1);
-        value >>= 1;
+/// 8-bit bit-reversal table.
+const REV8: [u8; 256] = build_rev8();
+
+const fn build_rev8() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut v = i as u8;
+        let mut r = 0u8;
+        let mut bit = 0;
+        while bit < 8 {
+            r = (r << 1) | (v & 1);
+            v >>= 1;
+            bit += 1;
+        }
+        table[i] = r;
+        i += 1;
     }
-    r
+    table
+}
+
+/// Reverse the low `n` bits of `v` (`n` is 1..=15 for Huffman codes).
+#[inline]
+pub(crate) fn reverse_bits(v: u32, n: u8) -> u32 {
+    if n <= 8 {
+        u32::from(REV8[(v & 0xFF) as usize]) >> (8 - n)
+    } else {
+        let lo = u32::from(REV8[(v & 0xFF) as usize]);
+        let hi = u32::from(REV8[((v >> 8) & 0xFF) as usize]);
+        ((lo << 8) | hi) >> (16 - n)
+    }
 }
 
 /// Map a match length (3..=258) to a length symbol (257..=285).
