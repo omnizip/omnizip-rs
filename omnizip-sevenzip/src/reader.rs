@@ -354,6 +354,39 @@ impl SevenZipReader {
     }
 }
 
+impl SevenZipReader {
+    /// Packed byte count for a single-stream folder (solid folders
+    /// share packed bytes across streams, so their entries report
+    /// none — the Ruby reader's convention).
+    fn entry_compressed_size(&self, e: &FileEntry) -> Option<u64> {
+        if !e.has_stream {
+            return None;
+        }
+        let num_streams = self
+            .stream_info
+            .num_unpack_streams_in_folders
+            .get(e.folder_index)
+            .copied()
+            .unwrap_or(1);
+        if num_streams != 1 {
+            return None;
+        }
+        let folder = self.stream_info.folders.get(e.folder_index)?;
+        Some(
+            folder
+                .pack_stream_indices
+                .iter()
+                .filter_map(|&pi| {
+                    usize::try_from(pi)
+                        .ok()
+                        .and_then(|i| self.stream_info.pack_sizes.get(i))
+                        .copied()
+                })
+                .sum(),
+        )
+    }
+}
+
 impl ArchiveReader for SevenZipReader {
     fn entries(&mut self) -> Result<Vec<ArchiveEntry>, ArchiveError> {
         Ok(self
@@ -375,6 +408,14 @@ impl ArchiveReader for SevenZipReader {
                 uname: String::new(),
                 gname: String::new(),
                 method: None,
+                compressed_size: self.entry_compressed_size(e),
+                crc32: e.crc,
+                dos_time: None,
+                dos_date: None,
+                attributes: e.attributes,
+                has_stream: Some(e.has_stream),
+                is_empty: Some(e.is_empty),
+                is_anti: Some(e.is_anti),
                 nlink: None,
                 dev_major: None,
                 dev_minor: None,
