@@ -76,11 +76,21 @@ fn copy_extra(code: usize) -> u32 {
 
 const K_INFINITY: f32 = 1.7e38;
 const NUM_CMD_SYMBOLS: usize = 704;
-/// BrotliCalculateDistanceCodeLimit(MAX_ALLOWED_DISTANCE, 3, 120).
-const MAX_EFFECTIVE_DISTANCE_ALPHABET_SIZE: usize = 544;
+/// Upstream `BROTLI_DISTANCE_ALPHABET_SIZE(0, 0, BROTLI_MAX_DISTANCE_BITS)`
+/// = 16 + (24 << 1): the symbol alphabet the reference's cost model sizes
+/// its distance histogram/table with (`dist->alphabet_size_limit` under
+/// the default distance params). `SetCost`'s missing-symbol penalty
+/// counts zero entries over this length, so using the 544-entry maximum
+/// instead would price unseen distance symbols differently.
+const DIST_MODEL_ALPHABET: usize = 16 + (24 << 1);
 const LONG_COPY_QUICK_STEP: usize = 16384;
 /// MAX_ZOPFLI_LEN_QUALITY_10 / _11 (quality.h).
 const MAX_ZOPFLI_LEN: [usize; 2] = [150, 325];
+/// Reference `lgblock` for quality >= 9 (lgwin > 16): backward
+/// references are computed per 256 KiB input block.
+const HQ_INPUT_BLOCK: usize = 1 << 18;
+/// Upstream `StoreLookaheadH10` / `MAX_TREE_COMP_LENGTH`.
+const TREE_LOOKAHEAD: usize = 128;
 
 /// Cap on a single relaxed match length, and the reason it is BOUNDED
 /// by default (issues #388 and #408): the per-position work that
@@ -124,7 +134,7 @@ const CACHE_OFFSET: [i32; 16] = [0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, 
 /// Upstream `kBrotliLog2Table` (fast_log.c). Its source literals carry a
 /// `f` suffix, so each entry is an f32 value widened to double — the
 /// reference `FastLog2` (v < 256) returns the f32-rounded log2.
-const K_BROTLI_LOG2_TABLE: [f64; 256] = [
+pub(crate) const K_BROTLI_LOG2_TABLE: [f64; 256] = [
     0.0,
     0.0,
     1.0,
@@ -586,7 +596,7 @@ impl CostModel {
         for (i, c) in cost_cmd.iter_mut().enumerate() {
             *c = fast_log2(11 + i) as f32;
         }
-        let mut cost_dist = vec![0.0f32; MAX_EFFECTIVE_DISTANCE_ALPHABET_SIZE];
+        let mut cost_dist = vec![0.0f32; DIST_MODEL_ALPHABET];
         for (i, c) in cost_dist.iter_mut().enumerate() {
             *c = fast_log2(20 + i) as f32;
         }
@@ -598,13 +608,19 @@ impl CostModel {
         }
     }
 
-    /// Pass-2 costs: histograms over the previous pass's commands
-    /// (upstream `ZopfliCostModelSetFromCommands`).
-    pub(crate) fn from_commands(data: &[u8], commands: &[Command], mlen_offset: usize) -> Self {
+    /// Whole-chunk pass-2 costs (pre-block-DP behaviour) used by the
+    /// in-house btopt parser, whose commands carry no DP distance-code
+    /// hint (`dist_code == -1`): symbol histograms come from the
+    /// emission's rep-conversion walk.
+    pub(crate) fn from_commands_whole(
+        data: &[u8],
+        commands: &[Command],
+        mlen_offset: usize,
+    ) -> Self {
         let n = data.len();
         let mut hist_literal = [0u32; 256];
         let mut hist_cmd = [0u32; NUM_CMD_SYMBOLS];
-        let mut hist_dist = [0u32; MAX_EFFECTIVE_DISTANCE_ALPHABET_SIZE];
+        let mut hist_dist = [0u32; DIST_MODEL_ALPHABET];
         let mut pos = 0usize;
         for cmd in commands {
             let ins = cmd.insert_len as usize;
@@ -619,10 +635,6 @@ impl CostModel {
                 break;
             }
             if copy > 0 {
-                // Dictionary references advance by the PRODUCED length
-                // (a transform can omit or affix bytes); our Command
-                // stores the wire (word) length there, while upstream
-                // `CommandCopyLen` is the produced length.
                 let is_dict = (cmd.distance as usize)
                     > (mlen_offset + pos)
                         .min(crate::from_spec_encoder::MAX_BACKWARD_DISTANCE as usize);
@@ -649,20 +661,7 @@ impl CostModel {
                 break;
             }
         }
-        // Command/dist symbols: derive through the SAME rep-conversion
-        // walk the emission uses (short codes 0-15 + implicit-rep0
-        // cmd folding). Upstream SetFromCommands histograms each
-        // command's stored dist_prefix_/cmd_prefix_, which encode rep
-        // usage — that feedback is what makes rep codes cheap in the
-        // next iteration's model. Deriving long-form symbols only (the
-        // old approximation) left short codes unseen in the histogram,
-        // so SetCost priced them as rare and the DP under-rode reps
-        // (~3x fewer implicit-rep0 commands than the reference on CSV).
-        let dist_cfg = crate::encoder::distance_config::DistanceConfig::choose(commands, 0);
-        // The walk's dict classification is global-position based;
-        // mlen_offset must be the chunk's real offset or every
-        // dictionary candidate on continuation chunks mis-advances
-        // (the arial q10 8 MiB-chunk overrun).
+        let dist_cfg = crate::encoder::distance_config::DistanceConfig::new(0, 0);
         if let Some(stream) =
             crate::from_spec_encoder::build_symbol_stream(commands, data, mlen_offset, &dist_cfg)
         {
@@ -673,7 +672,7 @@ impl CostModel {
             }
             for &ds in &stream.dist_symbols {
                 let s = ds as usize;
-                if s < MAX_EFFECTIVE_DISTANCE_ALPHABET_SIZE {
+                if s < DIST_MODEL_ALPHABET {
                     hist_dist[s] += 1;
                 }
             }
@@ -682,7 +681,7 @@ impl CostModel {
         set_cost(&hist_literal, true, &mut cost_literal);
         let mut cost_cmd = vec![0.0f32; NUM_CMD_SYMBOLS];
         set_cost(&hist_cmd, false, &mut cost_cmd);
-        let mut cost_dist = vec![0.0f32; MAX_EFFECTIVE_DISTANCE_ALPHABET_SIZE];
+        let mut cost_dist = vec![0.0f32; DIST_MODEL_ALPHABET];
         set_cost(&hist_dist, false, &mut cost_dist);
         let mut min_cost_cmd = K_INFINITY;
         for &c in cost_cmd.iter() {
@@ -692,6 +691,105 @@ impl CostModel {
         let mut carry = 0.0f32;
         for i in 0..n {
             carry += cost_literal[usize::from(data[i])];
+            literal_costs[i + 1] = literal_costs[i] + carry;
+            carry -= literal_costs[i + 1] - literal_costs[i];
+        }
+        Self {
+            cost_cmd,
+            cost_dist,
+            literal_costs,
+            min_cost_cmd,
+        }
+    }
+
+    /// Pass-2 costs: histograms over the previous pass's commands for
+    /// ONE input block (upstream `ZopfliCostModelSetFromCommands`,
+    /// called per lgblock). `block_data` is the block slice (literal
+    /// prefix costs are indexed 0..block_len); `lit_start` is the
+    /// chunk-local position where the first command's insert begins
+    /// (`block_start - orig_last_insert_len`, carrying the previous
+    /// block's trailing literals); command symbols come from the
+    /// distance code each command's DP relaxation chose.
+    pub(crate) fn from_commands(
+        block_data: &[u8],
+        full_input: &[u8],
+        lit_start: usize,
+        commands: &[Command],
+        mlen_offset: usize,
+    ) -> Self {
+        let block_len = block_data.len();
+        let mut hist_literal = [0u32; 256];
+        let mut hist_cmd = [0u32; NUM_CMD_SYMBOLS];
+        let mut hist_dist = [0u32; DIST_MODEL_ALPHABET];
+        let mut cursor = lit_start;
+        for cmd in commands {
+            let ins = cmd.insert_len as usize;
+            for j in 0..ins {
+                if let Some(&b) = full_input.get(cursor + j) {
+                    hist_literal[usize::from(b)] += 1;
+                }
+            }
+            cursor += ins;
+            // Upstream `InitCommand` + `ZopfliCostModelSetFromCommands`:
+            // the stored command symbol reflects the DP's distance code
+            // (use_last_distance when the code is 0) and the wire copy
+            // length code (CommandCopyLenCode == our stored copy_len).
+            let inscode = get_insert_length_code(ins);
+            let copycode = get_copy_length_code(cmd.copy_len as usize);
+            let use_last = cmd.dist_code == 0;
+            let cmdcode = combine_length_codes(inscode, copycode, use_last);
+            if usize::from(cmdcode) < NUM_CMD_SYMBOLS {
+                hist_cmd[usize::from(cmdcode)] += 1;
+            }
+            if cmdcode >= 128 {
+                let distcode = if (0..=15).contains(&cmd.dist_code) {
+                    cmd.dist_code as usize
+                } else {
+                    long_dist_symbol(cmd.distance)
+                };
+                if distcode < DIST_MODEL_ALPHABET {
+                    hist_dist[distcode] += 1;
+                }
+            }
+            if cmd.copy_len > 0 {
+                // Dictionary references advance by the PRODUCED length
+                // (a transform can omit or affix bytes); our Command
+                // stores the word length there.
+                let global_pos = mlen_offset + cursor;
+                let max_dist =
+                    (global_pos as u32).min(crate::from_spec_encoder::MAX_BACKWARD_DISTANCE);
+                let is_dict = (cmd.distance as usize) > max_dist as usize;
+                let advance = if is_dict {
+                    let mut tmp = Vec::with_capacity(cmd.copy_len as usize + 8);
+                    match crate::dictionary::dictionary_lookup(
+                        &mut tmp,
+                        cmd.copy_len,
+                        cmd.distance as i32,
+                        max_dist,
+                    ) {
+                        Some(()) => tmp.len(),
+                        None => cmd.copy_len as usize,
+                    }
+                } else {
+                    cmd.copy_len as usize
+                };
+                cursor += advance;
+            }
+        }
+        let mut cost_literal = [0.0f32; 256];
+        set_cost(&hist_literal, true, &mut cost_literal);
+        let mut cost_cmd = vec![0.0f32; NUM_CMD_SYMBOLS];
+        set_cost(&hist_cmd, false, &mut cost_cmd);
+        let mut cost_dist = vec![0.0f32; DIST_MODEL_ALPHABET];
+        set_cost(&hist_dist, false, &mut cost_dist);
+        let mut min_cost_cmd = K_INFINITY;
+        for &c in cost_cmd.iter() {
+            min_cost_cmd = min_cost_cmd.min(c);
+        }
+        let mut literal_costs = vec![0.0f32; block_len + 1];
+        let mut carry = 0.0f32;
+        for i in 0..block_len {
+            carry += cost_literal[usize::from(block_data[i])];
             literal_costs[i + 1] = literal_costs[i] + carry;
             carry -= literal_costs[i + 1] - literal_costs[i];
         }
@@ -764,40 +862,60 @@ fn decide_multibyte_level(data: &[u8]) -> usize {
 }
 
 /// Upstream `BrotliIsMostlyUTF8` (kMinUTF8Ratio = 0.75): counts bytes
-/// consumed by valid UTF-8 sequences.
-fn is_mostly_utf8(data: &[u8]) -> bool {
+/// consumed by valid UTF-8 sequences using `BrotliParseAsUTF8`'s strict
+/// rules (NUL and non-minimal encodings are invalid, as are
+/// out-of-range scalar values).
+pub(crate) fn is_mostly_utf8(data: &[u8]) -> bool {
+    let len = data.len();
     let mut size_utf8 = 0usize;
     let mut i = 0usize;
-    let len = data.len();
     while i < len {
-        let b = data[i];
-        // BrotliParseAsUTF8: bytes consumed and symbol validity.
-        let (bytes, valid) = if b < 0x80 {
-            (1, true)
-        } else if b < 0xC0 {
-            (1, false)
-        } else if b < 0xE0 {
-            (2, i + 1 < len && (data[i + 1] & 0xC0) == 0x80)
-        } else if b < 0xF0 {
-            (
-                3,
-                i + 2 < len && (data[i + 1] & 0xC0) == 0x80 && (data[i + 2] & 0xC0) == 0x80,
-            )
-        } else if b < 0xF8 {
-            (
-                4,
-                i + 3 < len
-                    && (data[i + 1] & 0xC0) == 0x80
-                    && (data[i + 2] & 0xC0) == 0x80
-                    && (data[i + 3] & 0xC0) == 0x80,
-            )
-        } else {
-            (1, false)
-        };
-        i += bytes;
-        if valid {
-            size_utf8 += bytes;
+        let rem = len - i;
+        let b0 = data[i];
+        if (b0 & 0x80) == 0 && b0 > 0 {
+            size_utf8 += 1;
+            i += 1;
+            continue;
         }
+        if rem > 1 && (b0 & 0xE0) == 0xC0 && (data[i + 1] & 0xC0) == 0x80 {
+            let sym = ((u32::from(b0) & 0x1F) << 6) | (u32::from(data[i + 1]) & 0x3F);
+            if sym > 0x7F {
+                size_utf8 += 2;
+                i += 2;
+                continue;
+            }
+        }
+        if rem > 2
+            && (b0 & 0xF0) == 0xE0
+            && (data[i + 1] & 0xC0) == 0x80
+            && (data[i + 2] & 0xC0) == 0x80
+        {
+            let sym = ((u32::from(b0) & 0x0F) << 12)
+                | ((u32::from(data[i + 1]) & 0x3F) << 6)
+                | (u32::from(data[i + 2]) & 0x3F);
+            if sym > 0x7FF {
+                size_utf8 += 3;
+                i += 3;
+                continue;
+            }
+        }
+        if rem > 3
+            && (b0 & 0xF8) == 0xF0
+            && (data[i + 1] & 0xC0) == 0x80
+            && (data[i + 2] & 0xC0) == 0x80
+            && (data[i + 3] & 0xC0) == 0x80
+        {
+            let sym = ((u32::from(b0) & 0x07) << 18)
+                | ((u32::from(data[i + 1]) & 0x3F) << 12)
+                | ((u32::from(data[i + 2]) & 0x3F) << 6)
+                | (u32::from(data[i + 3]) & 0x3F);
+            if sym > 0xFFFF && sym <= 0x10FFFF {
+                size_utf8 += 4;
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
     }
     (size_utf8 as f64) > 0.75 * (len as f64)
 }
@@ -933,6 +1051,13 @@ pub(crate) fn long_dist_symbol(distance: u32) -> usize {
 /// quality-11 short-match scan at backward <= 63), applying the
 /// long-copy skip: when the longest match exceeds MAX_ZOPFLI_LEN,
 /// keep only it and zero the tail positions.
+///
+/// Mirrors the reference's per-input-block driver: q11 parses in
+/// `lgblock` = 1 << 18 byte blocks, the H10 tree persists across blocks
+/// with `StitchToPreviousBlock` (re-storing the last 127 positions of
+/// the previous block that could not be rerooted at block tail), and
+/// every match search is capped at the block remainder (`max_length`)
+/// so a match cannot span a block boundary.
 #[allow(clippy::type_complexity)]
 pub(crate) fn collect_matches(
     data: &[u8],
@@ -940,98 +1065,107 @@ pub(crate) fn collect_matches(
     quality: i32,
 ) -> (Vec<u32>, Vec<(u32, u32)>) {
     let n = data.len();
+    let max_backward_limit = crate::from_spec_encoder::MAX_BACKWARD_DISTANCE as usize;
+    let window_mask = (1usize << crate::from_spec_encoder::WINDOW_BITS) - 1;
     let mut num_matches = vec![0u32; n];
     let mut matches: Vec<(u32, u32)> = Vec::new();
     let mut cur: Vec<omnizip_codecs::Lz77Match> = Vec::new();
     let short_max_backward: usize = if quality != 11 { 16 } else { 64 };
     let max_zopfli_len = MAX_ZOPFLI_LEN[if quality >= 11 { 1 } else { 0 }];
-    let mut i = 0usize;
-    while i + 4 < n {
-        // Per-position base of the flat list, captured BEFORE the
-        // short-match scan pushes its entries (they count too).
-        let prior = matches.len();
-        let mut best_len = 1usize;
-        let mut stop = i.saturating_sub(short_max_backward);
-        // Short-match scan: only while nothing longer than 2 found.
-        // Upstream `for (i = cur_ix - 1; i > stop; --i)`: the first
-        // candidate is cur_ix - 1 and the last is stop + 1, i.e. at most
-        // short_max_backward - 1 bytes back.
-        let mut prev_ix = i;
-        while prev_ix > stop + 1 && best_len <= 2 {
-            prev_ix -= 1;
-            let prev = prev_ix;
-            if data[i] != data[prev] || data[i + 1] != data[prev + 1] {
-                continue;
-            }
-            let mut len = 0usize;
-            while i + len < n && data[i + len] == data[prev + len] {
-                len += 1;
-            }
-            if len > best_len {
-                best_len = len;
-                matches.push(((i - prev) as u32, len as u32));
-            }
-        }
-        let _ = &mut stop;
-        tree.store_and_find(i, &mut cur);
-        if best_len < n - i {
-            for m in cur.drain(..) {
-                if (m.length as usize) > best_len {
-                    best_len = m.length as usize;
-                    matches.push((m.distance, m.length));
+    let mut block_start = 0usize;
+    while block_start < n {
+        let block_len = (n - block_start).min(HQ_INPUT_BLOCK);
+        if block_start > 0 {
+            // StitchToPreviousBlockH10: the previous block's last 127
+            // positions could not be stored (max_length < 128 at its
+            // tail), so store them now against the current block.
+            if block_len >= 3 && block_start >= TREE_LOOKAHEAD {
+                let i_start = block_start - (TREE_LOOKAHEAD - 1);
+                let i_end = block_start.min(i_start + block_len);
+                for i in i_start..i_end {
+                    let max_backward = window_mask - 15usize.max(block_start - i);
+                    tree.store_h10(i, max_backward);
                 }
             }
         }
-        // Static-dictionary candidate (reference FindAllMatchesH10
-        // queries the dictionary at every position; minlen =
-        // max(4, best_len+1) self-gates once real matches beat word
-        // lengths). Restricted to LENGTH-PRESERVING words (tl == wl):
-        // transform-length changes would need the btopt CODE_DICT
-        // advance/wire split, while a plain word advances and emits
-        // the same length everywhere.
-        // q11 (zopfli_hq) only: q10's btopt offers dictionary
-        // candidates through its own gated dict_at, and these
-        // collect-level ones measured +4,622 on fits q10 even with
-        // CODE_DICT routing (the DP takes them where its own gate
-        // would not).
-        // Static-dictionary candidates are NOT probed here. A previous
-        // block attempted them at collect level, but its distance base
-        // was u32::MAX, which overflowed in debug builds (CI panic)
-        // and wrapped in release — where the follow-up lookup computed
-        // a negative address and rejected every candidate, so the
-        // feature never actually fired. Activating it correctly is
-        // tracked in the q11 dict-candidates record (git history): the DP
-        // rep relaxation treats dictionary distances as in-window
-        // copy sources (distance-cache pollution), which desyncs the
-        // command walk; it needs dict-aware cache handling first.
-        // q10/11 dictionary candidates come from btopt's dict_at path,
-        // which is distance-cache-safe.
-        if crate::from_spec_encoder::env_flag!("BROTLI_HQ_DUMP") && i < 128 {
-            let cs = if num_matches[i] > 0 {
-                &matches[matches.len() - num_matches[i] as usize..]
-            } else {
-                &[][..]
-            };
-            let d = crate::encoder::dict_hash::find_match(data, i, i as u32);
-            eprintln!("HQDUMP pos={i} cands={:?} dict={:?}", cs, d);
-        }
-        if best_len > max_zopfli_len {
-            // Keep only the longest match, skip its tail positions
-            // (they were stored into the tree above).
-            let last = *matches.last().unwrap_or(&(0, 0));
-            matches.truncate(prior);
-            matches.push(last);
-            num_matches[i] = 1;
-            let skip = (last.1 as usize).saturating_sub(1).min(n - i - 1);
-            let end = (i + 1 + skip).min(n);
-            for k in (i + 1)..end {
-                tree.store(k);
-            }
-            i = end;
+        // Upstream `store_end = position + num_bytes - StoreLookaheadH10() + 1`.
+        let store_end = if block_len >= TREE_LOOKAHEAD {
+            block_start + block_len - TREE_LOOKAHEAD + 1
         } else {
-            num_matches[i] = (matches.len() - prior) as u32;
-            i += 1;
+            block_start
+        };
+        let mut i = 0usize;
+        while i + 3 < block_len {
+            let pos = block_start + i;
+            let prior = matches.len();
+            let max_length = block_len - i;
+            let max_backward = pos.min(max_backward_limit);
+            let mut best_len = 1usize;
+            let stop = pos.saturating_sub(short_max_backward);
+            // Short-match scan: only while nothing longer than 2 found.
+            // Upstream `for (i = cur_ix - 1; i > stop && best_len <= 2; --i)`.
+            let mut prev_ix = pos;
+            while prev_ix > stop + 1 && best_len <= 2 {
+                prev_ix -= 1;
+                let prev = prev_ix;
+                let backward = pos - prev;
+                if backward > max_backward {
+                    break;
+                }
+                if data[pos] != data[prev] || data[pos + 1] != data[prev + 1] {
+                    continue;
+                }
+                let len = tree.match_len_between(pos, prev, max_length as u32) as usize;
+                if len > best_len {
+                    best_len = len;
+                    matches.push((backward as u32, len as u32));
+                }
+            }
+            // Upstream `if (best_len < max_length) StoreAndFindMatches(...)`:
+            // the tail positions whose short-scan match already spans the
+            // rest of the block are not inserted into the tree.
+            if best_len < max_length {
+                cur.clear();
+                tree.store_and_find_h10(
+                    pos,
+                    max_length,
+                    max_backward,
+                    &mut best_len,
+                    Some(&mut cur),
+                );
+                for m in cur.iter() {
+                    matches.push((m.distance, m.length));
+                }
+            }
+            if crate::from_spec_encoder::env_flag!("BROTLI_HQ_DUMP") && pos < 128 {
+                let cs = if num_matches[pos] > 0 {
+                    &matches[matches.len() - num_matches[pos] as usize..]
+                } else {
+                    &[][..]
+                };
+                let d = crate::encoder::dict_hash::find_match(data, pos, pos as u32);
+                eprintln!("HQDUMP pos={pos} cands={:?} dict={:?}", cs, d);
+            }
+            if best_len > max_zopfli_len {
+                // Keep only the longest match, skip its tail positions.
+                // Upstream `StoreRangeH10(pos + 1, min(pos + match_len,
+                // store_end))`: sampled stores, not a dense insert.
+                let last = *matches.last().unwrap_or(&(0, 0));
+                matches.truncate(prior);
+                matches.push(last);
+                num_matches[pos] = 1;
+                let match_len = last.1 as usize;
+                let skip = match_len.saturating_sub(1).min(block_len - i - 1);
+                let end = i + 1 + skip;
+                let range_end = (pos + match_len).min(store_end);
+                tree.store_range_h10(pos + 1, range_end, max_backward_limit);
+                i = end;
+            } else {
+                num_matches[pos] = (matches.len() - prior) as u32;
+                i += 1;
+            }
         }
+        block_start += block_len;
     }
     // matches is flat; per-position counts are num_matches — the
     // caller slices via prefix sums.
@@ -1081,7 +1215,7 @@ where
 /// `pos` is a normal-distance command usable to rebuild caches.
 /// Iterative — the C tail recursion overflows Rust stacks on command
 /// chains thousands deep (all-zeros inputs).
-fn compute_distance_shortcut(pos: usize, nodes: &[Node], gap: usize) -> u32 {
+fn compute_distance_shortcut(pos: usize, pos_base: usize, nodes: &[Node], gap: usize) -> u32 {
     if pos == 0 {
         return 0;
     }
@@ -1092,9 +1226,11 @@ fn compute_distance_shortcut(pos: usize, nodes: &[Node], gap: usize) -> u32 {
     // Upstream: `ZopfliNodeDistanceCode(&nodes[pos]) > 0` — only
     // implicit-rep0 (code 0) fails to update the distance cache.
     // Untouched nodes (dist 0 → code 15) DO anchor. Reference is O(1):
-    // the predecessor's stored shortcut is returned directly.
-    if dist + c_len <= pos + gap
-        && dist <= crate::from_spec_encoder::MAX_BACKWARD_DISTANCE as usize
+    // the predecessor's stored shortcut is returned directly. The
+    // end position is block-global (`block_start + pos`, plus any
+    // stream offset carried in `pos_base`).
+    if dist + c_len <= pos_base + pos + gap
+        && dist <= crate::from_spec_encoder::MAX_BACKWARD_DISTANCE as usize + gap
         && node.dist_code() > 0
     {
         pos as u32
@@ -1105,7 +1241,7 @@ fn compute_distance_shortcut(pos: usize, nodes: &[Node], gap: usize) -> u32 {
 
 /// Upstream `ComputeDistanceCache`: rebuild the 4-slot cache by
 /// walking the shortcut chain back from `pos`.
-fn compute_distance_cache(pos: usize, starting: &[i32; 4], nodes: &[Node], gap: usize) -> [i32; 4] {
+fn compute_distance_cache(pos: usize, starting: &[i32; 4], nodes: &[Node]) -> [i32; 4] {
     let mut cache = [0i32; 4];
     let mut idx = 0usize;
     let mut p = nodes[pos].shortcut() as usize;
@@ -1171,7 +1307,10 @@ fn match_len_fast(data: &[u8], a: usize, b: usize, limit: usize) -> usize {
 /// H10 match list. Returns the longest relaxed copy length.
 #[allow(clippy::too_many_arguments)]
 fn update_nodes(
+    base: usize,
+    pos_base: usize,
     pos: usize,
+    block_len: usize,
     data: &[u8],
     nodes: &mut [Node],
     queue: &mut StartPosQueue,
@@ -1185,18 +1324,18 @@ fn update_nodes(
     max_zopfli_len: usize,
     work: &mut [u64; 3],
 ) -> usize {
-    let n = data.len();
-    let max_len = n - pos;
+    let max_len = block_len - pos;
+    let cur_ix = base + pos;
     let mut result = 0usize;
 
     // EvaluateNode.
     let node_cost = nodes[pos].cost();
-    let sc = compute_distance_shortcut(pos, nodes, 0);
+    let sc = compute_distance_shortcut(pos, pos_base, nodes, 0);
     nodes[pos].set_shortcut(sc);
     if node_cost <= model.lit_costs(0, pos) {
         queue.push(PosData {
             pos,
-            distance_cache: compute_distance_cache(pos, starting_cache, nodes, 0),
+            distance_cache: compute_distance_cache(pos, starting_cache, nodes),
             costdiff: node_cost - model.lit_costs(0, pos),
             cost: node_cost,
         });
@@ -1205,7 +1344,7 @@ fn update_nodes(
     let min_len = {
         let posdata = queue.at(0);
         let min_cost = posdata.cost + model.min_cost_cmd + model.lit_costs(posdata.pos, pos);
-        compute_minimum_copy_length(min_cost, |p| nodes[p].cost(), n, pos)
+        compute_minimum_copy_length(min_cost, |p| nodes[p].cost(), block_len, pos)
     };
 
     for k in 0..max_candidates.min(queue.size()) {
@@ -1223,16 +1362,16 @@ fn update_nodes(
             let idx = CACHE_INDEX[j];
             let backward = (posdata.distance_cache[idx] + CACHE_OFFSET[j]) as usize;
             let mut len = 0usize;
-            if pos < backward || backward == 0 {
+            if cur_ix < backward || backward == 0 {
                 j += 1;
                 continue;
             }
-            let prev = pos - backward;
-            if pos + best_len < n && data[pos + best_len] != data[prev + best_len] {
+            let prev = cur_ix - backward;
+            if cur_ix + best_len < data.len() && data[cur_ix + best_len] != data[prev + best_len] {
                 j += 1;
                 continue;
             }
-            let l = match_len_fast(data, pos, prev, max_len as usize);
+            let l = match_len_fast(data, cur_ix, prev, max_len);
             // Batched: one add per parse via `work`, not per loop step.
             work[0] += l as u64;
             len = l;
@@ -1277,7 +1416,17 @@ fn update_nodes(
         // which the DP over-copies massively.
         let mut len = min_len;
         for &(dist, mlen) in matches.iter().take(num_matches as usize) {
-            let max_match_len = (mlen as usize).min(max_len).min(match_len_cap());
+            let raw_len = (mlen as usize).min(max_len);
+            // Upstream `UpdateNodes`: a match longer than MAX_ZOPFLI_LEN
+            // is tried at ONE length — its full length — while shorter
+            // matches sweep up to their (capped) length. Bounded either
+            // way: the sweep can never exceed max_zopfli_len unless the
+            // explicit BROTLI_MLEN_CAP opt-in lowers it further.
+            let max_match_len = if raw_len > max_zopfli_len {
+                raw_len
+            } else {
+                raw_len.min(match_len_cap())
+            };
             let sym = long_dist_symbol(dist);
             let dist_extra_bits = ((sym as u32 - 16) >> 1) + 1;
             let dist_cost = base_cost + dist_extra_bits as f32 + model.dist_cost(sym);
@@ -1297,25 +1446,6 @@ fn update_nodes(
                 len += 1;
             }
             work[2] += (len - len_start) as u64;
-            // Whole-match jump: when the finder saw past the DP cap,
-            // relax the FULL copy as a single command — the reference
-            // takes monster matches whole (up to 122,894 B on bin1)
-            // where the capped sweep re-pays the distance code every
-            // 1,951 bytes. One extra relaxation per candidate: the
-            // sweep length (the #388/#408 hang class) is untouched,
-            // and copy code 23's 24-bit extra prices the jump exactly.
-            let full_len = (mlen as usize).min(max_len);
-            if full_len > max_match_len {
-                work[2] += 1;
-                let copycode = get_copy_length_code(full_len);
-                let cmdcode = combine_length_codes(inscode, copycode, false);
-                let cost =
-                    dist_cost + copy_extra(usize::from(copycode)) as f32 + model.cmd_cost(cmdcode);
-                if cost < nodes[pos + full_len].cost() {
-                    update_node(nodes, pos, start, full_len, full_len, dist, 0, cost);
-                    result = result.max(full_len);
-                }
-            }
         }
 
         // Static-dictionary candidates: the whole transform family
@@ -1328,8 +1458,8 @@ fn update_nodes(
         // never pushes the dictionary distance (rep relaxation
         // must not treat it as an in-window copy source — the
         // PR #465 root cause).
-        let dstart = dict_off[pos] as usize;
-        let dend = dict_off[pos + 1] as usize;
+        let dstart = dict_off[base + pos] as usize;
+        let dend = dict_off[base + pos + 1] as usize;
         for &(d, tl, wl) in &dict_flat[dstart..dend] {
             let tl_us = tl as usize;
             let wl_us = wl as usize;
@@ -1371,10 +1501,22 @@ fn update_node(
     next.set_cost(cost);
 }
 
-/// Trace the shortest path back into commands.
-fn shortest_path_commands(data: &[u8], nodes: &mut [Node]) -> Vec<Command> {
-    let n = data.len();
-    let mut index = n;
+/// Trace the shortest path back into commands and apply upstream
+/// `BrotliZopfliCreateCommands` for one input block: carry the previous
+/// block's trailing literals (`last_insert_len`) into the first
+/// command's insert, update the persistent distance cache for non-dict
+/// commands with a non-zero distance code, and hold the block's
+/// uncovered literal tail in `last_insert_len` (not emitted as a
+/// command yet). `nodes` is indexed block-locally (0..=block_len).
+fn create_commands_block(
+    block_len: usize,
+    base: usize,
+    mlen_offset: usize,
+    nodes: &mut [Node],
+    dist_cache: &mut [i32; 4],
+    last_insert_len: &mut usize,
+) -> Vec<Command> {
+    let mut index = block_len;
     while index > 0 && nodes[index].insert_len() == 0 && nodes[index].copy_len() == 1 {
         index -= 1;
     }
@@ -1387,53 +1529,119 @@ fn shortest_path_commands(data: &[u8], nodes: &mut [Node]) -> Vec<Command> {
     let mut commands = Vec::new();
     let mut pos = 0usize;
     let mut offset = nodes[0].next_off();
+    let mut first = true;
     while offset != u32::MAX {
-        let next = &nodes[pos + offset as usize];
-        let copy_len = next.copy_len();
-        let insert_len = next.insert_len();
-        let len_code = next.len_code();
+        let ni = pos + offset as usize;
+        let copy_len = nodes[ni].copy_len();
+        let insert_len = nodes[ni].insert_len();
+        let len_code = nodes[ni].len_code();
+        let distance = nodes[ni].distance;
+        let sc = nodes[ni].short_code();
         pos += insert_len;
-        let distance = next.distance;
+        let mut out_insert = insert_len;
+        if first {
+            out_insert += *last_insert_len;
+            *last_insert_len = 0;
+            first = false;
+        }
+        let dictionary_start = (mlen_offset + base + pos)
+            .min(crate::from_spec_encoder::MAX_BACKWARD_DISTANCE as usize);
+        let is_dict = (distance as usize) > dictionary_start;
+        let dist_code_val: u32 = if (1..=16).contains(&sc) {
+            sc - 1
+        } else {
+            distance + 15
+        };
         // Dict when the wire copy code (word length) differs from the
         // advance (transformed length) — omit transforms shorten
         // (wl > tl), affix transforms lengthen (wl < tl).
-        let is_dict = len_code != copy_len;
+        let is_transformed_dict = len_code != copy_len;
+        let stored_copy = if is_transformed_dict {
+            len_code as u32
+        } else {
+            copy_len as u32
+        };
+        let hint: i16 = if (1..=16).contains(&sc) {
+            (sc - 1) as i16
+        } else {
+            16
+        };
         commands.push(Command {
-            insert_len: insert_len as u32,
-            // Our Command shape stores the WORD length for dict refs
-            // (copy_len on the wire) and matchlen otherwise.
-            copy_len: if is_dict {
-                len_code as u32
-            } else {
-                copy_len as u32
-            },
+            insert_len: out_insert as u32,
+            copy_len: stored_copy,
             distance,
+            dist_code: hint,
         });
+        if !is_dict && dist_code_val > 0 {
+            dist_cache[3] = dist_cache[2];
+            dist_cache[2] = dist_cache[1];
+            dist_cache[1] = dist_cache[0];
+            dist_cache[0] = distance as i32;
+        }
         pos += copy_len;
-        offset = next.next_off();
+        offset = nodes[ni].next_off();
+    }
+    if pos < block_len {
+        *last_insert_len += block_len - pos;
     }
     if std::env::var("BROTLI_HQ_CMDDUMP").is_ok() {
-        let mut pp = 0usize;
-        eprintln!("HQ commands:");
+        let mut pp = base;
+        eprintln!("HQ commands base={base} len={block_len}:");
         for c in &commands {
-            eprintln!("HQ {pp} {} {} {}", c.insert_len, c.copy_len, c.distance);
+            eprintln!(
+                "HQ {pp} {} {} {} {}",
+                c.insert_len, c.copy_len, c.distance, c.dist_code
+            );
             pp += c.insert_len as usize + c.copy_len as usize;
         }
-    }
-    // The reference folds an uncovered literal tail into
-    // last_insert_len (consumed by the next block); our pipeline
-    // expects an explicit trailing-insert command.
-    if pos < data.len() {
-        commands.push(Command {
-            insert_len: (data.len() - pos) as u32,
-            copy_len: 0,
-            distance: 0,
-        });
+        eprintln!("HQ last_insert={last_insert_len}");
     }
     commands
 }
 
-/// Port of `BrotliCreateHqZopfliBackwardReferences` (quality 11):
+/// Upstream `ExtendLastCommand`: when the previous block ended exactly
+/// at a copy (no trailing literals), extend that copy into the next
+/// block when its distance is a short code or the last distance. The
+/// consumed bytes shrink the current block (advanced start, shorter
+/// remaining length).
+fn extend_last_command(
+    input: &[u8],
+    block_start: &mut usize,
+    block_len: &mut usize,
+    commands: &mut [Command],
+    dist_cache: &[i32; 4],
+) {
+    let Some(last) = commands.last_mut() else {
+        return;
+    };
+    if last.copy_len == 0 {
+        return;
+    }
+    let last_copy_len = last.copy_len as usize;
+    let last_processed_pos = block_start.saturating_sub(last_copy_len);
+    let max_backward_distance = crate::from_spec_encoder::MAX_BACKWARD_DISTANCE as usize;
+    let max_distance = last_processed_pos.min(max_backward_distance);
+    if dist_cache[0] <= 0 {
+        return;
+    }
+    let cmd_dist = dist_cache[0] as usize;
+    let is_short = (0..=15).contains(&last.dist_code);
+    let explicit_eq = last.dist_code == 16 && last.distance as usize == cmd_dist;
+    if !(is_short || explicit_eq) {
+        return;
+    }
+    if cmd_dist <= max_distance {
+        let mut pos = *block_start;
+        while *block_len != 0 && input[pos] == input[pos - cmd_dist] {
+            last.copy_len += 1;
+            *block_len -= 1;
+            pos += 1;
+        }
+        *block_start = pos;
+    }
+}
+
+/// Port of `BrotliCreateHqZopfliBackwardReferences` (quality 11):/// Port of `BrotliCreateHqZopfliBackwardReferences` (quality 11):
 /// collect matches once (with long-copy skip), then two DP passes —
 /// pass 0 with sliding-window literal costs, pass 1 with histogram
 /// costs from pass 0's commands.
@@ -1532,23 +1740,8 @@ pub(crate) fn parse_hq_with(
     for i in 0..n {
         offsets[i + 1] = offsets[i] + num_matches[i];
     }
-    // Static-dictionary candidates for the DP: upstream
-    // FindAllMatchesH10 probes the dictionary at every position
-    // (minlen = max(4, best_len+1)) and feeds the whole transform
-    // family through the same relaxation as LZ matches. Faithful port
-    // via find_all_static_dictionary_matches (the old task-18 variant
-    // was scope-limited to tl==wl single words and env-gated OFF —
-    // numbers in the dict-candidates record). q11 only: q10's btopt contest
-    // candidate keeps its own dict_at path.
-    // BROTLI_HQ_DICT=1 enables the full dictionary candidate set.
-    // Default OFF: the parse is sound (identity + omit-transform
-    // candidates round-trip byte-exact) but AFFIX (lengthening)
-    // candidates expose a latent emission bug — the first Huffman
-    // table's wire bits desync writer-vs-reader (tree LENGTHS match;
-    // bit positions after the table differ; the "space break"
-    // mirroring in write_huffman_table is the suspect). Trail in
-    // the rfc.txt q11 record (git history). Measured when enabled: hq 64,197 -> 55,835
-    // bits on rfc.txt (7,205 -> ~6,980 B shipped).
+    // Static-dictionary candidates for the DP (upstream FindAllMatchesH10
+    // probes the dictionary at every position; minlen = max(4, best_len+1)).
     let (dict_flat, dict_off) = if quality >= 11
         && (dict_enabled || crate::from_spec_encoder::env_flag!("BROTLI_HQ_DICT"))
     {
@@ -1557,7 +1750,15 @@ pub(crate) fn parse_hq_with(
         (Vec::new(), vec![0u32; n + 1])
     };
 
-    let starting_cache: [i32; 4] = [4, 11, 15, 16];
+    // Upstream `BrotliCreateHqZopfliBackwardReferences` is called once
+    // per lgblock-sized input block: the DP nodes, cost models and
+    // match caps are block-local, while `dist_cache` and
+    // `last_insert_len` persist across blocks (and ExtendLastCommand
+    // may pull the head of the next block into the previous command).
+    let mut commands: Vec<Command> = Vec::new();
+    let mut dist_cache: [i32; 4] = [4, 11, 15, 16];
+    let mut last_insert_len: usize = 0;
+    let max_block = n.min(HQ_INPUT_BLOCK) + 1;
     let mut nodes = vec![
         Node {
             length: 1,
@@ -1565,92 +1766,142 @@ pub(crate) fn parse_hq_with(
             dcode_insert: 0,
             u: 0,
         };
-        n + 1
+        max_block
     ];
-    let mut prev_commands: Vec<Command> = Vec::new();
-    for pass in 0..num_passes {
-        let model = if pass == 0 {
-            CostModel::from_literal_costs(input)
-        } else {
-            CostModel::from_commands(input, &prev_commands, 0)
-        };
-        init_nodes(&mut nodes);
-        nodes[0].length = 0;
-        nodes[0].set_cost(0.0);
-        let mut queue = StartPosQueue::new();
-        let mut i = 0usize;
-        // Hoisted once: the raw form read + parsed the env PER
-        // POSITION (part of the sqlite-q11 getenv storm).
-        static HQ_AT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-        let hq_at = *HQ_AT.get_or_init(|| {
-            std::env::var("BROTLI_HQ_AT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        });
-        let mut work = [0u64; 3];
-        while i + 3 < n {
-            let mstart = offsets[i] as usize;
-            let mend = mstart + num_matches[i] as usize;
-            if hq_at == Some(i) {
-                eprintln!("HQAT pos={i} matches={:?}", &matches[mstart..mend]);
-            }
-            let skip = update_nodes(
-                i,
+    static HQ_AT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let hq_at = *HQ_AT.get_or_init(|| {
+        std::env::var("BROTLI_HQ_AT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    });
+    let mut block_start = 0usize;
+    while block_start < n {
+        let mut bstart = block_start;
+        let mut block_len = (n - bstart).min(HQ_INPUT_BLOCK);
+        if !commands.is_empty() && last_insert_len == 0 {
+            extend_last_command(
                 input,
-                &mut nodes,
-                &mut queue,
-                &model,
-                num_matches[i],
-                &matches[mstart..mend],
-                &dict_flat,
-                &dict_off,
-                &starting_cache,
-                max_candidates,
-                max_zopfli_len,
-                &mut work,
+                &mut bstart,
+                &mut block_len,
+                &mut commands,
+                &dist_cache,
             );
-            let mut skip = if skip < LONG_COPY_QUICK_STEP { 0 } else { skip };
-            if num_matches[i] == 1 {
-                let mlen = matches[mstart].1 as usize;
-                if mlen > max_zopfli_len {
-                    skip = skip.max(mlen);
+        }
+        if block_len == 0 {
+            block_start = bstart;
+            continue;
+        }
+        let orig_cache = dist_cache;
+        let orig_last_insert_len = last_insert_len;
+        let mut block_commands: Vec<Command> = Vec::new();
+        let pos_base = mlen_offset + bstart;
+        for pass in 0..num_passes {
+            let model = if pass == 0 {
+                CostModel::from_literal_costs(&input[bstart..bstart + block_len])
+            } else {
+                CostModel::from_commands(
+                    &input[bstart..bstart + block_len],
+                    input,
+                    bstart - orig_last_insert_len,
+                    &block_commands,
+                    mlen_offset,
+                )
+            };
+            dist_cache = orig_cache;
+            last_insert_len = orig_last_insert_len;
+            let starting_cache = dist_cache;
+            init_nodes(&mut nodes[..block_len + 1]);
+            nodes[0].length = 0;
+            nodes[0].set_cost(0.0);
+            let mut queue = StartPosQueue::new();
+            let mut i = 0usize;
+            let mut work = [0u64; 3];
+            while i + 3 < block_len {
+                let mi = bstart + i;
+                let mstart = offsets[mi] as usize;
+                let mend = mstart + num_matches[mi] as usize;
+                if hq_at == Some(mi) {
+                    eprintln!("HQAT pos={mi} matches={:?}", &matches[mstart..mend]);
                 }
-            }
-            if skip > 1 {
-                skip -= 1;
-                while skip > 0 {
-                    i += 1;
-                    if i + 3 >= n {
-                        break;
+                let skip = update_nodes(
+                    bstart,
+                    pos_base,
+                    i,
+                    block_len,
+                    input,
+                    &mut nodes,
+                    &mut queue,
+                    &model,
+                    num_matches[mi],
+                    &matches[mstart..mend],
+                    &dict_flat,
+                    &dict_off,
+                    &starting_cache,
+                    max_candidates,
+                    max_zopfli_len,
+                    &mut work,
+                );
+                let mut skip = if skip < LONG_COPY_QUICK_STEP { 0 } else { skip };
+                if num_matches[mi] == 1 {
+                    let mlen = matches[mstart].1 as usize;
+                    if mlen > max_zopfli_len {
+                        skip = skip.max(mlen);
                     }
-                    // EvaluateNode only (positions inside a long copy).
-                    let node_cost = nodes[i].cost();
-                    let sc = compute_distance_shortcut(i, &nodes, 0);
-                    nodes[i].set_shortcut(sc);
-                    if node_cost <= model.lit_costs(0, i) {
-                        queue.push(PosData {
-                            pos: i,
-                            distance_cache: compute_distance_cache(i, &starting_cache, &nodes, 0),
-                            costdiff: node_cost - model.lit_costs(0, i),
-                            cost: node_cost,
-                        });
-                    }
+                }
+                if skip > 1 {
                     skip -= 1;
+                    while skip > 0 {
+                        i += 1;
+                        if i + 3 >= block_len {
+                            break;
+                        }
+                        // EvaluateNode only (positions inside a long copy).
+                        let node_cost = nodes[i].cost();
+                        let sc = compute_distance_shortcut(i, pos_base, &nodes, 0);
+                        nodes[i].set_shortcut(sc);
+                        if node_cost <= model.lit_costs(0, i) {
+                            queue.push(PosData {
+                                pos: i,
+                                distance_cache: compute_distance_cache(i, &starting_cache, &nodes),
+                                costdiff: node_cost - model.lit_costs(0, i),
+                                cost: node_cost,
+                            });
+                        }
+                        skip -= 1;
+                    }
+                }
+                i += 1;
+            }
+            // Flush batched DP work counts once per pass.
+            for (site, &units) in work.iter().enumerate() {
+                if units > 0 {
+                    crate::encoder::work_meter::add(site, units);
                 }
             }
-            i += 1;
+            block_commands = create_commands_block(
+                block_len,
+                bstart,
+                mlen_offset,
+                &mut nodes[..block_len + 1],
+                &mut dist_cache,
+                &mut last_insert_len,
+            );
         }
-        // Flush batched DP work counts once per pass (the meter sites
-        // are per-iteration loop counts; a thread-local access inside
-        // the sweep loops showed up in profiles).
-        for (site, &units) in work.iter().enumerate() {
-            if units > 0 {
-                crate::encoder::work_meter::add(site, units);
-            }
-        }
-        prev_commands = shortest_path_commands(input, &mut nodes);
+        commands.extend(block_commands);
+        block_start = bstart + block_len;
     }
-    prev_commands
+    // Upstream emits the carried trailing literals via InitInsertCommand
+    // when the metablock is flushed.
+    if last_insert_len > 0 {
+        commands.push(Command {
+            insert_len: last_insert_len as u32,
+            copy_len: 0,
+            distance: 0,
+            dist_code: -1,
+        });
+    }
+    let _ = max_block;
+    commands
 }
 
 #[cfg(test)]

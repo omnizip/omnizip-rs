@@ -957,6 +957,124 @@ impl<'a> BinaryTreeMatchFinder<'a> {
         }
     }
 
+    /// Reference H10 `StoreAndFindMatches` (hash_to_binary_tree_inc.h)
+    /// with the upstream `should_reroot_tree` gate: when
+    /// `max_length < MAX_TREE_COMP_LENGTH` (the tail of an input block)
+    /// the bucket and forest are searched but left unmodified. Matches
+    /// are pushed while `len > *best_len` (the caller's running best
+    /// across the short-match scan) and update it; with `out` absent
+    /// (`Store`) neither is touched, exactly like upstream's
+    /// `matches == NULL` call.
+    pub fn store_and_find_h10(
+        &mut self,
+        pos: usize,
+        max_length: usize,
+        max_backward: usize,
+        best_len: &mut usize,
+        out: Option<&mut Vec<Lz77Match>>,
+    ) {
+        let n = self.data.len();
+        if pos + 4 > n {
+            return;
+        }
+        let max_comp_len = max_length.min(TREE_MAX_COMP_LEN);
+        let should_reroot = max_length >= TREE_MAX_COMP_LEN;
+        let key = self.hash_at(pos);
+        let mut prev_ix = self.buckets[key] as usize;
+        let mut out = out;
+        if should_reroot {
+            self.buckets[key] = pos as u32;
+        }
+        let mut node_left = pos * 2;
+        let mut node_right = pos * 2 + 1;
+        let mut best_len_left = 0usize;
+        let mut best_len_right = 0usize;
+        let mut depth = TREE_DEPTH;
+        loop {
+            let backward = pos.wrapping_sub(prev_ix);
+            if prev_ix == self.invalid as usize
+                || backward == 0
+                || backward > max_backward
+                || depth == 0
+            {
+                if should_reroot {
+                    self.forest[node_left] = self.invalid;
+                    self.forest[node_right] = self.invalid;
+                }
+                break;
+            }
+            let cur_len = best_len_left.min(best_len_right);
+            let len = cur_len
+                + self.match_len_from(pos + cur_len, prev_ix + cur_len, max_length - cur_len);
+            if len > *best_len {
+                if let Some(o) = out.as_deref_mut() {
+                    *best_len = len;
+                    o.push(Lz77Match {
+                        distance: backward as u32,
+                        length: len as u32,
+                    });
+                }
+            }
+            if len >= max_comp_len {
+                if should_reroot {
+                    self.forest[node_left] = self.forest[prev_ix * 2];
+                    self.forest[node_right] = self.forest[prev_ix * 2 + 1];
+                }
+                break;
+            }
+            if self.data[pos + len] > self.data[prev_ix + len] {
+                best_len_left = len;
+                if should_reroot {
+                    self.forest[node_left] = prev_ix as u32;
+                }
+                node_left = prev_ix * 2 + 1;
+                prev_ix = self.forest[node_left] as usize;
+            } else {
+                best_len_right = len;
+                if should_reroot {
+                    self.forest[node_right] = prev_ix as u32;
+                }
+                node_right = prev_ix * 2;
+                prev_ix = self.forest[node_right] as usize;
+            }
+            depth -= 1;
+        }
+    }
+
+    /// Upstream H10 `Store`: one tree insertion with the compare capped
+    /// at `MAX_TREE_COMP_LENGTH` and the reference window limit.
+    pub fn store_h10(&mut self, pos: usize, max_backward: usize) {
+        let mut best = 0usize;
+        self.store_and_find_h10(pos, TREE_MAX_COMP_LEN, max_backward, &mut best, None);
+    }
+
+    /// Upstream H10 `StoreRange` (hash_to_binary_tree_inc.h): dense
+    /// stores for the last 63 positions, an 8-byte stride over the
+    /// stretch before that when large, and nothing for the first bytes
+    /// of a very long copy. The reference's long-copy skip uses this
+    /// sampling; storing every position instead re-roots the trees and
+    /// changes which matches later positions see.
+    pub fn store_range_h10(&mut self, ix_start: usize, ix_end: usize, max_backward: usize) {
+        if ix_start >= ix_end {
+            return;
+        }
+        let mut i = ix_start;
+        let mut j = ix_start;
+        if ix_start + 63 <= ix_end {
+            i = ix_end - 63;
+        }
+        if ix_start + 512 <= i {
+            while j < i {
+                self.store_h10(j, max_backward);
+                j += 8;
+            }
+        }
+        while i < ix_end {
+            self.store_h10(i, max_backward);
+            i += 1;
+        }
+    }
+
     /// Longest match at `pos`.
     #[must_use]
     pub fn find_match(&mut self, pos: usize) -> Option<Lz77Match> {
