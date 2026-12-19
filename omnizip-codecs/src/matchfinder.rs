@@ -1974,38 +1974,6 @@ impl<'a> Bt4MatchFinder<'a> {
         )
     }
 
-    #[inline]
-    fn match_len(&self, a: usize, b: usize, start: u32, limit: u32) -> u32 {
-        let d = self.data;
-        let mut len = start as usize;
-        let limit = limit as usize;
-        // 16-byte chunks first — two loads per iteration like the
-        // reference's word-wide memcmplen (u64 stepping costs twice
-        // the loads and dominated the skip path in profiles).
-        while len + 16 <= limit {
-            let wa = u128::from_le_bytes(d[len + a..len + a + 16].try_into().expect("16"));
-            let wb = u128::from_le_bytes(d[len + b..len + b + 16].try_into().expect("16"));
-            if wa == wb {
-                len += 16;
-            } else {
-                return (len + (wa ^ wb).trailing_zeros() as usize / 8) as u32;
-            }
-        }
-        while len + 8 <= limit {
-            let wa = u64::from_le_bytes(d[len + a..len + a + 8].try_into().expect("8"));
-            let wb = u64::from_le_bytes(d[len + b..len + b + 8].try_into().expect("8"));
-            if wa == wb {
-                len += 8;
-            } else {
-                return (len + (wa ^ wb).trailing_zeros() as usize / 8) as u32;
-            }
-        }
-        while len < limit && d[a + len] == d[b + len] {
-            len += 1;
-        }
-        len as u32
-    }
-
     /// Port of `lzma_mf_bt4_find`: insert `pos` and walk its tree,
     /// appending the improving-length ladder as `(length, dist0)`
     /// pairs. Returns the longest length.
@@ -2047,7 +2015,14 @@ impl<'a> Bt4MatchFinder<'a> {
             delta2 = delta3;
         }
         if let Some(last) = out.last_mut() {
-            len_best = self.match_len(pos, pos - delta2 as usize, len_best, len_limit);
+            let limit = len_limit as usize;
+            let back = pos - delta2 as usize;
+            len_best = Self::match_len_windows(
+                &self.data[back..back + limit],
+                &self.data[pos..pos + limit],
+                len_best,
+                len_limit,
+            );
             last.0 = len_best;
             if len_best == len_limit {
                 self.tree_walk(pos, cur_match, len_limit, len_best, None);
@@ -2090,6 +2065,9 @@ impl<'a> Bt4MatchFinder<'a> {
         let mut cur_match = cur_match_in;
         let mut depth_left = self.depth;
         let empty = BT4_EMPTY;
+        let limit = len_limit as usize;
+        let data = self.data;
+        let cur = &data[pos..pos + limit];
 
         loop {
             let delta = (pos as u32).wrapping_sub(cur_match);
@@ -2102,29 +2080,93 @@ impl<'a> Bt4MatchFinder<'a> {
 
             let pair = (((cyclic_pos.wrapping_sub(delta)) & self.cyclic_mask) << 1) as usize;
             let pb = pos - delta as usize;
-            let mut len = len0.min(len1);
+            let back = &data[pb..pb + limit];
+            let mut len = len0.min(len1) as usize;
 
-            if len < len_limit && self.data[pb + len as usize] == self.data[pos + len as usize] {
-                len = self.match_len(pb, pos, len + 1, len_limit);
-                if len == len_limit {
-                    self.son[ptr1] = self.son[pair];
-                    self.son[ptr0] = self.son[pair + 1];
-                    return;
-                }
-            }
+            if len < limit {
+                let go_right = if len + 8 <= limit {
+                    let wa = u64::from_le_bytes(back[len..len + 8].try_into().expect("8"));
+                    let wb = u64::from_le_bytes(cur[len..len + 8].try_into().expect("8"));
+                    let x = wa ^ wb;
+                    if x == 0 {
+                        len = Self::match_len_windows(back, cur, (len + 8) as u32, len_limit)
+                            as usize;
+                        if len == limit {
+                            self.son[ptr1] = self.son[pair];
+                            self.son[ptr0] = self.son[pair + 1];
+                            return;
+                        }
+                        if len >= limit {
+                            // `len == limit` handled above; this guard
+                            // only keeps the invariant explicit.
+                            self.son[ptr0] = cur_match;
+                            ptr0 = pair;
+                            cur_match = self.son[ptr0];
+                            len0 = len as u32;
+                            continue;
+                        }
+                        back[len] < cur[len]
+                    } else {
+                        len += (x.trailing_zeros() as usize) >> 3;
+                        back[len] < cur[len]
+                    }
+                } else if back[len] == cur[len] {
+                    len = Self::match_len_windows(back, cur, (len + 1) as u32, len_limit) as usize;
+                    if len == limit {
+                        self.son[ptr1] = self.son[pair];
+                        self.son[ptr0] = self.son[pair + 1];
+                        return;
+                    }
+                    len < limit && back[len] < cur[len]
+                } else {
+                    back[len] < cur[len]
+                };
 
-            if len < len_limit && self.data[pb + len as usize] < self.data[pos + len as usize] {
-                self.son[ptr1] = cur_match;
-                ptr1 = pair + 1;
-                cur_match = self.son[ptr1];
-                len1 = len;
+                let write_idx = if go_right { ptr1 } else { ptr0 };
+                self.son[write_idx] = cur_match;
+                let next_idx = pair + usize::from(go_right);
+                cur_match = self.son[next_idx];
+                ptr1 = if go_right { next_idx } else { ptr1 };
+                ptr0 = if go_right { ptr0 } else { next_idx };
+                len1 = if go_right { len as u32 } else { len1 };
+                len0 = if go_right { len0 } else { len as u32 };
             } else {
                 self.son[ptr0] = cur_match;
                 ptr0 = pair;
                 cur_match = self.son[ptr0];
-                len0 = len;
+                len0 = len as u32;
             }
         }
+    }
+
+    /// Word-at-a-time match length over two pre-sliced windows of at
+    /// least `limit` bytes (the BT4 walk's hot extension helper).
+    #[inline(always)]
+    fn match_len_windows(a: &[u8], b: &[u8], start: u32, limit: u32) -> u32 {
+        let mut len = start as usize;
+        let limit = limit as usize;
+        while len + 16 <= limit {
+            let wa = u128::from_le_bytes(a[len..len + 16].try_into().expect("16"));
+            let wb = u128::from_le_bytes(b[len..len + 16].try_into().expect("16"));
+            let x = wa ^ wb;
+            if x != 0 {
+                return (len + ((x.trailing_zeros() as usize) >> 3)) as u32;
+            }
+            len += 16;
+        }
+        while len + 8 <= limit {
+            let wa = u64::from_le_bytes(a[len..len + 8].try_into().expect("8"));
+            let wb = u64::from_le_bytes(b[len..len + 8].try_into().expect("8"));
+            let x = wa ^ wb;
+            if x != 0 {
+                return (len + ((x.trailing_zeros() as usize) >> 3)) as u32;
+            }
+            len += 8;
+        }
+        while len < limit && a[len] == b[len] {
+            len += 1;
+        }
+        len as u32
     }
 
     /// Shared body of `bt_find_func` / `bt_skip_func`. `out` None =
@@ -2146,6 +2188,14 @@ impl<'a> Bt4MatchFinder<'a> {
         let mut len_best = len_best_in;
         let mut depth_left = self.depth;
         let empty = BT4_EMPTY;
+        let limit = len_limit as usize;
+        let data = self.data;
+        // Both windows have `limit` bytes: `pos + limit <= data.len()`
+        // by construction (`limit = nice_len.min(avail)`) and
+        // `pb < pos` so `pb + limit < pos + limit`. Slicing once per
+        // side lets the bounds checks below fold into the slice
+        // lengths instead of firing on every byte load.
+        let cur = &data[pos..pos + limit];
 
         loop {
             let delta = (pos as u32).wrapping_sub(cur_match);
@@ -2159,40 +2209,96 @@ impl<'a> Bt4MatchFinder<'a> {
             let pair_base = ((cyclic_pos.wrapping_sub(delta)) & self.cyclic_mask) << 1;
             let pair = pair_base as usize;
             let pb = pos - delta as usize;
-            let mut len = len0.min(len1);
+            let back = &data[pb..pb + limit];
+            let mut len = len0.min(len1) as usize;
 
             // The C reads pb[len]/cur[len] one past len_limit into the
             // dictionary buffer's slack; at len == len_limit the walk
             // cannot extend or record anything (len_best >= len_limit
             // already holds there), so the comparison is only needed
             // while len < len_limit.
-            if len < len_limit && self.data[pb + len as usize] == self.data[pos + len as usize] {
-                len = self.match_len(pb, pos, len + 1, len_limit);
-                if len_best < len {
-                    len_best = len;
-                    if let Some(o) = out.as_deref_mut() {
-                        o.push((len, delta - 1));
+            if len < limit {
+                let go_right = if len + 8 <= limit {
+                    // One 8-byte compare resolves both "how much longer
+                    // is the match" and "which way does the tree go" in
+                    // the common case, avoiding a call when the prefix
+                    // extension is shorter than eight bytes.
+                    let wa = u64::from_le_bytes(back[len..len + 8].try_into().expect("8"));
+                    let wb = u64::from_le_bytes(cur[len..len + 8].try_into().expect("8"));
+                    let x = wa ^ wb;
+                    if x == 0 {
+                        len = Self::match_len_windows(back, cur, (len + 8) as u32, len_limit)
+                            as usize;
+                        if len_best < len as u32 {
+                            len_best = len as u32;
+                            if let Some(o) = out.as_deref_mut() {
+                                o.push((len as u32, delta - 1));
+                            }
+                            if len == limit {
+                                let p1 = self.son[pair];
+                                let p0 = self.son[pair + 1];
+                                self.son[ptr1] = p1;
+                                self.son[ptr0] = p0;
+                                return;
+                            }
+                        }
+                        if len >= limit {
+                            // Matches the byte-wise path's failed
+                            // `len < len_limit` guard: left branch.
+                            self.son[ptr0] = cur_match;
+                            ptr0 = pair;
+                            cur_match = self.son[ptr0];
+                            len0 = len as u32;
+                            continue;
+                        }
+                        back[len] < cur[len]
+                    } else {
+                        len += (x.trailing_zeros() as usize) >> 3;
+                        if len_best < len as u32 {
+                            len_best = len as u32;
+                            if let Some(o) = out.as_deref_mut() {
+                                o.push((len as u32, delta - 1));
+                            }
+                        }
+                        back[len] < cur[len]
                     }
-                    if len == len_limit {
-                        let p1 = self.son[pair];
-                        let p0 = self.son[pair + 1];
-                        self.son[ptr1] = p1;
-                        self.son[ptr0] = p0;
-                        return;
+                } else if back[len] == cur[len] {
+                    len = Self::match_len_windows(back, cur, (len + 1) as u32, len_limit) as usize;
+                    if len_best < len as u32 {
+                        len_best = len as u32;
+                        if let Some(o) = out.as_deref_mut() {
+                            o.push((len as u32, delta - 1));
+                        }
+                        if len == limit {
+                            let p1 = self.son[pair];
+                            let p0 = self.son[pair + 1];
+                            self.son[ptr1] = p1;
+                            self.son[ptr0] = p0;
+                            return;
+                        }
                     }
-                }
-            }
+                    len < limit && back[len] < cur[len]
+                } else {
+                    back[len] < cur[len]
+                };
 
-            if len < len_limit && self.data[pb + len as usize] < self.data[pos + len as usize] {
-                self.son[ptr1] = cur_match;
-                ptr1 = pair + 1;
-                cur_match = self.son[ptr1];
-                len1 = len;
+                // Branchless direction update: the lexicographic
+                // direction is ~50/50 on text, so a conditional branch
+                // mispredicts constantly. Select the target slot and
+                // counters with csel-friendly expressions instead.
+                let write_idx = if go_right { ptr1 } else { ptr0 };
+                self.son[write_idx] = cur_match;
+                let next_idx = pair + usize::from(go_right);
+                cur_match = self.son[next_idx];
+                ptr1 = if go_right { next_idx } else { ptr1 };
+                ptr0 = if go_right { ptr0 } else { next_idx };
+                len1 = if go_right { len as u32 } else { len1 };
+                len0 = if go_right { len0 } else { len as u32 };
             } else {
                 self.son[ptr0] = cur_match;
                 ptr0 = pair;
                 cur_match = self.son[ptr0];
-                len0 = len;
+                len0 = len as u32;
             }
         }
     }

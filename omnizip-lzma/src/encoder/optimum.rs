@@ -91,7 +91,7 @@ pub struct OptimumState {
     dict_size: u32,
     matches: Vec<MatchC>,
     longest_match_length: u32,
-    opts: Vec<Optimal>,
+    opts: Box<[Optimal; OPTS]>,
     opts_end_index: usize,
     opts_current_index: usize,
     dist_slot_prices: Box<[[u32; DIST_SLOTS]; 4]>,
@@ -107,20 +107,33 @@ pub struct OptimumState {
 /// `lzma_memcmplen` — count matching bytes between `a` and `b`,
 /// starting at `start` and capped at `limit` (both absolute indices).
 fn memcmplen(data: &[u8], a: usize, b: usize, start: u32, limit: u32) -> u32 {
-    let mut len = start;
-    // Compare 8 bytes at a time while both sides stay in bounds and
-    // word-aligned stepping is possible (semantics identical to the
-    // byte loop; word-at-a-time is how the C reference gets its speed).
-    while len + 8 <= limit
-        && data[a + len as usize..a + len as usize + 8]
-            == data[b + len as usize..b + len as usize + 8]
-    {
+    let mut len = start as usize;
+    let limit = limit as usize;
+    // Word-at-a-time, resolving the first differing bit with
+    // `trailing_zeros` instead of a byte loop (the C reference's
+    // `lzma_memcmplen` trick).
+    while len + 16 <= limit {
+        let wa = u128::from_le_bytes(data[a + len..a + len + 16].try_into().expect("16"));
+        let wb = u128::from_le_bytes(data[b + len..b + len + 16].try_into().expect("16"));
+        let x = wa ^ wb;
+        if x != 0 {
+            return (len + ((x.trailing_zeros() as usize) >> 3)) as u32;
+        }
+        len += 16;
+    }
+    while len + 8 <= limit {
+        let wa = u64::from_le_bytes(data[a + len..a + len + 8].try_into().expect("8"));
+        let wb = u64::from_le_bytes(data[b + len..b + len + 8].try_into().expect("8"));
+        let x = wa ^ wb;
+        if x != 0 {
+            return (len + ((x.trailing_zeros() as usize) >> 3)) as u32;
+        }
         len += 8;
     }
-    while len < limit && data[a + len as usize] == data[b + len as usize] {
+    while len < limit && data[a + len] == data[b + len] {
         len += 1;
     }
-    len
+    len as u32
 }
 
 fn not_equal_16(data: &[u8], a: usize, b: usize) -> bool {
@@ -139,7 +152,7 @@ impl OptimumState {
             dict_size,
             matches: Vec::with_capacity(MATCH_LEN_MAX as usize + 1),
             longest_match_length: 0,
-            opts: vec![Optimal::new(); OPTS],
+            opts: Box::new(std::array::from_fn(|_| Optimal::new())),
             opts_end_index: 0,
             opts_current_index: 0,
             dist_slot_prices: Box::new([[0; DIST_SLOTS]; 4]),
