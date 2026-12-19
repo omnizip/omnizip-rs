@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Reference-faithful q11 parsing across lgblock input blocks by @[object]
+
+### Other
+
 - Reference-faithful HQ DP, histogram RLE and distance search (q11) by @[object]
 
 ### Other
