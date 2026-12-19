@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Tighten row finder and entropy-encode hot paths ([#840](https://github.com/omnizip/omnizip-rs/pull/840)) by @[object]
+
+### Other
+
 - Row-based match finder for lazy levels 5-12 ([#840](https://github.com/omnizip/omnizip-rs/pull/840)) by @[object]
 - Slice-based sequence executor match copy ([#841](https://github.com/omnizip/omnizip-rs/pull/841)) by @[object]
 
