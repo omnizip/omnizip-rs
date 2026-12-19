@@ -8,14 +8,14 @@ repository.workspace = true
 description = "ZIP container (store/deflate/bzip2/zstd methods, ZIP64) on omnizip-archive-core"
 
 [dependencies]
-omnizip-archive-core = { path = "../omnizip-archive-core", version = "0.21.131" }
-omnizip-libdeflate = { path = "../omnizip-libdeflate", version = "0.21.131" }
-omnizip-bzip2 = { path = "../omnizip-bzip2", version = "0.21.131" }
-omnizip-zstd = { path = "../omnizip-zstd", version = "0.21.131" }
-omnizip-crypto = { path = "../omnizip-crypto", version = "0.21.131" }
-omnizip-codecs = { path = "../omnizip-codecs", version = "0.21.131" }
-omnizip-deflate64 = { path = "../omnizip-deflate64", version = "0.21.131" }
-omnizip-lzma = { path = "../omnizip-lzma", version = "0.21.131" }
+omnizip-archive-core = { path = "../omnizip-archive-core", version = "0.21.132" }
+omnizip-libdeflate = { path = "../omnizip-libdeflate", version = "0.21.132" }
+omnizip-bzip2 = { path = "../omnizip-bzip2", version = "0.21.132" }
+omnizip-zstd = { path = "../omnizip-zstd", version = "0.21.132" }
+omnizip-crypto = { path = "../omnizip-crypto", version = "0.21.132" }
+omnizip-codecs = { path = "../omnizip-codecs", version = "0.21.132" }
+omnizip-deflate64 = { path = "../omnizip-deflate64", version = "0.21.132" }
+omnizip-lzma = { path = "../omnizip-lzma", version = "0.21.132" }
 
 [lints]
 workspace = true
