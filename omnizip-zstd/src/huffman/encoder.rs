@@ -368,10 +368,12 @@ fn encode_literals_4streams_internal(
         &literals[(3 * segment_size).min(lit_size)..],
     ];
 
-    // Encode each segment. Each produces a single-stream bitstream.
+    // Encode each segment. Each produces a single-stream bitstream;
+    // the encode table is built once and shared across the segments.
+    let encode_table = table.build_encode_table();
     let mut streams = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for i in 0..4 {
-        streams[i] = encode_huffman_stream(table, segs[i]);
+        streams[i] = encode_huffman_stream_with_table(&encode_table, segs[i]);
     }
 
     let l1 = streams[0].len();
@@ -657,34 +659,73 @@ fn encode_weights_fse(weights: &[u8], max_symbol: usize) -> Result<Vec<u8>, Zstd
 /// literal. This avoids the O(N) per-call cost of
 /// `encode_symbol` (which used to rebuild the table on every
 /// literal — `O(N²)` for N literals).
+///
+/// The bit accumulator is kept in locals and flushed with a fixed
+/// 8-byte store into a pre-sized buffer (worst case
+/// `HUFFMAN_MAX_BITS` bits per literal), like the reference
+/// `HUF_compress1X_usingCTable` — the `BitCStream` form extended the
+/// Vec with a variable 0..8-byte slice per flush, which compiled to a
+/// `memmove` call and repeated capacity growth.
 fn encode_huffman_stream(table: &HuffmanTable, literals: &[u8]) -> Vec<u8> {
-    use crate::fse::encoder::BitCStream;
-
-    let mut out = Vec::new();
-    let mut bitc = BitCStream::new(&mut out);
-
-    // Pre-build the encode table once.
     let encode_table = table.build_encode_table();
+    encode_huffman_stream_with_table(&encode_table, literals)
+}
+
+/// [`encode_huffman_stream`] with a caller-built `(code, length)` table
+/// (the 4-stream encoder shares one table across its segments).
+fn encode_huffman_stream_with_table(encode_table: &[(u32, u8)], literals: &[u8]) -> Vec<u8> {
+    // The table always covers the full byte alphabet (the builder
+    // resizes to 256); stating it lets the compiler drop the
+    // per-literal bounds check (`b: u8` < 256).
+    assert!(
+        encode_table.len() >= 256,
+        "encode table must cover 256 symbols"
+    );
+    let max_bits = usize::from(crate::constants::HUFFMAN_MAX_BITS);
+    // Worst case: every literal takes `max_bits` bits, plus the end
+    // mark and the partial final byte; 16 bytes of slack keep the
+    // 8-byte flush store in bounds.
+    let cap = literals.len().saturating_mul(max_bits) / 8 + 16;
+    let mut out = vec![0u8; cap];
+    let mut pos = 0usize;
+    let mut container = 0u64;
+    let mut bit_pos = 0u32;
 
     // Process symbols in REVERSE order (last symbol first). The
     // CStream accumulates at the low end; the decoder reads from the
-    // high end, recovering codes MSB-first.
+    // high end, recovering codes MSB-first. An unused symbol has
+    // `(code, len) == (0, 0)`, which is a no-op here.
     for &b in literals.iter().rev() {
         let (code, len) = encode_table[usize::from(b)];
-        if len == 0 {
-            continue;
-        }
-        bitc.add_bits(u64::from(code), u32::from(len));
+        container |= u64::from(code) << bit_pos;
+        bit_pos += u32::from(len);
         // Codes are <= 11 bits; flush only when the accumulator could
-        // not take another code. flush() drains whole bytes and keeps
-        // the remainder, so the emitted byte sequence is identical to
+        // not take another code. The emitted bytes are identical to
         // per-symbol flushing.
-        if bitc.bit_pos() > 52 {
-            bitc.flush();
+        if bit_pos > 52 {
+            let nb = (bit_pos >> 3) as usize;
+            let bytes = container.to_le_bytes();
+            out[pos..pos + 8].copy_from_slice(&bytes);
+            pos += nb;
+            bit_pos &= 7;
+            container >>= nb * 8;
         }
     }
 
-    bitc.close();
+    // End mark then final flush (BitCStream::close).
+    container |= 1u64 << bit_pos;
+    bit_pos += 1;
+    let nb = (bit_pos >> 3) as usize;
+    let bytes = container.to_le_bytes();
+    out[pos..pos + 8].copy_from_slice(&bytes);
+    pos += nb;
+    bit_pos &= 7;
+    container >>= nb * 8;
+    if bit_pos > 0 {
+        out[pos] = container as u8;
+        pos += 1;
+    }
+    out.truncate(pos);
     out
 }
 

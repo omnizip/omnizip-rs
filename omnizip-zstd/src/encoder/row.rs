@@ -87,16 +87,17 @@ fn row_get_match_mask<const ROW_ENTRIES: usize>(tag_row: &[u8], tag: u8, head: u
         mask |= byte_mask << chunk_base;
         chunk_base += 8;
     }
-    if head == 0 {
-        mask
+    // Rotate right by `head` within the row's bit width so bit 0 is
+    // the head slot (slot 0 is the head byte, skipped by the caller).
+    // 32/64 entries narrow to a single `ror`; 16 entries duplicate the
+    // mask into both 16-bit halves and shift out the wrap in one
+    // `orr`/`lsr`/`and` (no 16-bit rotate instruction).
+    if ROW_ENTRIES == 16 {
+        u64::from(((mask | (mask << 16)) >> head) & 0xffff)
+    } else if ROW_ENTRIES == 32 {
+        u64::from((mask as u32).rotate_right(head))
     } else {
-        let n = row_entries as u32;
-        let full = if row_entries == 64 {
-            u64::MAX
-        } else {
-            (1u64 << n) - 1
-        };
-        (mask >> head) | ((mask << (n - head)) & full)
+        mask.rotate_right(head)
     }
 }
 
@@ -106,8 +107,8 @@ fn row_get_match_mask<const ROW_ENTRIES: usize>(tag_row: &[u8], tag: u8, head: u
 fn row_update_impl<const MLS: usize, const ROW_ENTRIES: usize>(
     src: &[u8],
     ms: &mut MatchState,
-    start: u32,
-    end: u32,
+    start: usize,
+    end: usize,
     row_hash_log: u32,
     table_mask: usize,
 ) {
@@ -115,9 +116,8 @@ fn row_update_impl<const MLS: usize, const ROW_ENTRIES: usize>(
     let row_log = ROW_ENTRIES.trailing_zeros();
     let hash_table = &mut ms.hash_table;
     let tag_table = &mut ms.tag_table;
-    let mut idx = start;
-    while idx < end {
-        let hash = hash_ptr::<MLS>(src, idx as usize, h_bits) as u32;
+    for idx in start..end {
+        let hash = hash_ptr::<MLS>(src, idx, h_bits) as u32;
         // Clamping to `table_len - ROW_ENTRIES` is a no-op for an
         // aligned row start in a power-of-two table and lets the
         // compiler drop the slice bounds checks below.
@@ -126,8 +126,7 @@ fn row_update_impl<const MLS: usize, const ROW_ENTRIES: usize>(
         let row = &mut hash_table[row_start..row_start + ROW_ENTRIES];
         let pos = row_next_index::<ROW_ENTRIES>(tag_row);
         tag_row[pos] = (hash & TAG_MASK) as u8;
-        row[pos] = idx;
-        idx += 1;
+        row[pos] = idx as u32;
     }
 }
 
@@ -141,16 +140,16 @@ fn row_update_internal<const MLS: usize, const ROW_ENTRIES: usize>(
     row_hash_log: u32,
     table_mask: usize,
 ) {
-    let mut idx = ms.next_to_update;
-    let target = ip as u32;
+    let mut idx = ms.next_to_update as usize;
+    let target = ip;
     debug_assert!(idx <= target);
-    if target - idx > SKIP_THRESHOLD {
-        let bound = idx + MAX_MATCH_START_UPDATES;
+    if target - idx > SKIP_THRESHOLD as usize {
+        let bound = idx + MAX_MATCH_START_UPDATES as usize;
         row_update_impl::<MLS, ROW_ENTRIES>(src, ms, idx, bound, row_hash_log, table_mask);
-        idx = target - MAX_MATCH_END_UPDATES;
+        idx = target - MAX_MATCH_END_UPDATES as usize;
     }
     row_update_impl::<MLS, ROW_ENTRIES>(src, ms, idx, target, row_hash_log, table_mask);
-    ms.next_to_update = target;
+    ms.next_to_update = target as u32;
 }
 
 /// `ZSTD_RowFindBestMatch` (`noDict`): probe the row for `ip`,
@@ -179,7 +178,10 @@ fn row_find_impl<const MLS: usize, const ROW_ENTRIES: usize>(
     // All callers pass the full stream prefix; using `src.len()` lets
     // the compiler pair the slice bounds with the clamped probes.
     let iend = src.len();
-    if iend < 8 || ip >= iend {
+    // The lazy parser only searches while `ip < iend - 8`; require that
+    // slack explicitly (`iend - ip >= 8`) so the per-candidate probes
+    // and slice indices below are provably in bounds.
+    if ip > iend || iend - ip < 8 {
         return (3, 0);
     }
     let row_entries = ROW_ENTRIES;
@@ -203,7 +205,10 @@ fn row_find_impl<const MLS: usize, const ROW_ENTRIES: usize>(
         0
     };
     let capped_search_log = params.search_log.min(row_log);
-    let mut nb_attempts = 1u32 << capped_search_log;
+    // The clamp also tells the compiler `nb_attempts <= ROW_ENTRIES`,
+    // which bounds `num_matches` below and drops the match-buffer
+    // store's bounds check.
+    let mut nb_attempts = (1u32 << capped_search_log).min(row_entries as u32);
     let mut ml = 3usize;
     let mut off_base = 0u32;
 
@@ -211,7 +216,20 @@ fn row_find_impl<const MLS: usize, const ROW_ENTRIES: usize>(
     // active (then only the searched position itself is inserted).
     let hash: u32;
     if !ms.lazy_skipping {
-        row_update_internal::<MLS, ROW_ENTRIES>(src, ms, ip, row_hash_log, table_mask);
+        // Every position inserted by the catch-up hashes 8 bytes at
+        // `idx < ip`; trimming the hash source to `ip + 8` (in bounds
+        // by the slack guard above) lets the compiler drop the
+        // per-insert bounds check. The common case (`next_to_update ==
+        // ip`) skips the call entirely.
+        if ms.next_to_update as usize != ip {
+            row_update_internal::<MLS, ROW_ENTRIES>(
+                &src[..ip + 8],
+                ms,
+                ip,
+                row_hash_log,
+                table_mask,
+            );
+        }
         hash = hash_ptr::<MLS>(src, ip, h_bits) as u32;
     } else {
         hash = hash_ptr::<MLS>(src, ip, h_bits) as u32;
@@ -229,32 +247,36 @@ fn row_find_impl<const MLS: usize, const ROW_ENTRIES: usize>(
     let mut matches = row_get_match_mask::<ROW_ENTRIES>(tag_row, tag, head as u32);
     let mut match_buffer = [0u32; ROW_ENTRIES];
     let mut num_matches = 0usize;
-    let mut prefetch_acc = 0u64;
-    while matches != 0 && nb_attempts > 0 {
-        let j = matches.trailing_zeros() as usize;
-        matches &= matches - 1;
-        let slot = (head + j) & (row_mask as usize);
-        if slot == 0 {
-            continue;
+    {
+        // Slice to the row once: `slot` is masked to `row_mask`, so the
+        // compiler sees `slot < ROW_ENTRIES == hash_row.len()` and drops
+        // the per-candidate bounds check.
+        let hash_row = &ms.hash_table[row_start..row_start + row_entries];
+        while matches != 0 && nb_attempts > 0 {
+            let j = matches.trailing_zeros() as usize;
+            matches &= matches - 1;
+            let slot = (head + j) & (row_mask as usize);
+            if slot == 0 {
+                continue;
+            }
+            let match_index = hash_row[slot];
+            if match_index < low_limit {
+                break;
+            }
+            // Row entries always point strictly backward; establishing
+            // `match_index < ip` lets the evaluation loop drop the
+            // window checks on the match slice.
+            if (match_index as usize) >= ip {
+                break;
+            }
+            // `num_matches < nb_attempts_initial <= ROW_ENTRIES`, so
+            // the mask is a no-op that lets the compiler drop the
+            // per-candidate bounds check on the store.
+            match_buffer[num_matches & (row_entries - 1)] = match_index;
+            num_matches += 1;
+            nb_attempts -= 1;
         }
-        let match_index = ms.hash_table[row_start + slot];
-        if match_index < low_limit {
-            break;
-        }
-        // Software-prefetch surrogate: touch the candidate byte while
-        // the remaining slots are scanned (the reference issues
-        // PREFETCH_L1 for each match here).
-        if (match_index as usize) < ip {
-            prefetch_acc = prefetch_acc.wrapping_add(u64::from(src[match_index as usize]));
-        } else {
-            break;
-        }
-        match_buffer[num_matches] = match_index;
-        num_matches += 1;
-        nb_attempts -= 1;
     }
-
-    std::hint::black_box(prefetch_acc);
 
     // Speed opt: insert the current position too, so the next search
     // does not have to catch it up.
@@ -271,28 +293,27 @@ fn row_find_impl<const MLS: usize, const ROW_ENTRIES: usize>(
     // as the hash-chain finder.
     let limit = iend - ip;
     let a = &src[ip..iend];
-    let last_quad = iend - 4;
+    let max_delta = limit - 4;
     for &match_index in &match_buffer[..num_matches] {
         let m = match_index as usize;
-        // Row entries always point strictly backward; establishing
-        // `m < ip` lets the compiler drop the `count` window checks.
+        // Row entries always point strictly backward (the collection
+        // loop already checked this); repeating the check here lets
+        // the compiler prove `m + limit <= iend` and drop the match
+        // slice's bounds check.
         if m >= ip {
             break;
         }
         let mut current_ml = 0usize;
-        // `ml` starts at 3 and only grows, so `ml.max(3) == ml`; the
-        // clamp tells the compiler `ml >= 3`, which makes the 4-byte
-        // probe offsets provably non-negative. Probes are clamped to
-        // the last readable quad: when `ip + ml >= iend` the match
-        // cannot beat `ml` anyway (`count <= iend - ip <= ml`), so a
-        // clamped probe can at worst trigger a `count` that does not
-        // improve `ml`.
-        let ml3 = ml.max(3);
-        let delta = ml3 - 3;
-        let ip_probe = (ip + delta).min(last_quad);
-        let m_probe = (m + delta).min(last_quad);
-        if read32(src, ip_probe) == read32(src, m_probe) {
-            current_ml = count_against(a, &src[m..][..limit]);
+        // `delta = ml - 3` is the quick-reject offset: the 4 bytes
+        // starting there must match for the candidate to beat `ml`.
+        // Clamping to `limit - 4` keeps the probes inside the slices
+        // without per-probe bounds checks; `ml <= limit - 1` always
+        // holds (a match reaching `iend` ends the loop), so the clamp
+        // never changes a decision that could improve `ml`.
+        let delta = (ml - 3).min(max_delta);
+        let b = &src[m..][..limit];
+        if a[delta..delta + 4] == b[delta..delta + 4] {
+            current_ml = count_against(a, b);
         }
         if current_ml > ml {
             ml = current_ml;

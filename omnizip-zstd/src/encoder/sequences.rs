@@ -614,8 +614,12 @@ pub fn encode_section(
     let of_ctable = of_choice.build_ctable()?;
 
     // 8. Encode the FSE bitstream (reverse-encoded).
+    // The writer needs at most `nb_seq * 8 + 40` bytes (a flush writes
+    // 8 bytes at a time, so allow the final store's slack); writing
+    // straight into `out` avoids a per-block scratch allocation + copy.
     let start = out.len();
-    out.resize(start + estimated_bitstream_size(nb_seq), 0);
+    let need = estimated_bitstream_size(nb_seq).max(nb_seq.saturating_mul(8) + 40);
+    out.resize(start + need, 0);
     let written = encode_sequences_bitstream(
         &mut out[start..],
         &ll_codes,
@@ -907,9 +911,8 @@ fn encode_sequences_bitstream(
     nb_seq: usize,
 ) -> Result<usize, ZstdError> {
     // Structural writer (task 50 attempt 2): local-variable state
-    // machines, pre-allocated buffer, macro-based bit ops.
-    let max_out = nb_seq.saturating_mul(8) + 32;
-    let mut buf = vec![0u8; max_out];
+    // machines, writing directly into the caller's `dst` (sized for
+    // the worst case by `encode_section`), macro-based bit ops.
     let mut pos: usize = 0;
     let mut container: u64 = 0;
     let mut bit_pos: u32 = 0;
@@ -917,9 +920,9 @@ fn encode_sequences_bitstream(
     macro_rules! flush_bits {
         () => {{
             let nb_bytes = (bit_pos >> 3) as usize;
-            if nb_bytes > 0 && pos + 8 <= buf.len() {
+            if nb_bytes > 0 && pos + 8 <= dst.len() {
                 let bytes = container.to_le_bytes();
-                buf[pos..pos + 8].copy_from_slice(&bytes);
+                dst[pos..pos + 8].copy_from_slice(&bytes);
                 pos += nb_bytes;
                 bit_pos &= 7;
                 container = if nb_bytes >= 8 {
@@ -1029,14 +1032,12 @@ fn encode_sequences_bitstream(
 
     add_bits!(1, 1);
     flush_bits!();
-    if bit_pos > 0 && pos < buf.len() {
-        buf[pos] = container as u8;
+    if bit_pos > 0 && pos < dst.len() {
+        dst[pos] = container as u8;
         pos += 1;
     }
 
-    let len = pos.min(dst.len());
-    dst[..len].copy_from_slice(&buf[..len]);
-    Ok(len)
+    Ok(pos.min(dst.len()))
 }
 
 #[cfg(test)]
