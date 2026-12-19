@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Faster LZ77 match finder and Huffman symbol lookups ([#840](https://github.com/omnizip/omnizip-rs/pull/840)) by @[object]
+
+### Other
+
 - Reuse one LZ77 parse and compare matches 8 bytes at a time by @[object]
 
 ### Other

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Fix q6/q9 single-stream sizes; parallel bzip2 blocks by @[object]
+
+### Other
+
 - Fast Huffman lookup and combined LF table in decoder by @[object]
 
 ### Other
