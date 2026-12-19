@@ -128,18 +128,16 @@ fn fast_log2(v: usize) -> f32 {
 
 /// One DP node per input position (upstream `ZopfliNode`). `length`
 /// packs copy_len | (len_code modifier) << 25; `dcode_insert` packs
-/// (short_code + 1) << 27 | insert_len.
+/// (short_code + 1) << 27 | insert_len. The final word is the
+/// reference's `u` union (16-byte node, matching upstream): f32 cost
+/// for positions not yet evaluated, then the shortcut index, then the
+/// shortest-path `next` offset once tracing starts.
 #[derive(Clone, Copy)]
 struct Node {
     length: u32,
     distance: u32,
     dcode_insert: u32,
-    cost: f32,
-    /// Index of the previous command-start position (the shortcut
-    /// chain used to rebuild distance caches).
-    shortcut: u32,
-    /// Only used while tracing the shortest path.
-    next: u32,
+    u: u32,
 }
 
 impl Node {
@@ -169,17 +167,40 @@ impl Node {
             (s - 1) as usize
         }
     }
+    #[inline]
+    fn cost(&self) -> f32 {
+        f32::from_bits(self.u)
+    }
+    #[inline]
+    fn set_cost(&mut self, cost: f32) {
+        self.u = cost.to_bits();
+    }
+    #[inline]
+    fn shortcut(&self) -> u32 {
+        self.u
+    }
+    #[inline]
+    fn set_shortcut(&mut self, shortcut: u32) {
+        self.u = shortcut;
+    }
+    #[inline]
+    fn next_off(&self) -> u32 {
+        self.u
+    }
+    #[inline]
+    fn set_next(&mut self, next: u32) {
+        self.u = next;
+    }
 }
 
 fn init_nodes(nodes: &mut [Node]) {
+    let inf = K_INFINITY.to_bits();
     for node in nodes.iter_mut() {
         *node = Node {
             length: 1,
             distance: 0,
             dcode_insert: 0,
-            cost: K_INFINITY,
-            shortcut: 0,
-            next: 0,
+            u: inf,
         };
     }
 }
@@ -771,23 +792,26 @@ where
 /// `pos` is a normal-distance command usable to rebuild caches.
 /// Iterative — the C tail recursion overflows Rust stacks on command
 /// chains thousands deep (all-zeros inputs).
-fn compute_distance_shortcut(mut pos: usize, nodes: &[Node], gap: usize) -> u32 {
-    while pos != 0 {
-        let node = &nodes[pos];
-        let c_len = node.copy_len();
-        let i_len = node.insert_len();
-        let dist = node.distance as usize;
-        // Upstream: `ZopfliNodeDistanceCode(&nodes[pos]) > 0` — only
-        // implicit-rep0 (code 0) fails to update the distance cache.
-        // Untouched nodes (dist 0 → code 15) DO anchor; an extra
-        // `dist > 0` guard made them walk back one position at a time,
-        // turning long-repetitive input quadratic (task #312).
-        if dist + c_len <= pos + gap && node.dist_code() > 0 {
-            return pos as u32;
-        }
-        pos -= c_len + i_len;
+fn compute_distance_shortcut(pos: usize, nodes: &[Node], gap: usize) -> u32 {
+    if pos == 0 {
+        return 0;
     }
-    0
+    let node = &nodes[pos];
+    let c_len = node.copy_len();
+    let i_len = node.insert_len();
+    let dist = node.distance as usize;
+    // Upstream: `ZopfliNodeDistanceCode(&nodes[pos]) > 0` — only
+    // implicit-rep0 (code 0) fails to update the distance cache.
+    // Untouched nodes (dist 0 → code 15) DO anchor. Reference is O(1):
+    // the predecessor's stored shortcut is returned directly.
+    if dist + c_len <= pos + gap
+        && dist <= crate::from_spec_encoder::MAX_BACKWARD_DISTANCE as usize
+        && node.dist_code() > 0
+    {
+        pos as u32
+    } else {
+        nodes[pos - c_len - i_len].shortcut()
+    }
 }
 
 /// Upstream `ComputeDistanceCache`: rebuild the 4-slot cache by
@@ -795,14 +819,14 @@ fn compute_distance_shortcut(mut pos: usize, nodes: &[Node], gap: usize) -> u32 
 fn compute_distance_cache(pos: usize, starting: &[i32; 4], nodes: &[Node], gap: usize) -> [i32; 4] {
     let mut cache = [0i32; 4];
     let mut idx = 0usize;
-    let mut p = nodes[pos].shortcut as usize;
+    let mut p = nodes[pos].shortcut() as usize;
     while idx < 4 && p > 0 {
         let node = &nodes[p];
         if node.short_code() != CODE_DICT_SHORT {
             cache[idx] = node.distance as i32;
             idx += 1;
         }
-        p = nodes[p - node.copy_len() - node.insert_len()].shortcut as usize;
+        p = nodes[p - node.copy_len() - node.insert_len()].shortcut() as usize;
     }
     while idx < 4 {
         cache[idx] = starting[idx];
@@ -811,9 +835,47 @@ fn compute_distance_cache(pos: usize, starting: &[i32; 4], nodes: &[Node], gap: 
     cache
 }
 
+/// Slice-based match length (upstream `FindMatchLengthWithLimit`):
+/// u32 first word then 8-byte chunks, with the bound enforced by the
+/// slices instead of per-byte checks. `a > b` and `a + limit <= data.len()`.
+#[inline(always)]
+fn match_len_fast(data: &[u8], a: usize, b: usize, limit: usize) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let sa = &data[a..a + limit];
+    let sb = &data[b..b + limit];
+    let mut len = 0usize;
+    if limit >= 4 {
+        let wa = u32::from_le_bytes([sa[0], sa[1], sa[2], sa[3]]);
+        let wb = u32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]);
+        if wa != wb {
+            return ((wa ^ wb).trailing_zeros() / 8) as usize;
+        }
+        len = 4;
+    }
+    for (xa, xb) in sa[len..].chunks_exact(8).zip(sb[len..].chunks_exact(8)) {
+        let wa = u64::from_le_bytes(xa.try_into().unwrap());
+        let wb = u64::from_le_bytes(xb.try_into().unwrap());
+        if wa == wb {
+            len += 8;
+        } else {
+            return len + ((wa ^ wb).trailing_zeros() as usize / 8);
+        }
+    }
+    for (&xa, &xb) in sa[len..].iter().zip(sb[len..].iter()) {
+        if xa != xb {
+            break;
+        }
+        len += 1;
+    }
+    len
+}
+
 /// One DP step (upstream `UpdateNodes`): relax rep-code copies from
 /// the queued alternative starts, then (first two starts only) the
 /// H10 match list. Returns the longest relaxed copy length.
+#[allow(clippy::too_many_arguments)]
 fn update_nodes(
     pos: usize,
     data: &[u8],
@@ -827,14 +889,16 @@ fn update_nodes(
     starting_cache: &[i32; 4],
     max_candidates: usize,
     max_zopfli_len: usize,
+    work: &mut [u64; 3],
 ) -> usize {
     let n = data.len();
     let max_len = n - pos;
     let mut result = 0usize;
 
     // EvaluateNode.
-    let node_cost = nodes[pos].cost;
-    nodes[pos].shortcut = compute_distance_shortcut(pos, nodes, 0);
+    let node_cost = nodes[pos].cost();
+    let sc = compute_distance_shortcut(pos, nodes, 0);
+    nodes[pos].set_shortcut(sc);
     if node_cost <= model.lit_costs(0, pos) {
         queue.push(PosData {
             pos,
@@ -847,7 +911,7 @@ fn update_nodes(
     let min_len = {
         let posdata = queue.at(0);
         let min_cost = posdata.cost + model.min_cost_cmd + model.lit_costs(posdata.pos, pos);
-        compute_minimum_copy_length(min_cost, |p| nodes[p].cost, n, pos)
+        compute_minimum_copy_length(min_cost, |p| nodes[p].cost(), n, pos)
     };
 
     for k in 0..max_candidates.min(queue.size()) {
@@ -874,23 +938,21 @@ fn update_nodes(
                 j += 1;
                 continue;
             }
-            let mut l = 0usize;
-            while pos + l < n && data[pos + l] == data[prev + l] {
-                l += 1;
-            }
-            crate::encoder::work_meter::add(0, l as u64);
+            let l = match_len_fast(data, pos, prev, max_len as usize);
+            // Batched: one add per parse via `work`, not per loop step.
+            work[0] += l as u64;
             len = l;
             if len > best_len {
                 let dist_cost = base_cost + model.dist_cost(j);
+                let l2_start = best_len;
                 let mut l2 = best_len + 1;
                 while l2 <= len {
-                    crate::encoder::work_meter::add(1, 1);
                     let copycode = get_copy_length_code(l2);
                     let cmdcode = combine_length_codes(inscode, copycode, j == 0);
                     let cost = if cmdcode < 128 { base_cost } else { dist_cost }
                         + copy_extra(usize::from(copycode)) as f32
                         + model.cmd_cost(cmdcode);
-                    if cost < nodes[pos + l2].cost {
+                    if cost < nodes[pos + l2].cost() {
                         update_node(
                             nodes,
                             pos,
@@ -906,6 +968,7 @@ fn update_nodes(
                     best_len = l2;
                     l2 += 1;
                 }
+                work[1] += (best_len - l2_start) as u64;
             }
             j += 1;
         }
@@ -927,18 +990,19 @@ fn update_nodes(
             if len < max_match_len && max_match_len > max_zopfli_len {
                 len = max_match_len;
             }
+            let len_start = len;
             while len <= max_match_len {
-                crate::encoder::work_meter::add(2, 1);
                 let copycode = get_copy_length_code(len);
                 let cmdcode = combine_length_codes(inscode, copycode, false);
                 let cost =
                     dist_cost + copy_extra(usize::from(copycode)) as f32 + model.cmd_cost(cmdcode);
-                if cost < nodes[pos + len].cost {
+                if cost < nodes[pos + len].cost() {
                     update_node(nodes, pos, start, len, len, dist, 0, cost);
                     result = result.max(len);
                 }
                 len += 1;
             }
+            work[2] += (len - len_start) as u64;
             // Whole-match jump: when the finder saw past the DP cap,
             // relax the FULL copy as a single command — the reference
             // takes monster matches whole (up to 122,894 B on bin1)
@@ -948,12 +1012,12 @@ fn update_nodes(
             // and copy code 23's 24-bit extra prices the jump exactly.
             let full_len = (mlen as usize).min(max_len);
             if full_len > max_match_len {
-                crate::encoder::work_meter::add(2, 1);
+                work[2] += 1;
                 let copycode = get_copy_length_code(full_len);
                 let cmdcode = combine_length_codes(inscode, copycode, false);
                 let cost =
                     dist_cost + copy_extra(usize::from(copycode)) as f32 + model.cmd_cost(cmdcode);
-                if cost < nodes[pos + full_len].cost {
+                if cost < nodes[pos + full_len].cost() {
                     update_node(nodes, pos, start, full_len, full_len, dist, 0, cost);
                     result = result.max(full_len);
                 }
@@ -978,7 +1042,7 @@ fn update_nodes(
             if tl_us > max_len {
                 continue;
             }
-            crate::encoder::work_meter::add(2, 1);
+            work[2] += 1;
             let sym = long_dist_symbol(d);
             let dist_extra = ((sym as u32 - 16) >> 1) + 1;
             let dict_cost = base_cost + dist_extra as f32 + model.dist_cost(sym);
@@ -986,7 +1050,7 @@ fn update_nodes(
             let cmdcode = combine_length_codes(inscode, copycode, false);
             let cost =
                 dict_cost + copy_extra(usize::from(copycode)) as f32 + model.cmd_cost(cmdcode);
-            if cost < nodes[pos + tl_us].cost {
+            if cost < nodes[pos + tl_us].cost() {
                 update_node(nodes, pos, start, tl_us, wl_us, d, CODE_DICT_SHORT, cost);
                 result = result.max(tl_us);
             }
@@ -1010,7 +1074,7 @@ fn update_node(
     next.length = ((len as u32) & 0x1FF_FFFF) | ((((len + 9 - len_code) as u32) & 0x7F) << 25);
     next.distance = dist;
     next.dcode_insert = (short_code << 27) | ((pos - start_pos) as u32 & 0x07FF_FFFF);
-    next.cost = cost;
+    next.set_cost(cost);
 }
 
 /// Trace the shortest path back into commands.
@@ -1020,15 +1084,15 @@ fn shortest_path_commands(data: &[u8], nodes: &mut [Node]) -> Vec<Command> {
     while index > 0 && nodes[index].insert_len() == 0 && nodes[index].copy_len() == 1 {
         index -= 1;
     }
-    nodes[index].next = u32::MAX;
+    nodes[index].set_next(u32::MAX);
     while index != 0 {
         let len = nodes[index].copy_len() + nodes[index].insert_len();
         index -= len;
-        nodes[index].next = len as u32;
+        nodes[index].set_next(len as u32);
     }
     let mut commands = Vec::new();
     let mut pos = 0usize;
-    let mut offset = nodes[0].next;
+    let mut offset = nodes[0].next_off();
     while offset != u32::MAX {
         let next = &nodes[pos + offset as usize];
         let copy_len = next.copy_len();
@@ -1052,7 +1116,7 @@ fn shortest_path_commands(data: &[u8], nodes: &mut [Node]) -> Vec<Command> {
             distance,
         });
         pos += copy_len;
-        offset = next.next;
+        offset = next.next_off();
     }
     if std::env::var("BROTLI_HQ_CMDDUMP").is_ok() {
         let mut pp = 0usize;
@@ -1205,9 +1269,7 @@ pub(crate) fn parse_hq_with(
             length: 1,
             distance: 0,
             dcode_insert: 0,
-            cost: 0.0,
-            shortcut: 0,
-            next: 0
+            u: 0,
         };
         n + 1
     ];
@@ -1220,7 +1282,7 @@ pub(crate) fn parse_hq_with(
         };
         init_nodes(&mut nodes);
         nodes[0].length = 0;
-        nodes[0].cost = 0.0;
+        nodes[0].set_cost(0.0);
         let mut queue = StartPosQueue::new();
         let mut i = 0usize;
         // Hoisted once: the raw form read + parsed the env PER
@@ -1231,6 +1293,7 @@ pub(crate) fn parse_hq_with(
                 .ok()
                 .and_then(|v| v.parse().ok())
         });
+        let mut work = [0u64; 3];
         while i + 3 < n {
             let mstart = offsets[i] as usize;
             let mend = mstart + num_matches[i] as usize;
@@ -1250,6 +1313,7 @@ pub(crate) fn parse_hq_with(
                 &starting_cache,
                 max_candidates,
                 max_zopfli_len,
+                &mut work,
             );
             let mut skip = if skip < LONG_COPY_QUICK_STEP { 0 } else { skip };
             if num_matches[i] == 1 {
@@ -1266,8 +1330,9 @@ pub(crate) fn parse_hq_with(
                         break;
                     }
                     // EvaluateNode only (positions inside a long copy).
-                    let node_cost = nodes[i].cost;
-                    nodes[i].shortcut = compute_distance_shortcut(i, &nodes, 0);
+                    let node_cost = nodes[i].cost();
+                    let sc = compute_distance_shortcut(i, &nodes, 0);
+                    nodes[i].set_shortcut(sc);
                     if node_cost <= model.lit_costs(0, i) {
                         queue.push(PosData {
                             pos: i,
@@ -1280,6 +1345,14 @@ pub(crate) fn parse_hq_with(
                 }
             }
             i += 1;
+        }
+        // Flush batched DP work counts once per pass (the meter sites
+        // are per-iteration loop counts; a thread-local access inside
+        // the sweep loops showed up in profiles).
+        for (site, &units) in work.iter().enumerate() {
+            if units > 0 {
+                crate::encoder::work_meter::add(site, units);
+            }
         }
         prev_commands = shortest_path_commands(input, &mut nodes);
     }
