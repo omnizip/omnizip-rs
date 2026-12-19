@@ -1069,6 +1069,71 @@ pub(crate) fn build_symbol_stream(
     })
 }
 
+/// Distance codes for the reference distance-parameter search
+/// (`BrotliBuildMetaBlock`'s `ComputeDistanceCost` walks each command's
+/// stored distance code: a short code 0..15 when the distance is
+/// reachable from the distance ring, else `distance + 15`). Mirrors
+/// [`build_symbol_stream`]'s rep walk without a distance config, so the
+/// search sees the same code the emission will write.
+pub(crate) fn search_distance_codes(commands: &[Command], mlen_offset: usize) -> Vec<u32> {
+    let mut rep = RepBuffer::new();
+    let mut out: Vec<u32> = Vec::with_capacity(commands.len() / 2);
+    let mut output_pos = 0usize;
+    for cmd in commands {
+        output_pos += cmd.insert_len as usize;
+        let is_dict_ref = cmd.copy_len > 0
+            && (cmd.distance as usize)
+                > (mlen_offset + output_pos).min(MAX_BACKWARD_DISTANCE as usize);
+        let can_use_implicit = cmd.copy_len > 0
+            && !is_dict_ref
+            && cmd.distance == rep.rep_at(0)
+            && cmd.insert_len <= 9
+            && find_cmd_symbol_with_rep(cmd.insert_len, cmd.copy_len, Some(0))
+                .is_some_and(|sym| kCmdLut[sym].distance_code == 0);
+        let cmd_sym = if can_use_implicit {
+            find_cmd_symbol_with_rep(cmd.insert_len, cmd.copy_len, Some(0))
+        } else {
+            find_cmd_symbol(cmd.insert_len, cmd.copy_len)
+        };
+        let this_was_implicit = cmd_sym.is_some_and(|sym| kCmdLut[sym].distance_code >= 0);
+        let mut emitted_sym: Option<u32> = None;
+        if let Some(sym) = cmd_sym {
+            if kCmdLut[sym].distance_code < 0 && cmd.copy_len > 0 {
+                let code = if is_dict_ref {
+                    cmd.distance + NUM_SHORT - 1
+                } else if let Some(c) = rep.find_short_code(cmd.distance) {
+                    c
+                } else {
+                    cmd.distance + NUM_SHORT - 1
+                };
+                out.push(code);
+                emitted_sym = Some(code);
+            }
+        }
+        if cmd.copy_len > 0 {
+            if is_dict_ref {
+                rep.on_dict_reference(this_was_implicit);
+            } else if this_was_implicit || emitted_sym == Some(0) {
+                rep.on_rep_lz77(0);
+            } else {
+                rep.on_new_distance_lz77(cmd.distance);
+            }
+            output_pos += if is_dict_ref {
+                let global_pos = mlen_offset + output_pos;
+                let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+                let mut tmp = Vec::with_capacity(cmd.copy_len as usize + 8);
+                match dictionary_lookup(&mut tmp, cmd.copy_len, cmd.distance as i32, max_dist) {
+                    Some(()) => tmp.len(),
+                    None => cmd.copy_len as usize,
+                }
+            } else {
+                cmd.copy_len as usize
+            };
+        }
+    }
+    out
+}
+
 /// Find the kCmdLut symbol matching (`insert_len`, `copy_len`).
 ///
 /// For `copy_len > 0`: matches entries with `distance_code == -1`
@@ -5129,45 +5194,20 @@ fn parse_input_with_offset_impl(
         let mut tree = omnizip_codecs::BinaryTreeMatchFinder::new(input);
         let (num_matches, matches) =
             crate::encoder::zopfli_hq::collect_matches(input, &mut tree, quality);
-        // Dictionary candidates in the BASE hq parse for dense
-        // content: upstream's hq always includes them, and our
-        // n-bound-disabled base parse left a 9.9% size gap on dense
-        // text at q11 (plists: ref emits 2,189 dictionary matches /
-        // 14,512 bytes; ours emitted zero — the entire S=1.093
-        // residual, decoder-side dict_hits comparison 2026-09-10).
-        // Gated by the 512-sample density screen so sparse binary
-        // keeps the dict-free parse; BROTLI_HQ_DICT forces it on.
-        // Small files keep the plain base parse — the contest's
-        // separate hq_d candidate already covers them SHIELDED (the
-        // unshielded base-dict replacement regressed csv_100k +7% by
-        // dropping the min() protection).
-        let hq_dict = n > 262_144 && {
-            let stride = (n / 512).max(1);
-            let mut hits = 0usize;
-            let mut samples = 0usize;
-            let mut buf = [u32::MAX; 38];
-            let mut p = 0usize;
-            while p + 8 < n {
-                if crate::encoder::static_dict::find_all_static_dictionary_matches(
-                    &input[p..],
-                    4,
-                    37.min(n - p),
-                    &mut buf,
-                ) {
-                    hits += 1;
-                }
-                samples += 1;
-                p += stride;
-            }
-            samples > 0 && (hits as f32 / samples as f32) >= 0.08
-        } || env_flag!("BROTLI_HQ_DICT");
+        // Upstream's hq match collection always probes the static
+        // dictionary (`FindAllMatchesH10` runs `BrotliFindAllStatic
+        // DictionaryMatches` at every position), so the base parse
+        // includes dictionary candidates for every input. (A previous
+        // density screen left dictionary matches out of the parse for
+        // sparse binary inputs like geo and obj2, costing 130-480
+        // bytes against the reference.)
         let hq = crate::encoder::zopfli_hq::parse_hq_with(
             input,
             quality,
             mlen_offset,
             &num_matches,
             &matches,
-            hq_dict,
+            true,
         );
         // The btopt candidate wins only in the small-file inversion
         // class (the same class the iter candidate below targets).

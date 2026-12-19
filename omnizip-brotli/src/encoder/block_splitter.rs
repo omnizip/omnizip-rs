@@ -1054,38 +1054,35 @@ pub fn split_byte_vector(
     block_switch_cost: f64,
     iters: usize,
 ) -> BlockSplit {
-    // One-entry memo: the q11 contest measures the SAME commands 3-5x
-    // (a/b literal assignments, tree-cap re-measure) and every repeat
-    // re-ran this pure O(n * iters * histograms) split on an
-    // identical stream — 51% of sqlite-q11 samples. Keyed by the
-    // full input (data + all params); a hit returns the identical
-    // deterministic result. Key comparison is a memcmp that costs
-    // ~1% of the split it avoids.
+    // Memo: the q11 contest emits the SAME symbol streams 2-5x
+    // (a/b literal assignments, tree-cap re-measure, hq_d candidate)
+    // and every repeat re-ran this pure O(n * iters * histograms)
+    // split on an identical stream. Keyed by the full input (data +
+    // all params); a hit returns the identical deterministic result.
+    // Key comparison is a memcmp that costs ~1% of the split it
+    // avoids. Several entries (one per split kind: literal, command,
+    // distance) because a single emission cycles through all three
+    // and a one-entry memo misses every time on the next emission.
     use std::cell::RefCell;
     thread_local! {
-        static MEMO: RefCell<Option<(Vec<u16>, usize, usize, usize, usize, f64, usize, BlockSplit)>> =
-            RefCell::new(None);
+        static MEMO: RefCell<Vec<SplitMemoEntry>> = const { RefCell::new(Vec::new()) };
     }
-    let memo_hit = MEMO.with(|m| {
+    let hit = MEMO.with(|m| {
         m.borrow()
-            .as_ref()
-            .is_some_and(|(d, ds, sph, mh, ssl, cost, it, _)| {
-                *ds == data_size
-                    && *sph == symbols_per_histogram
-                    && *mh == max_histograms
-                    && *ssl == sampling_stride_length
-                    && *cost == block_switch_cost
-                    && *it == iters
-                    && d.as_slice() == data
+            .iter()
+            .find(|e| {
+                e.data_size == data_size
+                    && e.symbols_per_histogram == symbols_per_histogram
+                    && e.max_histograms == max_histograms
+                    && e.sampling_stride_length == sampling_stride_length
+                    && e.block_switch_cost == block_switch_cost
+                    && e.iters == iters
+                    && e.data.as_slice() == data
             })
+            .map(|e| e.split.clone())
     });
-    if memo_hit {
-        return MEMO.with(|m| {
-            m.borrow()
-                .as_ref()
-                .map(|(_, _, _, _, _, _, _, split)| split.clone())
-                .expect("memo entry checked above")
-        });
+    if let Some(split) = hit {
+        return split;
     }
     let split = split_byte_vector_uncached(
         data,
@@ -1097,18 +1094,33 @@ pub fn split_byte_vector(
         iters,
     );
     MEMO.with(|m| {
-        *m.borrow_mut() = Some((
-            data.to_vec(),
+        let mut m = m.borrow_mut();
+        if m.len() >= 8 {
+            m.remove(0);
+        }
+        m.push(SplitMemoEntry {
+            data: data.to_vec(),
             data_size,
             symbols_per_histogram,
             max_histograms,
             sampling_stride_length,
             block_switch_cost,
             iters,
-            split.clone(),
-        ))
+            split: split.clone(),
+        });
     });
     split
+}
+
+struct SplitMemoEntry {
+    data: Vec<u16>,
+    data_size: usize,
+    symbols_per_histogram: usize,
+    max_histograms: usize,
+    sampling_stride_length: usize,
+    block_switch_cost: f64,
+    iters: usize,
+    split: BlockSplit,
 }
 
 fn split_byte_vector_uncached(
@@ -1175,4 +1187,129 @@ fn split_byte_vector_uncached(
     };
     cluster_blocks(data, data_size, num_blocks, &block_ids, &mut split);
     split
+}
+
+/// Upstream `BrotliOptimizeHuffmanCountsForRle` (entropy_encode.c):
+/// smooths histogram counts into flat runs so the code-length array
+/// RLE-encodes shorter (the reference calls it from
+/// `BrotliOptimizeHistograms` after block splitting + clustering, right
+/// before the trees are built). The smoothed counts are only used to
+/// shape the Huffman code; they no longer match the symbol stream.
+pub fn optimize_huffman_counts_for_rle(counts: &mut [u32], good_for_rle: &mut [u8]) {
+    const STREAK_LIMIT: u64 = 1240;
+    let mut length = counts.len();
+    let mut nonzero_count = 0usize;
+    for &c in counts.iter() {
+        if c != 0 {
+            nonzero_count += 1;
+        }
+    }
+    if nonzero_count < 16 {
+        return;
+    }
+    while length != 0 && counts[length - 1] == 0 {
+        length -= 1;
+    }
+    if length == 0 {
+        return;
+    }
+    {
+        let mut nonzeros = 0usize;
+        let mut smallest_nonzero = 1u32 << 30;
+        for &c in counts[..length].iter() {
+            if c != 0 {
+                nonzeros += 1;
+                if smallest_nonzero > c {
+                    smallest_nonzero = c;
+                }
+            }
+        }
+        if nonzeros < 5 {
+            /* Small histogram will model it well. */
+            return;
+        }
+        if smallest_nonzero < 4 {
+            let zeros = length - nonzeros;
+            if zeros < 6 {
+                for i in 1..length - 1 {
+                    if counts[i - 1] != 0 && counts[i] == 0 && counts[i + 1] != 0 {
+                        counts[i] = 1;
+                    }
+                }
+            }
+        }
+        if nonzeros < 28 {
+            return;
+        }
+    }
+    good_for_rle[..length].iter_mut().for_each(|g| *g = 0);
+    {
+        let mut symbol = counts[0];
+        let mut step = 0usize;
+        for i in 0..=length {
+            if i == length || counts[i] != symbol {
+                if (symbol == 0 && step >= 5) || (symbol != 0 && step >= 7) {
+                    for k in 0..step {
+                        good_for_rle[i - k - 1] = 1;
+                    }
+                }
+                step = 1;
+                if i != length {
+                    symbol = counts[i];
+                }
+            } else {
+                step += 1;
+            }
+        }
+    }
+    let mut stride = 0u64;
+    let mut limit: u64 =
+        256 * (u64::from(counts[0]) + u64::from(counts[1]) + u64::from(counts[2])) / 3 + 420;
+    let mut sum = 0u64;
+    for i in 0..=length {
+        if i == length
+            || good_for_rle[i] != 0
+            || (i != 0 && good_for_rle[i - 1] != 0)
+            || (256 * u64::from(counts[i]))
+                .wrapping_sub(limit)
+                .wrapping_add(STREAK_LIMIT)
+                >= 2 * STREAK_LIMIT
+        {
+            if stride >= 4 || (stride >= 3 && sum == 0) {
+                let mut count = (sum + stride / 2) / stride;
+                if count == 0 {
+                    count = 1;
+                }
+                if sum == 0 {
+                    /* Don't make an all zeros stride to be upgraded to ones. */
+                    count = 0;
+                }
+                for k in 0..stride {
+                    counts[i - k as usize - 1] = count as u32;
+                }
+            }
+            stride = 0;
+            sum = 0;
+            if i + 2 < length {
+                limit = 256
+                    * (u64::from(counts[i]) + u64::from(counts[i + 1]) + u64::from(counts[i + 2]))
+                    / 3
+                    + 420;
+            } else if i < length {
+                limit = 256 * u64::from(counts[i]);
+            } else {
+                limit = 0;
+            }
+        }
+        stride += 1;
+        if i != length {
+            sum += u64::from(counts[i]);
+            if stride >= 4 {
+                limit = (256 * sum + stride / 2) / stride;
+            }
+            if stride == 4 {
+                limit += 120;
+            }
+        }
+    }
 }
