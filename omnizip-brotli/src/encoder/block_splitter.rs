@@ -26,46 +26,13 @@ pub const SYMBOLS_PER_COMMAND_HISTOGRAM: usize = 530;
 pub const SYMBOLS_PER_DISTANCE_HISTOGRAM: usize = 544;
 pub const MIN_LENGTH_FOR_BLOCK_SPLITTING: usize = 128;
 
-/// Cost-precision float for every splitter/clustering decision. The
-/// reference computes these in f32 with FastLog2 (a 256-entry table +
-/// log2f); our f64-exact port paid 6x per pair-evaluation on
-/// centroid-scale histograms — bin counts past 65,536 fell off the
-/// 512KB table into a libm call, and the table itself (512KB) thrashed
-/// cache. f32 + the deterministic polynomial below restores the
-/// reference's per-op shape; merge decisions shift slightly (one-time
-/// output change per release).
-type CostF = f32;
-
-/// Degree-10 Chebyshev interpolation of log2 on the mantissa range
-/// [1,2): max abs error 1.4e-9 (an f32 ulp at log2(256)=8 is 9.5e-7,
-/// so the f32 cast is stable). Pure IEEE arithmetic — bit-identical on
-/// every platform, unlike a libm call.
-const LOG2_POLY: [f64; 11] = [
-    1.36670953018613725e-09,
-    1.44269470892719687e+00,
-    -7.21333994820877233e-01,
-    4.80679905013112918e-01,
-    -3.58827872898978995e-01,
-    2.79186738503886367e-01,
-    -2.09680780562168212e-01,
-    1.36703380979143641e-01,
-    -6.78804384859705012e-02,
-    2.17202779572819582e-02,
-    -3.26192670399161463e-03,
-];
-
-#[inline]
-fn poly_log2(x: f64) -> f64 {
-    let bits = x.to_bits();
-    let e = f64::from(((bits >> 52) & 0x7FF) as i32 - 1023);
-    let m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | 0x3FF0_0000_0000_0000);
-    let t = m - 1.0;
-    let mut r = 0.0f64;
-    for &c in LOG2_POLY.iter().rev() {
-        r = r * t + c;
-    }
-    e + r
-}
+/// Cost float for every splitter/clustering decision. The reference
+/// (`bit_cost_inc.h`, `cluster_inc.h`, `block_splitter_inc.h`) computes
+/// these in `double` with `FastLog2` (a 256-entry table of f32-rounded
+/// doubles, libm `log2` past 255). Matching that precision — and the
+/// table values — keeps the splitter and clustering decisions
+/// byte-identical to `brotli -q 11`.
+type CostF = f64;
 
 #[inline]
 fn fast_log2(v: u64) -> CostF {
@@ -73,23 +40,9 @@ fn fast_log2(v: u64) -> CostF {
         return -2.0;
     }
     if v < 256 {
-        let t = SMALL_LOG2.get_or_init(small_log2_table);
-        return t[v as usize];
+        return crate::encoder::zopfli_hq::K_BROTLI_LOG2_TABLE[v as usize];
     }
-    poly_log2(v as f64) as CostF
-}
-
-/// Exact log2 values for the dense small-count range (the unmerged
-/// per-block histograms live here); 1KB, L1-resident like the
-/// reference's g_lg2.
-static SMALL_LOG2: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-
-fn small_log2_table() -> [f32; 256] {
-    let mut t = [0f32; 256];
-    for (i, x) in t.iter_mut().enumerate() {
-        *x = poly_log2(f64::from(u32::try_from(i).unwrap())) as CostF;
-    }
-    t
+    (v as f64).log2()
 }
 
 /// Upstream `BitCost`.
@@ -105,7 +58,7 @@ fn bit_cost(count: u64) -> CostF {
 /// Upstream `BrotliBitsEntropy` over a histogram slice.
 pub fn bits_entropy(population: &[u32]) -> CostF {
     let mut sum: u64 = 0;
-    let mut retval = 0.0f32;
+    let mut retval = 0.0f64;
     for &p in population {
         let p = u64::from(p);
         sum += p;
@@ -168,7 +121,7 @@ pub fn population_cost(data: &[u32]) -> CostF {
         _ => {
             let mut max_depth = 1usize;
             let mut depth_histo = [0u32; CODE_LENGTH_CODES];
-            let mut bits = 0.0f32;
+            let mut bits = 0.0f64;
             let log2total = fast_log2(total);
             let mut i = 0usize;
             while i < data_size {
@@ -227,7 +180,6 @@ fn population_cost_pair(a: &Hist, b: &Hist) -> CostF {
     const THREE: CostF = 28.0;
     const FOUR: CostF = 37.0;
     debug_assert_eq!(a.data.len(), b.data.len());
-    let data_size = a.data.len();
     let total = a.total + b.total;
     if total == 0 {
         return ONE;
@@ -242,7 +194,7 @@ fn population_cost_pair(a: &Hist, b: &Hist) -> CostF {
     let mut sv = [0u32; 5];
     let mut max_depth = 1usize;
     let mut depth_histo = [0u32; CODE_LENGTH_CODES];
-    let mut bits = 0.0f32;
+    let mut bits = 0.0f64;
     let log2total = fast_log2(total);
     let mut iter = a.data.iter().zip(b.data.iter()).peekable();
     while let Some((&x, &y)) = iter.next() {
@@ -418,7 +370,7 @@ fn compare_and_push_to_queue(
         is_good_pair = true;
     } else {
         let threshold = if pairs.is_empty() {
-            1e38
+            1e99
         } else {
             pairs[0].cost_diff.max(0.0)
         };
@@ -457,7 +409,7 @@ fn histogram_combine(
     max_clusters: usize,
     max_num_pairs: usize,
 ) -> usize {
-    let mut cost_diff_threshold = 0.0f32;
+    let mut cost_diff_threshold = 0.0f64;
     let mut min_cluster_size = 1usize;
     pairs.clear();
 
@@ -476,7 +428,7 @@ fn histogram_combine(
 
     while num_clusters > min_cluster_size {
         if pairs[0].cost_diff >= cost_diff_threshold {
-            cost_diff_threshold = 1e38;
+            cost_diff_threshold = 1e99;
             min_cluster_size = max_clusters;
             continue;
         }
@@ -547,11 +499,9 @@ fn bit_cost_distance(histogram: &Hist, candidate: &Hist) -> CostF {
 /// cluster map).
 pub fn cluster_histograms(input: &[Hist], max_histograms: usize) -> (Vec<Hist>, Vec<u32>) {
     let in_size = input.len();
-    let data_size = input.first().map_or(256, |h| h.data.len());
     let mut out: Vec<Hist> = input.to_vec();
     let mut histogram_symbols: Vec<u32> = Vec::with_capacity(in_size);
     let mut cluster_size = vec![1u32; in_size];
-    let mut clusters: Vec<u32> = Vec::with_capacity(in_size);
     let max_input_histograms = 64usize;
     let pairs_capacity = max_input_histograms * max_input_histograms / 2;
     let mut pairs: Vec<HistogramPair> = Vec::with_capacity(pairs_capacity + 1);
@@ -563,27 +513,29 @@ pub fn cluster_histograms(input: &[Hist], max_histograms: usize) -> (Vec<Hist>, 
         histogram_symbols.push(i as u32);
     }
 
-    let mut num_clusters = 0usize;
+    // First pass: combine each 64-histogram batch independently (upstream
+    // passes `&clusters[num_clusters]` — a fresh segment per batch — so
+    // the segment must not overlap earlier survivors).
+    let mut clusters: Vec<u32> = Vec::with_capacity(in_size);
     let mut i = 0usize;
     while i < in_size {
         let num_to_combine = (in_size - i).min(max_input_histograms);
-        for j in 0..num_to_combine {
-            clusters.push((i + j) as u32);
-        }
+        let mut batch_clusters: Vec<u32> = (0..num_to_combine).map(|j| (i + j) as u32).collect();
         let n = histogram_combine(
             &mut out,
             &mut cluster_size,
             &mut histogram_symbols[i..],
-            &mut clusters,
+            &mut batch_clusters,
             &mut pairs,
             num_to_combine,
             num_to_combine,
             max_histograms,
             pairs_capacity,
         );
-        num_clusters += n;
+        clusters.extend_from_slice(&batch_clusters[..n]);
         i += num_to_combine;
     }
+    let mut num_clusters = clusters.len();
 
     if std::env::var("BROTLI_HIER_CLUST").as_deref() != Ok("0") {
         num_clusters = hier_reduce(
@@ -773,7 +725,7 @@ fn find_blocks(
         let ix = byte_ix * bitmap_len;
         let symbol = usize::from(data[byte_ix]);
         let insert_cost_ix = symbol * num_histograms;
-        let mut min_cost = 1e30f32;
+        let mut min_cost = 1e99f64;
         let mut block_switch_cost: CostF = block_switch_bitcost as CostF;
         for k in 0..num_histograms {
             cost[k] += insert_cost[insert_cost_ix + k];
@@ -783,7 +735,7 @@ fn find_blocks(
             }
         }
         if byte_ix < 2000 {
-            block_switch_cost *= 0.77f32 + (0.07f32 / 2000.0) * byte_ix as CostF;
+            block_switch_cost *= 0.77 + (0.07 / 2000.0) * byte_ix as CostF;
         }
         for k in 0..num_histograms {
             cost[k] -= min_cost;
@@ -1160,8 +1112,8 @@ fn split_byte_vector_uncached(
     let mut num_blocks = 0usize;
     let alphabet_size = data_size;
     let max_histograms_buf = num_histograms;
-    let mut insert_cost = vec![0.0f32; alphabet_size * max_histograms_buf];
-    let mut cost = vec![0.0f32; num_histograms];
+    let mut insert_cost = vec![0.0f64; alphabet_size * max_histograms_buf];
+    let mut cost = vec![0.0f64; num_histograms];
     let bitmaplen = (num_histograms + 7) >> 3;
     let mut switch_signal = vec![0u8; length * bitmaplen];
     for _ in 0..iters {

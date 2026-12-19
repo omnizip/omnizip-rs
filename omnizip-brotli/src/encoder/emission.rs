@@ -29,9 +29,8 @@ use crate::from_spec_encoder::env_flag;
 use crate::from_spec_encoder::{
     block_length_code, brotli_quality_config, build_greedy_bank, build_rle_sequence,
     build_symbol_stream, canonical_with_reverse, decide_literal_contexts, distance_extra_bits,
-    lit_split_forced_now, override_lengths_for_simple_form, parse_input_with_offset, reverse_bits,
-    split_cmd_symbols_optimal, split_literals, split_symbol_stream_optimal,
-    write_block_switch_header, write_context_map, write_simple_form_table, write_simple_one_symbol,
+    lit_split_forced_now, parse_input_with_offset, reverse_bits, split_cmd_symbols_optimal,
+    split_literals, split_symbol_stream_optimal, write_block_switch_header, write_context_map,
     write_varlen_uint8, zopfli_max_len, Command, RepBuffer, CL_CODE_TO_WIRE,
     CODE_LENGTH_CODE_ORDER, K_STATIC_CONTEXT_MAP_COMPLEX_UTF8, LIT0, MAX_BACKWARD_DISTANCE,
     MIN_MATCH, NTREES_COMPLEX_UTF8,
@@ -303,6 +302,28 @@ pub(crate) fn emit_metablock_from_commands(
         write_varlen_uint8(bw, 0); // NBLTYPESD = 1
         return;
     };
+    if let Ok(path) = std::env::var("BROTLI_DUMP_SYMS") {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::File::create(&path) {
+            let _ = writeln!(f, "CFG {} {}", dist_cfg.npostfix, dist_cfg.ndirect_code);
+            for &s in &stream.cmd_symbols {
+                let _ = writeln!(f, "C {s}");
+            }
+            for (i, &s) in stream.dist_symbols.iter().enumerate() {
+                let _ = write!(f, "D {s}");
+                if let Some(extra) = stream.dist_extras.get(i) {
+                    let _ = write!(f, " {extra}");
+                }
+                if let Some(ctx) = stream.dist_ctxs.get(i) {
+                    let _ = write!(f, " {ctx}");
+                }
+                let _ = writeln!(f);
+            }
+            for &b in &stream.literals {
+                let _ = writeln!(f, "L {b}");
+            }
+        }
+    }
 
     // --- Command block splitting (BrotliBuildMetaBlock cmd pass) ---
     // Splits buy ~2KB (0.07%) on binary q5 for ~18% of encode —
@@ -548,12 +569,15 @@ pub(crate) fn emit_metablock_from_commands(
         .collect();
     // Context mode selection: UTF8 (2) for text-like input, LSB6 (0) otherwise.
     // UTF8 gives better context separation for multi-byte chars and ASCII text.
-    let context_mode: u32 = if use_context && is_text_like(input) {
-        2 // UTF8
-    } else if quality >= 10 {
-        // Reference ChooseContextMode: q10+ non-UTF8 input gets the
-        // SIGNED prior (sign-aware buckets of both previous bytes).
-        3 // SIGNED
+    let context_mode: u32 = if quality >= 10 {
+        // Reference `ChooseContextMode` (encode.c): q10+ non-mostly-UTF8
+        // data (BrotliIsMostlyUTF8, kMinUTF8Ratio 0.75) gets SIGNED,
+        // otherwise UTF8.
+        if crate::encoder::zopfli_hq::is_mostly_utf8(input) {
+            2 // UTF8
+        } else {
+            3 // SIGNED
+        }
     } else {
         // Reference ChooseContextMode: UTF8 for ALL input below q10
         // (SIGNED is the q10+ branch). Measured vs our old LSB6 for
@@ -712,6 +736,16 @@ pub(crate) fn emit_metablock_from_commands(
                     };
                     p1 = new_p1;
                 }
+            }
+        }
+    }
+
+    if let Ok(path) = std::env::var("BROTLI_DUMP_LHIST") {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::File::create(&path) {
+            for row in &bc_hists {
+                let s: Vec<String> = row.iter().map(|v| v.to_string()).collect();
+                let _ = writeln!(f, "{}", s.join(" "));
             }
         }
     }
@@ -889,8 +923,24 @@ pub(crate) fn emit_metablock_from_commands(
                 cmap_r = symbols.iter().map(|&sy| sy as u8).collect();
             }
         }
-        let (cmap, tree_count, winner_a) = if cost_r < cost_a && cost_r < cost_b && cost_r < cost_c
-        {
+        let forced_assign = std::env::var("BROTLI_ASSIGN").ok();
+        let (cmap, tree_count, winner_a) = if forced_assign.as_deref() == Some("r") {
+            (cmap_r, count_r, false)
+        } else if forced_assign.as_deref() == Some("b") {
+            (cmap_b, count_b, false)
+        } else if forced_assign.as_deref() == Some("c") {
+            (cmap_c, count_c, false)
+        } else if forced_assign.as_deref() == Some("a") {
+            (
+                cmap_a.clone(),
+                cmap_a
+                    .iter()
+                    .copied()
+                    .max()
+                    .map_or(1, |m| usize::from(m) + 1),
+                true,
+            )
+        } else if cost_r < cost_a && cost_r < cost_b && cost_r < cost_c {
             (cmap_r, count_r, false)
         } else if cost_c < cost_a && cost_c < cost_b {
             (cmap_c, count_c, false)
@@ -910,7 +960,10 @@ pub(crate) fn emit_metablock_from_commands(
         ASSIGN_A_WON.with(|c| c.set(winner_a));
         if env_flag!("BROTLI_DBG_CTX") {
             eprintln!(
-                "ASSIGN cost_a={cost_a:.0} cost_b={cost_b:.0} cost_c={cost_c:.0} cost_r={cost_r:.0} trees={tree_count}"
+                "ASSIGN cost_a={cost_a:.0} cost_b={cost_b:.0} cost_c={cost_c:.0} cost_r={cost_r:.0} trees={tree_count} count_a={} count_b={} count_c={} count_r={count_r}",
+                cmap_a.iter().copied().max().map_or(1, |m| usize::from(m) + 1),
+                count_b,
+                count_c,
             );
         }
         lit_ctx_map.clear();
@@ -970,30 +1023,36 @@ pub(crate) fn emit_metablock_from_commands(
     write_varlen_uint8(bw, nbltypes_l - 1); // NBLTYPESL
     let mut lit_bt_wire: Vec<(u32, u8)> = Vec::new();
     let mut lit_bl_wire: Vec<(u32, u8)> = Vec::new();
+    let mut lit_type_codes: Vec<u8> = Vec::new();
     if nbltypes_l > 1 {
-        let lit_switch_types: Vec<u8> = lit_block_types
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i > 0)
-            .map(|(_, &t)| t)
-            .collect();
-        let (bt, bl) = write_block_switch_header(bw, nbltypes_l, &lit_block_len, &lit_switch_types);
+        let (bt, bl, tcs) =
+            write_block_switch_header(bw, nbltypes_l, &lit_block_len, &lit_block_types);
         lit_bt_wire = bt;
         lit_bl_wire = bl;
+        lit_type_codes = tcs;
+    }
+    if env_flag!("BROTLI_DUMP_BITS") {
+        eprintln!(
+            "BITS litbsw={}",
+            (bw.out.len() as u64) * 8 + u64::from(bw.nbits)
+        );
     }
     write_varlen_uint8(bw, nbltypes_c - 1); // NBLTYPESI
     let mut cmd_bt_wire: Vec<(u32, u8)> = Vec::new();
     let mut cmd_bl_wire: Vec<(u32, u8)> = Vec::new();
+    let mut cmd_type_codes: Vec<u8> = Vec::new();
     if nbltypes_c > 1 {
-        let cmd_switch_types: Vec<u8> = cmd_block_types
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i > 0)
-            .map(|(_, &t)| t)
-            .collect();
-        let (bt, bl) = write_block_switch_header(bw, nbltypes_c, &cmd_block_len, &cmd_switch_types);
+        let (bt, bl, tcs) =
+            write_block_switch_header(bw, nbltypes_c, &cmd_block_len, &cmd_block_types);
         cmd_bt_wire = bt;
         cmd_bl_wire = bl;
+        cmd_type_codes = tcs;
+    }
+    if env_flag!("BROTLI_DUMP_BITS") {
+        eprintln!(
+            "BITS cmdbsw={}",
+            (bw.out.len() as u64) * 8 + u64::from(bw.nbits)
+        );
     }
     // --- Distance block splitting: NBLTYPES_D > 1 with per-block-type
     // context maps (before NPOSTFIX per the wire order). ---
@@ -1151,19 +1210,21 @@ pub(crate) fn emit_metablock_from_commands(
     write_varlen_uint8(bw, nbltypes_d - 1); // NBLTYPESD
     let mut dist_bt_wire: Vec<(u32, u8)> = Vec::new();
     let mut dist_bl_wire: Vec<(u32, u8)> = Vec::new();
+    let mut dist_type_codes: Vec<u8> = Vec::new();
     if nbltypes_d > 1 {
-        let dist_switch_types: Vec<u8> = dist_block_types
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i > 0)
-            .map(|(_, &t)| t)
-            .collect();
-        let (bt, bl) =
-            write_block_switch_header(bw, nbltypes_d, &dist_block_len, &dist_switch_types);
+        let (bt, bl, tcs) =
+            write_block_switch_header(bw, nbltypes_d, &dist_block_len, &dist_block_types);
         dist_bt_wire = bt;
         dist_bl_wire = bl;
+        dist_type_codes = tcs;
     }
 
+    if env_flag!("BROTLI_DUMP_BITS") {
+        eprintln!(
+            "BITS blocksw={}",
+            (bw.out.len() as u64) * 8 + u64::from(bw.nbits)
+        );
+    }
     bw.write_bits(dist_cfg.npostfix as u32, 2); // NPOSTFIX
     bw.write_bits(dist_cfg.ndirect_code as u32, 4); // NDMOEM
 
@@ -1172,9 +1233,21 @@ pub(crate) fn emit_metablock_from_commands(
         bw.write_bits(context_mode, 2);
     }
 
+    if env_flag!("BROTLI_DUMP_BITS") {
+        eprintln!(
+            "BITS ctxmodes={}",
+            (bw.out.len() as u64) * 8 + u64::from(bw.nbits)
+        );
+    }
     write_varlen_uint8(bw, ntrees_l - 1); // NTREESL
     if ntrees_l > 1 {
         write_context_map(bw, &lit_ctx_map, ntrees_l);
+    }
+    if env_flag!("BROTLI_DUMP_BITS") {
+        eprintln!(
+            "BITS litcmap={}",
+            (bw.out.len() as u64) * 8 + u64::from(bw.nbits)
+        );
     }
     // Distance context modeling (RFC 7932 §9.6): NTREES_D = 2 with the
     // context derived from copy length (kCmdLut.context = (len>4)?3:len-2).
@@ -1189,182 +1262,254 @@ pub(crate) fn emit_metablock_from_commands(
         } else {
             1
         };
-    // Distance context trees over per-(block, context) buckets, with
-    // unused trees pruned and a cost gate against the single-tree
-    // variant. Written after the literal context map per wire order.
     let dist_alphabet = dist_cfg.alphabet_size();
     let nb_d = nbltypes_d as usize;
-    // Per-(block, context) histograms only when symbols fit the fixed
-    // 256-wide buckets (NPOSTFIX > 0 alphabets can reach 520).
-    let dist_bc_ok =
-        dist_alphabet <= 256 && stream.dist_symbols.iter().all(|&s| (s as usize) < 256);
-    let mut dist_bc_hists: Vec<[u32; 256]> = if dist_bc_ok {
-        vec![[0u32; 256]; nb_d * 4]
-    } else {
-        vec![[0u32; 256]; 1]
-    };
-    if dist_bc_ok {
-        let mut blk = 0usize;
-        for (idx, (&sym, &ctx)) in stream
-            .dist_symbols
-            .iter()
-            .zip(stream.dist_ctxs.iter())
-            .enumerate()
-        {
-            while blk + 1 < dist_boundaries.len() && idx >= dist_boundaries[blk + 1] {
-                blk += 1;
-            }
-            let ty = *dist_block_types.get(blk).unwrap_or(&(blk as u8)) as usize;
-            dist_bc_hists[(ty << 2) + ctx as usize][sym as usize] += 1;
-        }
-    }
-    let ent = |h: &[u32; 256]| -> f64 {
-        let t: u64 = h.iter().map(|&x| u64::from(x)).sum();
-        if t == 0 {
-            return 0.0;
-        }
-        let mut e = 0.0f64;
-        for &v in h.iter() {
-            if v > 0 {
-                e -= v as f64 * (v as f64 / t as f64).log2();
-            }
-        }
-        e
-    };
-    let mut global_hist = [0u32; 256];
-    if dist_bc_ok {
-        for h in &dist_bc_hists {
-            for (s, &v) in h.iter().enumerate() {
-                global_hist[s] += v;
-            }
-        }
-    }
-    // Cost gates: (A) single tree, (B) per-(block,ctx) clustered trees.
-    let global_hist = if dist_bc_ok {
-        global_hist
-    } else {
-        let mut g = [0u32; 256];
-        for &s in &stream.dist_symbols {
-            if (s as usize) < 256 {
-                g[s as usize] += 1;
-            }
-        }
-        g
-    };
-    let cost_a = ent(&global_hist) + 70.0 + if dist_bc_ok { 0.0 } else { 1.0e9 };
-    // Reference split clusters freely; the in-house DP's 4-tree cap
-    // was tuned to its 4 blocks. Scaled tree counts pay off from q5
-    // on code-like text (rustsrc q9 -1.2KB, FITS q9 -5.9KB, csv-real
-    // q5/q9 -0.5/-0.7KB; 100KB CI fixtures neutral).
-    let shared_k = if ref_dist_split {
-        (nb_d * 4).clamp(2, 32)
-    } else {
-        ntrees_d.min(4) as usize
-    };
-    let cmap_bc = if env_flag!("BROTLI_STATS") {
-        let t = std::time::Instant::now();
-        let r = crate::encoder::context::cluster_contexts(&dist_bc_hists, shared_k);
-        eprintln!(
-            "STATS cluster_dist rows={} {:.2}s",
-            dist_bc_hists.len(),
-            t.elapsed().as_secs_f64()
-        );
-        r
-    } else if ref_dist_split && quality >= 10 {
-        // Cost-driven clustering (the reference ClusterHistograms PQ
-        // combiner) picks the tree count by PopulationCost instead of a
-        // fixed k — the greedy k=32 produced 31 trees where the
-        // reference emits ~8, paying the difference back in headers.
-        let mut hists: Vec<crate::encoder::block_splitter::Hist> = dist_bc_hists
-            .iter()
-            .map(|h| {
-                let mut x = crate::encoder::block_splitter::Hist::new(256);
-                x.data.copy_from_slice(h);
-                x.total = h.iter().map(|&v| u64::from(v)).sum();
-                x.recompute_cost();
-                x
-            })
-            .collect();
-        let (_merged, assign) =
-            crate::encoder::block_splitter::cluster_histograms(&hists, shared_k);
-        assign.iter().map(|&a| a as u8).collect()
-    } else {
-        crate::encoder::context::cluster_contexts(&dist_bc_hists, shared_k)
-    };
-    let used_count = {
-        let mut hists: Vec<[u32; 256]> = vec![[0u32; 256]; shared_k];
-        for (i, h) in dist_bc_hists.iter().enumerate() {
-            for (s, &v) in h.iter().enumerate() {
-                hists[usize::from(cmap_bc[i])][s] += v;
-            }
-        }
-        hists.iter().filter(|h| h.iter().sum::<u32>() > 0).count()
-    };
-    let cost_b: f64 = {
-        let mut hists: Vec<[u32; 256]> = vec![[0u32; 256]; shared_k];
-        for (i, h) in dist_bc_hists.iter().enumerate() {
-            for (s, &v) in h.iter().enumerate() {
-                if v > 0 {
-                    hists[cmap_bc[i] as usize][s] += v;
-                }
-            }
-        }
-        hists.iter().map(|h| ent(h)).sum::<f64>()
-            + used_count as f64 * 70.0
-            + nb_d as f64 * 4.0 * 2.0
-    };
+    let ref_dist_cluster = ref_dist_split && quality >= 10;
     let mut dist_freqs_per_ctx: Vec<Vec<u32>>;
     let mut ntrees_d_out: u32;
     let mut dist_cmap_full: Vec<u8>;
-    if env_flag!("BROTLI_DBG_DCLUST") {
-        eprintln!(
-            "DCLUST cost_a={cost_a:.1} cost_b={cost_b:.1} used={used_count} rows={} k={shared_k} nb_d={nb_d} ref={ref_dist_split}",
-            dist_bc_hists.len()
-        );
-    }
-    if cost_b < cost_a {
-        dist_freqs_per_ctx = vec![vec![0u32; dist_alphabet]; shared_k];
-        for (i, h) in dist_bc_hists.iter().enumerate() {
-            for (s, &v) in h.iter().enumerate() {
-                if v > 0 && s < dist_alphabet {
-                    dist_freqs_per_ctx[cmap_bc[i] as usize][s] += v;
+    if ref_dist_cluster {
+        // Reference `BrotliBuildMetaBlock`: per-(distance block type,
+        // copy-length context) histograms over the FULL distance
+        // alphabet, clustered with `BrotliClusterHistogramsDistance`
+        // (max_histograms 256) — no in-house cost gate.
+        let rows = nb_d * 4;
+        let mut hists: Vec<crate::encoder::block_splitter::Hist> = (0..rows)
+            .map(|_| crate::encoder::block_splitter::Hist::new(dist_alphabet))
+            .collect();
+        for h in hists.iter_mut() {
+            h.total = 0;
+        }
+        {
+            let mut blk = 0usize;
+            for (idx, (&sym, &ctx)) in stream
+                .dist_symbols
+                .iter()
+                .zip(stream.dist_ctxs.iter())
+                .enumerate()
+            {
+                while blk + 1 < dist_boundaries.len() && idx >= dist_boundaries[blk + 1] {
+                    blk += 1;
+                }
+                let ty = *dist_block_types.get(blk).unwrap_or(&(blk as u8)) as usize;
+                let row = (ty << 2) + ctx as usize;
+                if (sym as usize) < dist_alphabet {
+                    hists[row].data[sym as usize] += 1;
+                    hists[row].total += 1;
                 }
             }
         }
-        dist_cmap_full = cmap_bc;
-        ntrees_d_out = shared_k as u32;
-        // Prune unused trees.
-        let used: Vec<bool> = dist_freqs_per_ctx
+        let (trees, assign) = crate::encoder::block_splitter::cluster_histograms(&hists, 256);
+        ntrees_d_out = trees.len().max(1) as u32;
+        dist_cmap_full = assign.iter().map(|&a| a as u8).collect();
+        dist_freqs_per_ctx = trees
             .iter()
-            .map(|f| f.iter().sum::<u32>() > 0)
+            .map(|t| {
+                let mut v = vec![0u32; dist_alphabet];
+                v.copy_from_slice(&t.data);
+                v
+            })
             .collect();
-        let mut remap = vec![0usize; shared_k];
-        let mut next = 0usize;
-        for (t, u) in used.iter().enumerate() {
-            if *u {
-                remap[t] = next;
-                next += 1;
+        if dist_freqs_per_ctx.is_empty() {
+            dist_freqs_per_ctx.push(vec![0u32; dist_alphabet]);
+        }
+        if env_flag!("BROTLI_DBG_DCLUST") {
+            eprintln!(
+                "DCLUST-ref rows={} ntrees={} cmap={:?}",
+                rows, ntrees_d_out, &dist_cmap_full
+            );
+        }
+    } else {
+        // Distance context trees over per-(block, context) buckets, with
+        // unused trees pruned and a cost gate against the single-tree
+        // variant. Written after the literal context map per wire order.
+        // Per-(block, context) histograms only when symbols fit the fixed
+        // 256-wide buckets (NPOSTFIX > 0 alphabets can reach 520).
+        let dist_bc_ok =
+            dist_alphabet <= 256 && stream.dist_symbols.iter().all(|&s| (s as usize) < 256);
+        let mut dist_bc_hists: Vec<[u32; 256]> = if dist_bc_ok {
+            vec![[0u32; 256]; nb_d * 4]
+        } else {
+            vec![[0u32; 256]; 1]
+        };
+        if dist_bc_ok {
+            let mut blk = 0usize;
+            for (idx, (&sym, &ctx)) in stream
+                .dist_symbols
+                .iter()
+                .zip(stream.dist_ctxs.iter())
+                .enumerate()
+            {
+                while blk + 1 < dist_boundaries.len() && idx >= dist_boundaries[blk + 1] {
+                    blk += 1;
+                }
+                let ty = *dist_block_types.get(blk).unwrap_or(&(blk as u8)) as usize;
+                dist_bc_hists[(ty << 2) + ctx as usize][sym as usize] += 1;
             }
         }
-        if next == 0 {
-            next = 1;
+        if let Ok(path) = std::env::var("BROTLI_DUMP_DHIST") {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::File::create(&path) {
+                for row in &dist_bc_hists {
+                    let s: Vec<String> = row[..64].iter().map(|v| v.to_string()).collect();
+                    let _ = writeln!(f, "{}", s.join(" "));
+                }
+            }
         }
-        dist_freqs_per_ctx = (0..shared_k)
-            .filter(|&t| used[t])
-            .map(|t| std::mem::take(&mut dist_freqs_per_ctx[t]))
-            .collect();
-        for e in dist_cmap_full.iter_mut() {
-            *e = remap[usize::from(*e)].min(next - 1) as u8;
+        let ent = |h: &[u32; 256]| -> f64 {
+            let t: u64 = h.iter().map(|&x| u64::from(x)).sum();
+            if t == 0 {
+                return 0.0;
+            }
+            let mut e = 0.0f64;
+            for &v in h.iter() {
+                if v > 0 {
+                    e -= v as f64 * (v as f64 / t as f64).log2();
+                }
+            }
+            e
+        };
+        let mut global_hist = [0u32; 256];
+        if dist_bc_ok {
+            for h in &dist_bc_hists {
+                for (s, &v) in h.iter().enumerate() {
+                    global_hist[s] += v;
+                }
+            }
         }
-        ntrees_d_out = next as u32;
-    } else {
-        dist_freqs_per_ctx = vec![global_hist.to_vec()];
-        dist_cmap_full = vec![0u8; nb_d * 4];
-        ntrees_d_out = 1;
+        // Cost gates: (A) single tree, (B) per-(block,ctx) clustered trees.
+        let global_hist = if dist_bc_ok {
+            global_hist
+        } else {
+            let mut g = [0u32; 256];
+            for &s in &stream.dist_symbols {
+                if (s as usize) < 256 {
+                    g[s as usize] += 1;
+                }
+            }
+            g
+        };
+        let cost_a = ent(&global_hist) + 70.0 + if dist_bc_ok { 0.0 } else { 1.0e9 };
+        // Reference split clusters freely; the in-house DP's 4-tree cap
+        // was tuned to its 4 blocks. Scaled tree counts pay off from q5
+        // on code-like text (rustsrc q9 -1.2KB, FITS q9 -5.9KB, csv-real
+        // q5/q9 -0.5/-0.7KB; 100KB CI fixtures neutral).
+        let shared_k = if ref_dist_split {
+            (nb_d * 4).clamp(2, 32)
+        } else {
+            ntrees_d.min(4) as usize
+        };
+        let cmap_bc = if env_flag!("BROTLI_STATS") {
+            let t = std::time::Instant::now();
+            let r = crate::encoder::context::cluster_contexts(&dist_bc_hists, shared_k);
+            eprintln!(
+                "STATS cluster_dist rows={} {:.2}s",
+                dist_bc_hists.len(),
+                t.elapsed().as_secs_f64()
+            );
+            r
+        } else if ref_dist_split && quality >= 10 {
+            // Cost-driven clustering (the reference ClusterHistograms PQ
+            // combiner) picks the tree count by PopulationCost instead of a
+            // fixed k — the greedy k=32 produced 31 trees where the
+            // reference emits ~8, paying the difference back in headers.
+            let mut hists: Vec<crate::encoder::block_splitter::Hist> = dist_bc_hists
+                .iter()
+                .map(|h| {
+                    let mut x = crate::encoder::block_splitter::Hist::new(256);
+                    x.data.copy_from_slice(h);
+                    x.total = h.iter().map(|&v| u64::from(v)).sum();
+                    x.recompute_cost();
+                    x
+                })
+                .collect();
+            let (_merged, assign) =
+                crate::encoder::block_splitter::cluster_histograms(&hists, shared_k);
+            assign.iter().map(|&a| a as u8).collect()
+        } else {
+            crate::encoder::context::cluster_contexts(&dist_bc_hists, shared_k)
+        };
+        let used_count = {
+            let mut hists: Vec<[u32; 256]> = vec![[0u32; 256]; shared_k];
+            for (i, h) in dist_bc_hists.iter().enumerate() {
+                for (s, &v) in h.iter().enumerate() {
+                    hists[usize::from(cmap_bc[i])][s] += v;
+                }
+            }
+            hists.iter().filter(|h| h.iter().sum::<u32>() > 0).count()
+        };
+        let cost_b: f64 = {
+            let mut hists: Vec<[u32; 256]> = vec![[0u32; 256]; shared_k];
+            for (i, h) in dist_bc_hists.iter().enumerate() {
+                for (s, &v) in h.iter().enumerate() {
+                    if v > 0 {
+                        hists[cmap_bc[i] as usize][s] += v;
+                    }
+                }
+            }
+            hists.iter().map(|h| ent(h)).sum::<f64>()
+                + used_count as f64 * 70.0
+                + nb_d as f64 * 4.0 * 2.0
+        };
+        if env_flag!("BROTLI_DBG_DCLUST") {
+            eprintln!(
+                "DCLUST cost_a={cost_a:.1} cost_b={cost_b:.1} used={used_count} rows={} k={shared_k} nb_d={nb_d} ref={ref_dist_split}",
+                dist_bc_hists.len()
+            );
+        }
+        if cost_b < cost_a {
+            dist_freqs_per_ctx = vec![vec![0u32; dist_alphabet]; shared_k];
+            for (i, h) in dist_bc_hists.iter().enumerate() {
+                for (s, &v) in h.iter().enumerate() {
+                    if v > 0 && s < dist_alphabet {
+                        dist_freqs_per_ctx[cmap_bc[i] as usize][s] += v;
+                    }
+                }
+            }
+            dist_cmap_full = cmap_bc;
+            ntrees_d_out = shared_k as u32;
+            // Prune unused trees.
+            let used: Vec<bool> = dist_freqs_per_ctx
+                .iter()
+                .map(|f| f.iter().sum::<u32>() > 0)
+                .collect();
+            let mut remap = vec![0usize; shared_k];
+            let mut next = 0usize;
+            for (t, u) in used.iter().enumerate() {
+                if *u {
+                    remap[t] = next;
+                    next += 1;
+                }
+            }
+            if next == 0 {
+                next = 1;
+            }
+            dist_freqs_per_ctx = (0..shared_k)
+                .filter(|&t| used[t])
+                .map(|t| std::mem::take(&mut dist_freqs_per_ctx[t]))
+                .collect();
+            for e in dist_cmap_full.iter_mut() {
+                *e = remap[usize::from(*e)].min(next - 1) as u8;
+            }
+            ntrees_d_out = next as u32;
+        } else {
+            dist_freqs_per_ctx = vec![global_hist.to_vec()];
+            dist_cmap_full = vec![0u8; nb_d * 4];
+            ntrees_d_out = 1;
+        }
+    }
+    if env_flag!("BROTLI_DBG_DCLUST") {
+        eprintln!("DCMAP ntrees={ntrees_d_out} cmap={:?}", &dist_cmap_full);
     }
     write_varlen_uint8(bw, ntrees_d_out - 1); // NTREESD
     if ntrees_d_out > 1 {
         write_context_map(bw, &dist_cmap_full, ntrees_d_out);
+    }
+    if env_flag!("BROTLI_DUMP_BITS") {
+        eprintln!(
+            "BITS distcmap={}",
+            (bw.out.len() as u64) * 8 + u64::from(bw.nbits)
+        );
     }
     ntrees_d = ntrees_d_out;
     let dist_ctx_tree_of = |blk: usize, ctx: u8| -> usize {
@@ -1468,32 +1613,28 @@ pub(crate) fn emit_metablock_from_commands(
     // Build per-tree literal Huffman tables.
     let mut lit_lengths_per_tree: Vec<omnizip_codecs::HuffmanLengths> =
         Vec::with_capacity(lit_freqs.len());
-    lit_lengths_per_tree.extend(
-        lit_freqs
-            .iter()
-            .map(|freq| omnizip_codecs::HuffmanLengths::build(freq, 15)),
-    );
+    lit_lengths_per_tree.extend(lit_freqs.iter().map(|freq| ref_huffman_lengths(freq, 15)));
     let mut cmd_lengths_per_block: Vec<omnizip_codecs::HuffmanLengths> =
         Vec::with_capacity(cmd_freqs_per_block.len());
     cmd_lengths_per_block.extend(
         cmd_freqs_per_block
             .iter()
-            .map(|freq| omnizip_codecs::HuffmanLengths::build(freq, 15)),
+            .map(|freq| ref_huffman_lengths(freq, 15)),
     );
-    let cmd_lengths = omnizip_codecs::HuffmanLengths::build(&cmd_freq, 15);
+    let cmd_lengths = ref_huffman_lengths(&cmd_freq, 15);
     let dist_lengths_per_ctx: Vec<omnizip_codecs::HuffmanLengths> = if ntrees_d > 1 {
         let mut v: Vec<omnizip_codecs::HuffmanLengths> =
             Vec::with_capacity(dist_freqs_per_ctx.len());
         v.extend(
             dist_freqs_per_ctx
                 .iter()
-                .map(|freq| omnizip_codecs::HuffmanLengths::build(freq, 15)),
+                .map(|freq| ref_huffman_lengths(freq, 15)),
         );
         v
     } else {
-        vec![omnizip_codecs::HuffmanLengths::build(&dist_freq, 15)]
+        vec![ref_huffman_lengths(&dist_freq, 15)]
     };
-    let dist_lengths = omnizip_codecs::HuffmanLengths::build(&dist_freq, 15);
+    let dist_lengths = ref_huffman_lengths(&dist_freq, 15);
 
     // Diagnostic: entropy breakdown of the final symbol streams.
     if env_flag!("BROTLI_STATS") {
@@ -1610,18 +1751,6 @@ pub(crate) fn emit_metablock_from_commands(
         eprintln!("STATS top distances: {:?}", &top);
     }
 
-    // Override code lengths for sparse LITERAL trees (2-4 symbols) when
-    // using multi-tree context modeling (NTREES > 1). Context-clustered
-    // trees can have very few symbols, and the complex form RLE encoding
-    // produces wire-format mismatches for these sparse tables. Simple
-    // form avoids the RLE path entirely. Only applied to literal trees
-    // (not command/distance) to avoid ratio regression on those tables.
-    if ntrees > 1 {
-        for tree in &mut lit_lengths_per_tree {
-            override_lengths_for_simple_form(&mut tree.lengths, 256);
-        }
-    }
-
     let lit_codes_per_tree: Vec<Vec<(u32, u8)>> = lit_lengths_per_tree
         .iter()
         .map(canonical_with_reverse)
@@ -1663,6 +1792,12 @@ pub(crate) fn emit_metablock_from_commands(
     for tree in &lit_lengths_per_tree {
         write_huffman_table(bw, tree, 256);
     }
+    if env_flag!("BROTLI_DUMP_BITS") {
+        eprintln!(
+            "BITS littrees={}",
+            (bw.out.len() as u64) * 8 + u64::from(bw.nbits)
+        );
+    }
     if env_flag!("BROTLI_DUMP_CMDTREE") {
         for tree in &cmd_lengths_per_block {
             let lens: Vec<String> = tree
@@ -1678,6 +1813,12 @@ pub(crate) fn emit_metablock_from_commands(
     for tree in &cmd_lengths_per_block {
         write_huffman_table(bw, tree, 704);
     }
+    if env_flag!("BROTLI_DUMP_BITS") {
+        eprintln!(
+            "BITS cmdtrees={}",
+            (bw.out.len() as u64) * 8 + u64::from(bw.nbits)
+        );
+    }
     for (ti, tree) in dist_lengths_per_ctx.iter().enumerate() {
         if env_flag!("BROTLI_DBG_DC") {
             let lens: Vec<String> = tree
@@ -1690,6 +1831,12 @@ pub(crate) fn emit_metablock_from_commands(
             eprintln!("DCTREE[{ti}] lens={}", lens.join(","));
         }
         write_huffman_table(bw, tree, dist_alphabet);
+    }
+    if env_flag!("BROTLI_DUMP_BITS") {
+        eprintln!(
+            "BITS disttrees={}",
+            (bw.out.len() as u64) * 8 + u64::from(bw.nbits)
+        );
     }
 
     // --- Encode commands + literals with per-context tree selection ---
@@ -1716,7 +1863,8 @@ pub(crate) fn emit_metablock_from_commands(
             let new_type = *cmd_block_types
                 .get(next_switch)
                 .unwrap_or(&(next_switch as u8)) as usize;
-            let (bt_code, bt_len) = cmd_bt_wire[new_type + 2];
+            let tc = usize::from(*cmd_type_codes.get(next_switch).unwrap_or(&0u8));
+            let (bt_code, bt_len) = cmd_bt_wire[tc];
             bw.write_bits(bt_code, u32::from(bt_len));
             let (c, extra, nbits) = block_length_code(cmd_block_len[next_switch]);
             let (bl_code, bl_len) = cmd_bl_wire[c];
@@ -1821,7 +1969,8 @@ pub(crate) fn emit_metablock_from_commands(
                         bw.out.len() * 8 + bw.nbits as usize
                     );
                     }
-                    let (bt_code, bt_len) = lit_bt_wire[new_type + 2];
+                    let tc = usize::from(*lit_type_codes.get(lit_next_switch).unwrap_or(&0u8));
+                    let (bt_code, bt_len) = lit_bt_wire[tc];
                     bw.write_bits(bt_code, u32::from(bt_len));
                     let (c, extra, nbits) = block_length_code(lit_block_len[lit_next_switch]);
                     let (bl_code, bl_len) = lit_bl_wire[c];
@@ -1901,7 +2050,9 @@ pub(crate) fn emit_metablock_from_commands(
                             .get(dist_next_switch)
                             .unwrap_or(&(dist_next_switch as u8))
                             as usize;
-                        let (bt_code, bt_len) = dist_bt_wire[new_type + 2];
+                        let tc =
+                            usize::from(*dist_type_codes.get(dist_next_switch).unwrap_or(&0u8));
+                        let (bt_code, bt_len) = dist_bt_wire[tc];
                         bw.write_bits(bt_code, u32::from(bt_len));
                         let (c, extra, nbits) = block_length_code(dist_block_len[dist_next_switch]);
                         let (bl_code, bl_len) = dist_bl_wire[c];
@@ -1971,6 +2122,12 @@ pub(crate) fn emit_metablock_from_commands(
             }
         }
     }
+    if env_flag!("BROTLI_DUMP_BITS") {
+        eprintln!(
+            "BITS data={}",
+            (bw.out.len() as u64) * 8 + u64::from(bw.nbits)
+        );
+    }
     if env_flag!("BROTLI_DBG_CTX") {
         eprintln!(
             "LIT0-final: zero-bit literals: {}",
@@ -1979,142 +2136,255 @@ pub(crate) fn emit_metablock_from_commands(
     }
 }
 
-/// Write a Huffman table (RFC 7932 §9.5).
-///
-/// Uses the complex form (HSKIP=0) for any alphabet size. The
-/// implementation does NOT emit RLE symbols (16/17), which is slightly
-/// wasteful for sparse code-length arrays but produces correct output.
-///
-/// The number of code-length entries written matches what the decoder
-/// will read: the decoder breaks its read loop once the code-length
-/// prefix code's "space" is fully consumed (sum of 32>>len = 32). We
-/// replicate that break here so the bit position after this table
-/// matches the decoder's expectation.
+/// Upstream `BrotliCreateHuffmanTree` (`entropy_encode.c`): the
+/// count-limited, depth-limited Huffman builder. Ties in count are
+/// broken by larger symbol index first (its `SortHuffmanTree`
+/// comparator is a total order), the merge picks the smaller total
+/// (left on ties), and on depth-limit failure the count floor is
+/// doubled and the tree rebuilt. `HuffmanLengths::build`'s package-merge
+/// gives equally efficient but differently shaped trees; this port
+/// gives the reference's exact depths so the emitted trees and data
+/// codes match `brotli -q 11`.
+pub(crate) fn ref_huffman_lengths(freq: &[u32], tree_limit: u8) -> omnizip_codecs::HuffmanLengths {
+    let length = freq.len();
+    if length == 0 {
+        return omnizip_codecs::HuffmanLengths {
+            lengths: Vec::new(),
+            max_length: 0,
+        };
+    }
+    let mut depth = vec![0u8; length];
+    // (total_count, index_left, index_right_or_value)
+    let mut tree: Vec<(u32, i32, i32)> = vec![(0u32, 0, 0); 2 * length + 2];
+    let sentinel = (u32::MAX, -1, -1);
+    let mut count_limit: u32 = 1;
+    loop {
+        let mut n = 0usize;
+        for i in (0..length).rev() {
+            if freq[i] != 0 {
+                let count = freq[i].max(count_limit);
+                tree[n] = (count, -1, i as i32);
+                n += 1;
+            }
+        }
+        if n == 0 {
+            // All-zero histogram: leave depths zero (callers add a
+            // fallback symbol before building).
+            break;
+        }
+        if n == 1 {
+            depth[tree[0].2 as usize] = 1;
+            break;
+        }
+        tree[..n].sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(&a.2)));
+        tree[n] = sentinel;
+        tree[n + 1] = sentinel;
+        let mut i = 0usize;
+        let mut j = n + 1;
+        for k in (1..n).rev() {
+            let left;
+            let right;
+            if tree[i].0 <= tree[j].0 {
+                left = i;
+                i += 1;
+            } else {
+                left = j;
+                j += 1;
+            }
+            if tree[i].0 <= tree[j].0 {
+                right = i;
+                i += 1;
+            } else {
+                right = j;
+                j += 1;
+            }
+            let j_end = 2 * n - k;
+            tree[j_end] = (
+                tree[left].0.wrapping_add(tree[right].0),
+                left as i32,
+                right as i32,
+            );
+            tree[j_end + 1] = sentinel;
+        }
+        if set_huffman_depth(2 * n - 1, &tree, &mut depth, tree_limit) {
+            break;
+        }
+        count_limit = count_limit.saturating_mul(2);
+    }
+    let max_length = depth.iter().copied().max().unwrap_or(0);
+    omnizip_codecs::HuffmanLengths {
+        lengths: depth,
+        max_length,
+    }
+}
+
+/// Upstream `BrotliSetDepth`: iterative in-order walk assigning leaf
+/// depths; returns false when any depth exceeds `max_depth`.
+fn set_huffman_depth(p0: usize, tree: &[(u32, i32, i32)], depth: &mut [u8], max_depth: u8) -> bool {
+    let mut stack = [-1i32; 16];
+    let mut level: i32 = 0;
+    let mut p = p0;
+    stack[0] = -1;
+    loop {
+        if tree[p].1 >= 0 {
+            level += 1;
+            if level as u8 > max_depth {
+                return false;
+            }
+            stack[level as usize] = tree[p].2;
+            p = tree[p].1 as usize;
+            continue;
+        } else {
+            depth[tree[p].2 as usize] = level as u8;
+        }
+        while level >= 0 && stack[level as usize] == -1 {
+            level -= 1;
+        }
+        if level < 0 {
+            return true;
+        }
+        p = stack[level as usize] as usize;
+        stack[level as usize] = -1;
+    }
+}
+
+/// Write a Huffman table (RFC 7932 §9.5), mirroring upstream
+/// `BuildAndStoreHuffmanTree` + `BrotliStoreHuffmanTree`
+/// (`brotli_bit_stream.c`):
+/// - 0/1 symbol: simple code with one symbol (`HSKIP=1`, NSYM=1).
+/// - 2..4 symbols: simple code via `StoreSimpleHuffmanTree` — symbols
+///   sorted by depth (ascending, selection order), 4-symbol trees carry
+///   the `tree_select` bit (`1` for lengths 1,2,3,3).
+/// - otherwise the complex form with the upstream leading-zero skip
+///   (`skip_some` ∈ {0,2,3}) and trailing-zero trim of the
+///   code-length-code lengths, then the RLE-encoded depth sequence.
 pub(crate) fn write_huffman_table(
     bw: &mut BitWriter,
     lengths: &omnizip_codecs::HuffmanLengths,
     alphabet: usize,
 ) {
-    let nonzero: Vec<usize> = lengths
-        .lengths
+    let nonzero: Vec<usize> = lengths.lengths[..alphabet]
         .iter()
         .enumerate()
         .filter(|(_, &l)| l > 0)
         .map(|(i, _)| i)
         .collect();
-    // Use simple form when the code lengths match a simple-form pattern.
-    // This avoids the complex form RLE path for sparse tables where it
-    // produces wire-format mismatches.
+    let bits_per_sym = ceil_log2_usize(alphabet);
     if nonzero.len() <= 1 {
+        // Upstream `BuildAndStoreHuffmanTree` count <= 1:
+        // BrotliWriteBits(4, 1) then max_bits of s4[0].
         let sym = nonzero.first().copied().unwrap_or(0);
-        write_simple_one_symbol(bw, alphabet, sym);
+        bw.write_bits(0b01, 2); // HSKIP = 1 (simple)
+        bw.write_bits(0, 2); // NSYM - 1 = 0
+        bw.write_bits(sym as u32, bits_per_sym);
         return;
     }
-    // Check if lengths match a simple-form assignment:
-    // NSYM=2: both length 1
-    // NSYM=3: first length 1, other two length 2
-    // NSYM=4: all length 2
-    let matches_simple = match nonzero.len() {
-        2 => lengths.lengths[nonzero[0]] == 1 && lengths.lengths[nonzero[1]] == 1,
-        3 => {
-            lengths.lengths[nonzero[0]] == 1
-                && lengths.lengths[nonzero[1]] == 2
-                && lengths.lengths[nonzero[2]] == 2
+    if nonzero.len() <= 4 {
+        // Upstream `StoreSimpleHuffmanTree`: sort symbols by depth
+        // ascending with the selection-sort swap order (strictly-less
+        // comparisons, matching the C loop), then write them.
+        let mut syms = nonzero;
+        let n = syms.len();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if lengths.lengths[syms[j]] < lengths.lengths[syms[i]] {
+                    syms.swap(i, j);
+                }
+            }
         }
-        4 => nonzero.iter().all(|&i| lengths.lengths[i] == 2),
-        _ => false,
-    };
-    if matches_simple {
-        write_simple_form_table(bw, alphabet, &nonzero);
+        bw.write_bits(0b01, 2); // HSKIP = 1 (simple)
+        bw.write_bits(n as u32 - 1, 2); // NSYM - 1
+        for &s in &syms {
+            bw.write_bits(s as u32, bits_per_sym);
+        }
+        if n == 4 {
+            let tree_select = u32::from(lengths.lengths[syms[0]] == 1);
+            bw.write_bits(tree_select, 1);
+        }
         return;
     }
 
-    // Complex form: HSKIP = 0.
-    bw.write_bits(0, 2);
+    // Complex form: the 2-bit `skip_some` field written below IS the
+    // HSKIP field (0 = skip none, 2/3 = skip that many order entries).
 
     let rle = build_rle_sequence(&lengths.lengths[..alphabet]);
 
-    // Build a sub-Huffman over the 18-symbol code-length alphabet,
-    // using frequencies from the RLE-compressed sequence (not the raw
-    // lengths). This accounts for symbols 16/17 in the code-length code.
+    // Build the code-length code over the 18-symbol code-length
+    // alphabet from the RLE sequence frequencies (symbols 16/17 count).
     let mut cl_freq = [0u32; 18];
     for &(sym, _) in &rle {
         cl_freq[usize::from(sym)] += 1;
     }
-    let cl_lengths = omnizip_codecs::HuffmanLengths::build(&cl_freq, 5);
+    let cl_lengths = ref_huffman_lengths(&cl_freq, 5);
     let cl_codes = cl_lengths.canonical_codes();
-
-    // When the code-length code has exactly one non-zero symbol, the
-    // decoder's single_symbol fast path reads 0 bits per occurrence.
-    // We detect this and write 0 bits below.
+    let num_codes = cl_freq.iter().filter(|&&f| f > 0).count();
     let cl_single = cl_lengths.lengths.iter().filter(|&&l| l > 0).count() == 1;
 
-    // Walk CODE_LENGTH_CODE_ORDER, emitting each code-length value via
-    // the fixed K_CL_PREFIX code. Stop early once the code-length prefix
-    // code's space is fully consumed (mirrors the decoder's break).
-    let mut space: u32 = 32;
-    let mut num_codes: u32 = 0;
-    for (i, &sym) in CODE_LENGTH_CODE_ORDER.iter().enumerate() {
-        let len = cl_lengths.lengths[usize::from(sym)];
-        let (wire, nbits) = CL_CODE_TO_WIRE[usize::from(len)];
-        if env_flag!("BROTLI_TREEDBG") {
-            eprintln!("WRHD i={i} v={len} bits={wire}/{nbits}");
-        }
-        bw.write_bits(wire, u32::from(nbits));
-
-        if len != 0 {
-            space = space.wrapping_sub(32u32 >> u32::from(len));
-            num_codes += 1;
-            // Decoder breaks when space.wrapping_sub(1) >= 32, i.e. when
-            // space has reached 0 (or underflowed, which can't happen
-            // for a valid prefix code).
-            if num_codes != 1 && space.wrapping_sub(1) >= 32 {
-                break;
-            }
+    // Upstream `BrotliStoreHuffmanTreeOfHuffmanTreeToBitMask`:
+    //   codes_to_store = 18 trimmed of trailing zeros (when
+    //   num_codes > 1); skip_some = 2 or 3 when the first entries in
+    //   CODE_LENGTH_CODE_ORDER have zero length.
+    let order_depth =
+        |i: usize| -> u8 { cl_lengths.lengths[usize::from(CODE_LENGTH_CODE_ORDER[i])] };
+    let mut codes_to_store = CODE_LENGTH_CODE_ORDER.len();
+    if num_codes > 1 {
+        while codes_to_store > 0 && order_depth(codes_to_store - 1) == 0 {
+            codes_to_store -= 1;
         }
     }
-
-    // Write the actual code lengths using the code-length Huffman code,
-    // emitting RLE symbols (16/17) from the pre-computed sequence.
-    // The decoder exits its read loop once the main prefix code's space
-    // is fully consumed (sum of 32768>>len = 32768). We replicate that
-    // break here so the bit position after this table matches.
-    let mut main_space: u32 = 32768;
-    let mut prev_code_len: u8 = 8;
-    let tdbg = env_flag!("BROTLI_TREEDBG");
-    for &(sym, extra) in &rle {
-        if tdbg {
-            eprintln!("WRCL sym={sym} extra={extra} space={main_space}");
+    let mut skip_some = 0usize;
+    if order_depth(0) == 0 && order_depth(1) == 0 {
+        skip_some = 2;
+        if order_depth(2) == 0 {
+            skip_some = 3;
         }
-        let (val, count) = match sym {
-            16 => (prev_code_len, 3 + extra as usize),
-            17 => (0u8, 3 + extra as usize),
-            v => (v, 1usize),
-        };
+    }
+    if env_flag!("BROTLI_TREEDBG") {
+        let mut space = 32i32;
+        let mut ncode = 0;
+        for i in skip_some..18 {
+            let d = order_depth(i);
+            if d != 0 {
+                space -= 32 >> d;
+                ncode += 1;
+            }
+        }
+        eprintln!("CLHDR num_codes={num_codes} skip={skip_some} store={codes_to_store} cl_single={cl_single} sim_space={space} sim_ncode={ncode} cl_lens={:?} freq={:?}", &cl_lengths.lengths, &cl_freq);
+    }
+    bw.write_bits(skip_some as u32, 2);
+    for i in skip_some..codes_to_store {
+        let sym = usize::from(CODE_LENGTH_CODE_ORDER[i]);
+        let (wire, nbits) = CL_CODE_TO_WIRE[usize::from(cl_lengths.lengths[sym])];
+        if env_flag!("BROTLI_TREEDBG") {
+            eprintln!(
+                "WRHD i={i} v={} bits={wire}/{nbits}",
+                cl_lengths.lengths[sym]
+            );
+        }
+        bw.write_bits(wire, u32::from(nbits));
+    }
 
+    // Upstream `BrotliStoreHuffmanTreeToBitMask`: each RLE symbol via
+    // the code-length-code tree (0 bits for the single-symbol case),
+    // then the 2/3 extra bits for symbols 16/17.
+    for &(sym, extra) in &rle {
         if !cl_single {
             let (code, clen) = cl_codes[usize::from(sym)];
             let wire = reverse_bits(code, clen);
             bw.write_bits(wire, u32::from(clen));
         }
-        // Extra bits for RLE symbols must be written even when
-        // cl_single is true (decoder reads 0 bits for the symbol
-        // itself via single_symbol fast path, but still reads the
-        // extra bits for symbols 16 and 17).
         if sym == 16 {
             bw.write_bits(extra as u32, 2);
         } else if sym == 17 {
             bw.write_bits(extra as u32, 3);
         }
-
-        if val != 0 {
-            prev_code_len = val;
-            for _ in 0..count {
-                main_space = main_space.wrapping_sub(32768u32 >> u32::from(val));
-                if main_space == 0 {
-                    return;
-                }
-            }
-        }
     }
+}
+
+/// ceil(log2(n)) for n >= 1 (the decoder's simple-code symbol width).
+fn ceil_log2_usize(n: usize) -> u32 {
+    if n <= 1 {
+        return 0;
+    }
+    usize::BITS - (n - 1).leading_zeros()
 }

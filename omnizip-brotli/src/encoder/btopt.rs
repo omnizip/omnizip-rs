@@ -540,6 +540,7 @@ fn backtrack(dp: &DpState, input: &[u8], dict_at: &[Option<(u32, u32, u32)>]) ->
                 insert_len: ins,
                 copy_len: wl,
                 distance: d,
+                dist_code: -1,
             });
             advances.push(dp.back_len[j]);
         } else {
@@ -547,6 +548,7 @@ fn backtrack(dp: &DpState, input: &[u8], dict_at: &[Option<(u32, u32, u32)>]) ->
                 insert_len: ins,
                 copy_len: dp.back_len[j],
                 distance: dp.back_dist[j],
+                dist_code: -1,
             });
             advances.push(dp.back_len[j]);
         }
@@ -564,6 +566,7 @@ fn backtrack(dp: &DpState, input: &[u8], dict_at: &[Option<(u32, u32, u32)>]) ->
             insert_len: (n - covered) as u32,
             copy_len: 0,
             distance: 0,
+            dist_code: -1,
         });
     }
     chain
@@ -603,8 +606,8 @@ pub(crate) fn parse_btopt_with(
         matches,
     );
 
-    let model1 =
-        CostModel::from_commands(input, &pass0, mlen_offset).with_positional_literals(&ctx_lits);
+    let model1 = CostModel::from_commands_whole(input, &pass0, mlen_offset)
+        .with_positional_literals(&ctx_lits);
     dp_pass(
         input,
         quality,

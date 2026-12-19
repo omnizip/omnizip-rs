@@ -250,6 +250,13 @@ pub struct Command {
     pub insert_len: u32,
     pub copy_len: u32,
     pub distance: u32,
+    /// Distance-code form chosen by the parser for emission: `-1` =
+    /// unspecified (the emitter picks a short code when one reproduces
+    /// the distance), `0..=15` = emit that distance short code, `16` =
+    /// emit the explicit (long/direct) form. The HQ Zopfli DP stores the
+    /// distance code it actually priced (`ZopfliNode`'s short code);
+    /// other parsers leave it unspecified.
+    pub dist_code: i16,
 }
 
 /// Four-slot repeat-distance ring buffer matching the decoder's state
@@ -931,14 +938,23 @@ pub(crate) fn build_symbol_stream(
         // unchanged by the implicit read/write-back). Disabled for
         // dictionary references (decoder doesn't compensate them).
         let implicit_copy_max = narrow_implicit_max;
-        let can_use_implicit = cmd.copy_len > 0
+        let hint = cmd.dist_code;
+        let implicit_ok = cmd.copy_len > 0
             && cmd.copy_len <= implicit_copy_max
             && !is_dict_ref
             && explicit_copies_remaining == 0
-            && cmd.distance == rep.rep_at(0)
             && cmd.insert_len <= 9
             && find_cmd_symbol_with_rep(cmd.insert_len, cmd.copy_len, Some(0))
                 .is_some_and(|sym| kCmdLut[sym].distance_code == 0);
+        let can_use_implicit = if hint >= 0 {
+            // HQ-parsed command: the DP priced its distance code
+            // (ZopfliNodeDistanceCode). Code 0 = last distance folds into
+            // the command symbol; every other code takes the explicit
+            // distance form. Non-zero short codes are emitted as-is.
+            hint == 0 && implicit_ok && cmd.distance == rep.rep_at(0)
+        } else {
+            implicit_ok && cmd.distance == rep.rep_at(0)
+        };
 
         let cmd_sym = if can_use_implicit {
             find_cmd_symbol_with_rep(cmd.insert_len, cmd.copy_len, Some(0))
@@ -974,6 +990,12 @@ pub(crate) fn build_symbol_stream(
                 // Chunk-start synchronization: long form only.
                 encode_distance(cmd.distance, dist_cfg)
             } else if no_short_codes {
+                encode_distance(cmd.distance, dist_cfg)
+            } else if hint >= 0 && hint <= 15 {
+                // Honour the distance code the HQ DP chose (its cost
+                // model priced exactly this symbol).
+                (hint as u32, 0)
+            } else if hint == 16 {
                 encode_distance(cmd.distance, dist_cfg)
             } else if let Some(code) = rep.find_short_code(cmd.distance) {
                 (code, 0)
@@ -1084,9 +1106,11 @@ pub(crate) fn search_distance_codes(commands: &[Command], mlen_offset: usize) ->
         let is_dict_ref = cmd.copy_len > 0
             && (cmd.distance as usize)
                 > (mlen_offset + output_pos).min(MAX_BACKWARD_DISTANCE as usize);
+        let hint = cmd.dist_code;
         let can_use_implicit = cmd.copy_len > 0
             && !is_dict_ref
             && cmd.distance == rep.rep_at(0)
+            && (hint < 0 || hint == 0)
             && cmd.insert_len <= 9
             && find_cmd_symbol_with_rep(cmd.insert_len, cmd.copy_len, Some(0))
                 .is_some_and(|sym| kCmdLut[sym].distance_code == 0);
@@ -1100,6 +1124,10 @@ pub(crate) fn search_distance_codes(commands: &[Command], mlen_offset: usize) ->
         if let Some(sym) = cmd_sym {
             if kCmdLut[sym].distance_code < 0 && cmd.copy_len > 0 {
                 let code = if is_dict_ref {
+                    cmd.distance + NUM_SHORT - 1
+                } else if hint >= 0 && hint <= 15 {
+                    hint as u32
+                } else if hint == 16 {
                     cmd.distance + NUM_SHORT - 1
                 } else if let Some(c) = rep.find_short_code(cmd.distance) {
                     c
@@ -2087,6 +2115,7 @@ fn optimal_parse_with_costs_ext(
                 insert_len,
                 copy_len,
                 distance: dist,
+                dist_code: -1,
             });
             pos += advance as usize;
             insert_start = pos;
@@ -2101,6 +2130,7 @@ fn optimal_parse_with_costs_ext(
             insert_len: (n - insert_start) as u32,
             copy_len: 0,
             distance: 0,
+            dist_code: -1,
         });
     }
 
@@ -3014,6 +3044,7 @@ fn zopfli_parse_ext(
             insert_len: (n - last_copy_end) as u32,
             copy_len: 0,
             distance: 0,
+            dist_code: -1,
         });
     }
     let mut pos = last_copy_end;
@@ -3041,6 +3072,7 @@ fn zopfli_parse_ext(
             insert_len,
             copy_len: back_len[pos],
             distance: back_dist[pos],
+            dist_code: -1,
         });
         // Walk src back through literal steps (u-jump) to the previous
         // copy end, or to 0. Literal nodes carry the run start in u[],
@@ -4711,6 +4743,7 @@ fn two_pass_parse(
             insert_len: n as u32,
             copy_len: 0,
             distance: 0,
+            dist_code: -1,
         }];
     }
 
@@ -4778,6 +4811,7 @@ fn two_pass_parse(
                     insert_len,
                     copy_len: best_copy,
                     distance: best_dist,
+                    dist_code: -1,
                 });
 
                 pos = best_pos + best_advance as usize;
@@ -4794,6 +4828,7 @@ fn two_pass_parse(
             insert_len: (n - insert_start) as u32,
             copy_len: 0,
             distance: 0,
+            dist_code: -1,
         });
     }
 
@@ -5946,6 +5981,7 @@ fn parse_input_with_offset_impl(
                     insert_len,
                     copy_len: clamped_copy,
                     distance,
+                    dist_code: -1,
                 });
                 if greedy_tier && distance <= max_dist {
                     // Newest-first ring (upstream distance_cache[0] =
@@ -6055,6 +6091,7 @@ fn parse_input_with_offset_impl(
             insert_len: trailing,
             copy_len: 0,
             distance: 0,
+            dist_code: -1,
         });
     }
 
@@ -6834,32 +6871,42 @@ fn split_cmd_symbols(cmd_symbols: &[usize], max_blocks: usize) -> Vec<usize> {
 }
 
 /// Write the per-category block-switch header (block-type tree +
-/// block-length tree + initial block length). Returns the wire code
-/// tables (bt, bl) for emitting mid-stream switches.
+/// block-length tree + initial block length), mirroring upstream
+/// `BuildAndStoreBlockSplitCode` (`brotli_bit_stream.c`). `block_types`
+/// holds the block type of EVERY block (including block 0: its type code
+/// updates the `BlockTypeCodeCalculator` state even though it is not
+/// emitted). Switch type codes are relative to the previous two block
+/// types: `0` = second-last type, `1` = last type + 1, else `type + 2`.
+/// Returns the wire code tables (bt, bl) and the per-block type code
+/// sequence for mid-stream switches.
 pub(crate) fn write_block_switch_header(
     bw: &mut BitWriter,
     nbltypes: u32,
     block_lens: &[u32],
     block_types: &[u8],
-) -> (Vec<(u32, u8)>, Vec<(u32, u8)>) {
-    // Block-type code tree over alphabet 2 + nbltypes; switches use
-    // explicit codes (type + 2). Frequencies must count the ACTUAL
-    // emitted types: block splitting can REUSE type ids (the reference
-    // ClusterBlocks output does), and a zero-frequency type gets a
-    // zero-length code — emitting it writes no bits and desyncs the
-    // decoder (it then parses the block-length code as a type).
+) -> (Vec<(u32, u8)>, Vec<(u32, u8)>, Vec<u8>) {
     let bt_alphabet = 2 + nbltypes as usize;
     let mut bt_freq = vec![0u32; bt_alphabet];
-    let fallback: Vec<u8> = (1..nbltypes as u8).collect();
-    let types: &[u8] = if block_types.is_empty() {
-        &fallback
-    } else {
-        block_types
-    };
-    for &ty in types {
-        bt_freq[usize::from(ty) + 2] += 1;
+    let mut last_type: usize = 1;
+    let mut second_last_type: usize = 0;
+    let mut type_codes: Vec<u8> = Vec::with_capacity(block_types.len());
+    for (i, &ty) in block_types.iter().enumerate() {
+        let ty = usize::from(ty);
+        let code = if ty == last_type + 1 {
+            1usize
+        } else if ty == second_last_type {
+            0
+        } else {
+            ty + 2
+        };
+        second_last_type = last_type;
+        last_type = ty;
+        type_codes.push(code as u8);
+        if i != 0 {
+            bt_freq[code] += 1;
+        }
     }
-    let bt_lengths = omnizip_codecs::HuffmanLengths::build(&bt_freq, 15);
+    let bt_lengths = crate::encoder::emission::ref_huffman_lengths(&bt_freq, 15);
     write_huffman_table(bw, &bt_lengths, bt_alphabet);
 
     // Block-length code tree over the 26-symbol alphabet.
@@ -6869,7 +6916,7 @@ pub(crate) fn write_block_switch_header(
     for &(c, _, _) in &bl_codes {
         bl_freq[c] += 1;
     }
-    let bl_lengths = omnizip_codecs::HuffmanLengths::build(&bl_freq, 15);
+    let bl_lengths = crate::encoder::emission::ref_huffman_lengths(&bl_freq, 15);
     write_huffman_table(bw, &bl_lengths, 26);
 
     let bt_wire = canonical_with_reverse(&bt_lengths);
@@ -6880,7 +6927,7 @@ pub(crate) fn write_block_switch_header(
     let (code, len) = bl_wire[c0];
     bw.write_bits(code, u32::from(len));
     bw.write_bits(extra0, nbits0);
-    (bt_wire, bl_wire)
+    (bt_wire, bl_wire, type_codes)
 }
 
 pub(crate) fn write_block_type_trees(bw: &mut BitWriter, _nbltypes: u32) {
@@ -6928,77 +6975,115 @@ pub(crate) fn write_varlen_uint8(bw: &mut BitWriter, value: u32) {
     bw.write_bits(extra, nbits);
 }
 
-/// Write a literal context map (RFC 7932 §9.6) for NTREES > 1.
-///
-/// Format:
-/// 1. RLE flag = 0 (no run-length encoding of zeros)
-/// 2. Context-map code Huffman tree
-/// 3. One symbol per context-map entry (64 entries for LSB6/UTF8)
-/// 4. Inverse-MTF flag = 0
-///
-/// For NTREES ≤ 4: simple form code tree (uniform code lengths).
-/// For NTREES > 4: complex form Huffman code tree built from the
-/// actual symbol frequencies in `ctx_map`.
+/// Write a context map (RFC 7932 §9.6), mirroring upstream
+/// `EncodeContextMap` (`brotli_bit_stream.c`) — the caller has already
+/// written the `NTREES - 1` varint. Runs the move-to-front transform,
+/// zero-run-length codes the result (`RunLengthCodeZeros` with prefix
+/// cap 6), builds the reference Huffman tree over
+/// `ntrees + max_run_length_prefix` symbols, then emits each RLE symbol
+/// plus its prefix-bit extra value and the `use move-to-front` flag.
 pub(crate) fn write_context_map(bw: &mut BitWriter, ctx_map: &[u8], ntrees: u32) {
-    // RLE flag = 0 (no RLE).
-    bw.write_bits(0, 1);
-
-    // IMTF-encode the map: on block-structured maps most entries repeat
-    // the previous value, which MTF turns into long 0-runs — the entry
-    // code for 0 becomes 1 bit, shrinking the map dramatically.
-    let max_val = ctx_map.iter().copied().max().unwrap_or(0) as usize;
-    let mut mtf: Vec<u8> = (0..=max_val).map(|x| x as u8).collect();
-    let mut encoded: Vec<u8> = Vec::with_capacity(ctx_map.len());
+    if ctx_map.is_empty() {
+        return;
+    }
+    // MoveToFrontTransform.
+    let mut max_value: u32 = 0;
     for &v in ctx_map {
-        let idx = mtf.iter().position(|&x| x == v).unwrap_or(0);
-        encoded.push(idx as u8);
-        if idx > 0 {
-            mtf.remove(idx);
-            mtf.insert(0, v);
+        max_value = max_value.max(u32::from(v));
+    }
+    let mtf_size = max_value as usize + 1;
+    let mut mtf: Vec<u8> = (0..mtf_size as u8).collect();
+    let mut rle_symbols: Vec<u32> = Vec::with_capacity(ctx_map.len());
+    for &v in ctx_map {
+        let index = mtf.iter().position(|&x| x == v).unwrap_or(0);
+        rle_symbols.push(index as u32);
+        if index > 0 {
+            let val = mtf[index];
+            mtf.copy_within(0..index, 1);
+            mtf[0] = val;
         }
     }
-    let ctx_map = encoded.as_slice();
-
-    if ntrees <= 4 {
-        // Simple form code tree. NOTE: NSYM=3 is NON-uniform — symbol 0
-        // gets a 1-bit code, symbols 1-2 get 2-bit codes (mirrors
-        // read_simple_form's lengths[s0]=1, lengths[s1]=lengths[s2]=2).
-        // Treating NSYM=3 as uniform 2-bit silently corrupts every map
-        // entry (tree 1 becomes undecodable) — this was the long-standing
-        // "cluster_contexts wire-format mismatch".
-        write_context_map_tree(bw, ntrees);
-
-        let entry_codes: Vec<(u32, u8)> = match ntrees {
-            1 => vec![(0, 1)],
-            2 => (0..2).map(|v| (v, 1)).collect(),
-            3 => vec![(0, 1), (0b01, 2), (0b11, 2)],
-            // Uniform 2-bit canonical codes 00/01/10/11 reversed for
-            // LSB-first: symbols 1↔2 swap (01→10, 10→01).
-            _ => vec![(0, 2), (0b10, 2), (0b01, 2), (0b11, 2)],
-        };
-        for &entry in ctx_map {
-            let (code, len) = entry_codes[entry as usize];
-            bw.write_bits(code, u32::from(len));
+    // RunLengthCodeZeros (max prefix starts at 6).
+    let in_size = rle_symbols.len();
+    let mut max_reps: u32 = 0;
+    {
+        let mut i = 0usize;
+        while i < in_size {
+            let mut reps = 0u32;
+            while i < in_size && rle_symbols[i] != 0 {
+                i += 1;
+            }
+            while i < in_size && rle_symbols[i] == 0 {
+                i += 1;
+                reps += 1;
+            }
+            max_reps = max_reps.max(reps);
         }
+    }
+    let mut max_prefix = if max_reps > 0 {
+        31 - max_reps.leading_zeros()
     } else {
-        // Complex form: build Huffman tree from actual frequencies.
-        let mut freq = [0u32; 256];
-        for &entry in ctx_map {
-            freq[entry as usize] += 1;
-        }
-        let lengths = omnizip_codecs::HuffmanLengths::build(&freq, 15);
-        write_huffman_table(bw, &lengths, ntrees as usize);
-
-        // Write each entry using the Huffman code (reversed for LSB-first).
-        let codes = canonical_with_reverse(&lengths);
-        for &entry in ctx_map {
-            let (code, len) = codes[entry as usize];
-            bw.write_bits(code, u32::from(len));
+        0
+    };
+    max_prefix = max_prefix.min(6);
+    let max_run_length_prefix = max_prefix;
+    let mut out_size = 0usize;
+    {
+        let mut i = 0usize;
+        while i < in_size {
+            if rle_symbols[i] != 0 {
+                rle_symbols[out_size] = rle_symbols[i] + max_run_length_prefix;
+                out_size += 1;
+                i += 1;
+            } else {
+                let mut reps = 1usize;
+                let mut k = i + 1;
+                while k < in_size && rle_symbols[k] == 0 {
+                    reps += 1;
+                    k += 1;
+                }
+                i += reps;
+                while reps != 0 {
+                    if reps < (2u32 << max_prefix) as usize {
+                        let run_length_prefix = 31 - (reps as u32).leading_zeros();
+                        let extra_bits = reps as u32 - (1u32 << run_length_prefix);
+                        rle_symbols[out_size] = run_length_prefix + (extra_bits << 9);
+                        out_size += 1;
+                        break;
+                    } else {
+                        let extra_bits = (1u32 << max_prefix) - 1;
+                        rle_symbols[out_size] = max_prefix + (extra_bits << 9);
+                        reps -= (2usize << max_prefix) - 1;
+                        out_size += 1;
+                    }
+                }
+            }
         }
     }
-
-    // Inverse-MTF flag = 1: the map was MTF-encoded above.
-    bw.write_bits(1, 1);
+    let num_rle_symbols = out_size;
+    let alphabet = ntrees as usize + max_run_length_prefix as usize;
+    let mut hist = vec![0u32; alphabet];
+    for &v in &rle_symbols[..num_rle_symbols] {
+        hist[(v & 0x1FF) as usize] += 1;
+    }
+    let use_rle = max_run_length_prefix > 0;
+    bw.write_bits(u32::from(use_rle), 1);
+    if use_rle {
+        bw.write_bits(max_run_length_prefix - 1, 4);
+    }
+    let lengths = crate::encoder::emission::ref_huffman_lengths(&hist, 15);
+    write_huffman_table(bw, &lengths, alphabet);
+    let codes = canonical_with_reverse(&lengths);
+    for &v in &rle_symbols[..num_rle_symbols] {
+        let sym = (v & 0x1FF) as usize;
+        let extra_bits_val = v >> 9;
+        let (code, len) = codes[sym];
+        bw.write_bits(code, u32::from(len));
+        if sym > 0 && sym <= max_run_length_prefix as usize {
+            bw.write_bits(extra_bits_val, sym as u32);
+        }
+    }
+    bw.write_bits(1, 1); // use move-to-front
 }
 
 /// Write the context-map code Huffman tree in simple form.
