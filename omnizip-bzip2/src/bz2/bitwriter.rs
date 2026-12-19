@@ -70,6 +70,21 @@ impl Bz2BitWriter {
         self.write_bits((value & 0xFF_FFFF) as u32, 24);
     }
 
+    /// Append the bit sequence of `other` to this writer. Concatenates
+    /// the flushed bytes plus any pending partial byte at the bit level,
+    /// so independently encoded block streams can be assembled in order
+    /// (the concatenation is byte-identical to writing the same bits
+    /// into one writer).
+    pub fn append(&mut self, other: &Self) {
+        for &byte in &other.out {
+            self.write_bits(u32::from(byte), 8);
+        }
+        if other.nbits > 0 {
+            let mask = (1u64 << other.nbits) - 1;
+            self.write_bits((other.current & mask) as u32, other.nbits);
+        }
+    }
+
     /// Pad any partial byte with zeros and return the packed bytes.
     #[must_use]
     pub fn finish(mut self) -> Vec<u8> {
@@ -136,5 +151,27 @@ mod tests {
         w.write48(0x3141_5926_5359);
         let out = w.finish();
         assert_eq!(out, vec![0x31, 0x41, 0x59, 0x26, 0x53, 0x59]);
+    }
+
+    #[test]
+    fn append_concatenates_bit_sequences_exactly() {
+        let mut a = Bz2BitWriter::new();
+        a.write_bits(0b101, 3);
+        a.write_bits(0xABC, 12); // leaves a partial byte pending
+        let mut b = Bz2BitWriter::new();
+        b.write_bits(0b11, 2);
+        b.write_bits(0xDEAD_BEEF, 32);
+        b.write_bits(0b1, 1);
+
+        // Sequential reference: the same bit writes into one writer.
+        let mut seq = Bz2BitWriter::new();
+        seq.write_bits(0b101, 3);
+        seq.write_bits(0xABC, 12);
+        seq.write_bits(0b11, 2);
+        seq.write_bits(0xDEAD_BEEF, 32);
+        seq.write_bits(0b1, 1);
+
+        a.append(&b);
+        assert_eq!(a.finish(), seq.finish());
     }
 }

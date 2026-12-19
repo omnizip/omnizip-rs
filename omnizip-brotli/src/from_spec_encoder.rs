@@ -525,12 +525,21 @@ pub fn compress_with_quality(input: &[u8], quality: i32) -> Vec<u8> {
     // data from chunks 0..N (cross-chunk matching).
     // Each chunk is a Huffman-coded metablock. Larger chunks amortize the
     // Huffman table overhead better but use more DP memory. Quality-dependent:
-    // Q10+ uses 8 MiB, Q4-9 uses 4 MiB, Q0-3 uses 1 MiB.
+    // Q10-11 uses 8 MiB, Q7-8 uses 8 MiB, Q4-5 uses 8 MiB, Q0-3 uses 1 MiB.
+    // Q6/Q9 greedy-tier inputs >= 1 MiB use smaller metablocks so the
+    // per-metablock Huffman tables adapt to mixed content (Calgary concat
+    // single-stream: q6 986,494 -> 957,462 vs ref 956,617; q9 986,365 ->
+    // 950,384 vs ref 943,326); see `build_greedy_bank` for the paired
+    // bank-shape choices.
     let chunk_size: usize = if let Some(sz) = std::env::var("BROTLI_CHUNK")
         .ok()
         .and_then(|v| v.parse().ok())
     {
         sz
+    } else if q == 6 {
+        1 << 17 // 128 KiB
+    } else if q == 9 {
+        327_680 // 320 KiB
     } else if q >= 4 {
         // Re-measured on the REAL-CSV/FITS benchmarks after the greedy
         // parity work: 8 MiB chunks win on text (whole-file literal
@@ -598,21 +607,12 @@ pub fn compress_with_quality(input: &[u8], quality: i32) -> Vec<u8> {
         // chunk order). BROTLI_NO_MT restores the sequential path.
         #[cfg(not(target_arch = "wasm32"))]
         let (chunk_count, mt_eligible) = {
-            // q9 extends the gate when EVERY chunk classifies as text:
-            // text chunks route to the zopfli DP at q9 (never the
-            // bank-driven greedy tier), so only the chain MF crosses
-            // chunk boundaries. The all-chunks guard covers
-            // mixed-classification inputs — one non-text chunk would
-            // take the greedy path and consume the bank the
-            // sequential encoder provides but the MT workers do not.
+            // MT is for the zopfli tiers only (q10-11): the q2-9 greedy
+            // tier's bank hasher is per-frame state that workers do not
+            // share, so q9 text chunks take the sequential path even
+            // though an earlier revision routed them to the DP.
             let chunk_count = input.len().div_ceil(chunk_size);
-            let mt_eligible = q >= 10
-                || (q == 9
-                    && (0..chunk_count).all(|i| {
-                        let start = i * chunk_size;
-                        let end = (start + chunk_size).min(input.len());
-                        crate::encoder::context::is_text_like(&input[start..end])
-                    }));
+            let mt_eligible = q >= 10;
             (chunk_count, mt_eligible)
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -4780,27 +4780,37 @@ pub(crate) fn build_greedy_bank(
     let (block_bits, dists) = if let Some(b) = env_block {
         (b as u32, env_dists.unwrap_or(4))
     } else if is_text_like(input) {
-        // q8-9 hold the q7 shape for >=1 MiB inputs: the candidate
-        // inflation that was q8+ defaults (block 7-8, dists 10/16,
-        // hash5) measurably REGRESSES the rep-chain-driven parse on
-        // periodic CSV (271-292K class vs 214-220K) — every extra
-        // explicit-distance candidate seduces the greedy walk off the
-        // periodic structure's rep continuations.
+        // Small q9 inputs (< 1 MiB) follow the reference H5 hasher shape
+        // (block 8, 16 last distances — upstream ChooseHasher:
+        // block_bits = quality - 1): measured on Calgary 960,205 bytes
+        // (0.2953) vs 977,377 (0.3006) with the 5/4 shape, and on par
+        // with the reference CLI (960,391).
         //
-        // Small q9 inputs (< 1 MiB) instead follow the reference H5
-        // hasher shape (block 8, 16 last distances — upstream
-        // ChooseHasher: block_bits = quality - 1): measured on Calgary
-        // 960,205 bytes (0.2953) vs 977,377 (0.3006) with the 5/4
-        // shape, and on par with the reference CLI (960,391).
-        let small_q9 = q == 9 && n < (1 << 20);
-        let b = if small_q9 {
-            8
+        // Large inputs (>= 1 MiB) are chunked into sub-metablocks (see
+        // `compress_with_quality`), which adapts the Huffman tables to
+        // mixed content. With chunking, the q7-era 5/4 shape leaves
+        // ~4.5% on the table on Calgary concat (970,049 vs ref 943,326)
+        // while 6/16 + the reference H6 5-byte hash (q9) reaches
+        // 950,384 (+0.75%) and q6 6/10 reaches 957,462 (+0.09% vs ref
+        // 956,617); both also beat the pre-chunk baselines on the 2 MiB
+        // periodic CSV cell for q6 and stay well below the reference
+        // there for q9.
+        let large = n >= (1 << 20);
+        let small_q9 = q == 9 && !large;
+        let large_q9 = q == 9 && large;
+        let large_q6 = q == 6 && large;
+        let (b, default_d) = if small_q9 {
+            (8, 16)
+        } else if large_q9 {
+            (6, 16)
+        } else if large_q6 {
+            (6, 10)
         } else if q >= 6 {
-            5
+            (5, 4)
         } else {
-            (q - 1).min(9)
+            ((q - 1).min(9), 4)
         };
-        let d = env_dists.unwrap_or(if small_q9 { 16 } else { 4 });
+        let d = env_dists.unwrap_or(default_d);
         (b as u32, d)
     } else {
         // Binary: 16-slot bank at q5-8 (block_bits=4). The old 2-slot
@@ -4841,13 +4851,13 @@ pub(crate) fn build_greedy_bank(
     // real fixtures the 5-byte hash wins on text (longer matches per
     // bucket) but LOSES ~4% on structured binary: a 4-byte-prefixed
     // match with a differing 5th byte is excluded as a candidate even
-    // though a len-4 copy is legal. BROTLI_HASH5 overrides; default
-    // OFF at every quality (with the q7-shape bank hash5 regresses q8
-    // 217,019 -> 274,515 on 2 MiB CSV).
+    // though a len-4 copy is legal. Default ON for large q9 text (the
+    // chunked greedy shape above: Calgary concat 950,384) and OFF
+    // elsewhere. BROTLI_HASH5 overrides.
     let hash5 = match std::env::var("BROTLI_HASH5").as_deref() {
         Ok("0") | Ok("false") => false,
         Ok("1") | Ok("true") => true,
-        _ => false,
+        _ => q == 9 && n >= (1 << 20) && is_text_like(input),
     };
     if hash5 {
         bank.enable_hash5();

@@ -44,6 +44,11 @@ const MAX_TABLE_CODE_LENGTH: u8 = 17;
 /// `bzip2 -d`. `level` selects the block size `100_000..=900_000` in
 /// 100 KB steps.
 ///
+/// Blocks are independent (fixed chunk boundaries are a pure function
+/// of input length and level), so multi-block inputs are encoded in
+/// parallel on native targets and the block bit streams are appended
+/// in order. Output is byte-identical to the sequential path.
+///
 /// # Errors
 ///
 /// Returns [`OmnizipError::LevelOutOfRange`] if level is not 1..=9.
@@ -57,6 +62,16 @@ pub fn compress(input: &[u8], level: u8) -> Result<Vec<u8>, OmnizipError> {
         });
     }
     let block_size = usize::from(level) * 100_000;
+    let chunks = block_chunks(input, block_size.saturating_sub(19));
+
+    // bzip2 combines block CRCs into a running 32-bit checksum:
+    // combined = rotate_left(combined, 1) XOR block_crc, starting at 0.
+    let mut combined: u32 = 0;
+    for chunk in &chunks {
+        combined = combined.rotate_left(1) ^ crc32::crc32(chunk);
+    }
+
+    let blocks = encode_blocks(&chunks);
 
     let mut writer = Bz2BitWriter::new();
     // Stream header: "BZh" + level digit (ASCII '1'..'9').
@@ -65,20 +80,60 @@ pub fn compress(input: &[u8], level: u8) -> Result<Vec<u8>, OmnizipError> {
     writer.write_bits(u32::from(b'h'), 8);
     let level_digit = b'0' + level;
     writer.write_bits(u32::from(level_digit), 8);
-
-    // bzip2 combines block CRCs into a running 32-bit checksum:
-    // combined = rotate_left(combined, 1) XOR block_crc, starting at 0.
-    let mut combined: u32 = 0;
-    for chunk in block_chunks(input, block_size.saturating_sub(19)) {
-        let block_crc = crc32::crc32(chunk);
-        combined = combined.rotate_left(1) ^ block_crc;
-        encode_block(chunk, &mut writer);
+    for block in &blocks {
+        writer.append(block);
     }
     // Write the EOS magic, then the 32-bit combined CRC.
     writer.write48(EOS_MAGIC);
     writer.write_bits(combined, 32);
 
     Ok(writer.finish())
+}
+
+/// Encode every block chunk into its own bit writer. Each block's bits
+/// are self-contained (the block magic is written at bit offset 0 of
+/// its writer), so blocks can be encoded in parallel and appended in
+/// order afterwards; the resulting stream is byte-identical to writing
+/// them sequentially.
+fn encode_blocks(chunks: &[&[u8]]) -> Vec<Bz2BitWriter> {
+    let encode_one = |chunk: &[u8]| {
+        let mut w = Bz2BitWriter::new();
+        encode_block(chunk, &mut w);
+        w
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        chunks.iter().map(|c| encode_one(c)).collect()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let n = chunks.len();
+        if n <= 1 || std::env::var_os("BZIP2_NO_MT").is_some() {
+            return chunks.iter().map(|c| encode_one(c)).collect();
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(n)
+            .min(8);
+        if workers <= 1 {
+            return chunks.iter().map(|c| encode_one(c)).collect();
+        }
+        let mut slots: Vec<Option<Bz2BitWriter>> = (0..n).map(|_| None).collect();
+        let per = n.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (chunk_slot, chunk_slice) in slots.chunks_mut(per).zip(chunks.chunks(per)) {
+                scope.spawn(move || {
+                    for (slot, chunk) in chunk_slot.iter_mut().zip(chunk_slice) {
+                        *slot = Some(encode_one(chunk));
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|w| w.expect("every block encoded"))
+            .collect()
+    }
 }
 
 /// Split `input` into block slices whose RLE1 output fits the wire
