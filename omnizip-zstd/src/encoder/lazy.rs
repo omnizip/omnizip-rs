@@ -79,32 +79,57 @@ pub(crate) fn count(src: &[u8], ip: usize, match_pos: usize, iend: usize) -> usi
 /// [`count`] with both windows already sliced to the same length
 /// (`a.len() == b.len() == iend - ip`). The row match finder hoists
 /// the `a` slice and `limit` out of its candidate loop.
+///
+/// Mirrors the reference `ZSTD_count` shape: the first 8-byte compare
+/// is peeled (the common case mismatches there, so the loop setup is
+/// skipped), then 8-byte words walked as shrinking slices (the slice
+/// length guards the loads, removing per-iteration bounds checks), and
+/// a 4/2/1-byte tail.
 #[inline(always)]
 pub(crate) fn count_against(a: &[u8], b: &[u8]) -> usize {
-    let limit = a.len();
+    let n = a.len().min(b.len());
+    let mut pa = &a[..n];
+    let mut pb = &b[..n];
     let mut i = 0usize;
-    while i + 8 <= limit {
-        let wa = u64::from_le_bytes(a[i..i + 8].try_into().unwrap());
-        let wb = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
-        let diff = wa ^ wb;
+    if pa.len() >= 8 {
+        let diff = u64::from_le_bytes(pa[..8].try_into().unwrap())
+            ^ u64::from_le_bytes(pb[..8].try_into().unwrap());
         if diff != 0 {
-            return i + ((diff.trailing_zeros() as usize) >> 3);
+            return (diff.trailing_zeros() as usize) >> 3;
         }
-        i += 8;
+        i = 8;
+        pa = &pa[8..];
+        pb = &pb[8..];
+        while pa.len() >= 8 {
+            let diff = u64::from_le_bytes(pa[..8].try_into().unwrap())
+                ^ u64::from_le_bytes(pb[..8].try_into().unwrap());
+            if diff != 0 {
+                return i + ((diff.trailing_zeros() as usize) >> 3);
+            }
+            i += 8;
+            pa = &pa[8..];
+            pb = &pb[8..];
+        }
     }
-    if i + 4 <= limit
-        && u32::from_le_bytes(a[i..i + 4].try_into().unwrap())
-            == u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
-    {
-        i += 4;
+    if pa.len() >= 4 {
+        if u32::from_le_bytes(pa[..4].try_into().unwrap())
+            == u32::from_le_bytes(pb[..4].try_into().unwrap())
+        {
+            i += 4;
+            pa = &pa[4..];
+            pb = &pb[4..];
+        }
     }
-    if i + 2 <= limit
-        && u16::from_le_bytes(a[i..i + 2].try_into().unwrap())
-            == u16::from_le_bytes(b[i..i + 2].try_into().unwrap())
-    {
-        i += 2;
+    if pa.len() >= 2 {
+        if u16::from_le_bytes(pa[..2].try_into().unwrap())
+            == u16::from_le_bytes(pb[..2].try_into().unwrap())
+        {
+            i += 2;
+            pa = &pa[2..];
+            pb = &pb[2..];
+        }
     }
-    if i < limit && a[i] == b[i] {
+    if !pa.is_empty() && pa[0] == pb[0] {
         i += 1;
     }
     i
