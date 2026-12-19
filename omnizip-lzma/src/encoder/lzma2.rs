@@ -227,7 +227,11 @@ pub fn encode_lzma2_stream_with_options(
         } else {
             128
         };
-        let mut mf = omnizip_codecs::Bt4MatchFinder::new(input, options.dict_size, nice_len, 0);
+        // `depth` is the BT4 tree-walk depth on this path (0 = the
+        // encoder default, 16 + nice_len / 2 — the value the preset
+        // tuning table already lands on).
+        let mut mf =
+            omnizip_codecs::Bt4MatchFinder::new(input, options.dict_size, nice_len, options.depth);
         let mut st = OptimumState::new(nice_len, options.dict_size, pb);
         let mut encoder =
             crate::encoder::Lzma1Encoder::with_dict_size(lc, lp, pb, options.dict_size)
