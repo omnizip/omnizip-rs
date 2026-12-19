@@ -5,15 +5,15 @@
   "results": {
     "brotli/q11/csv_100k": {
       "input_bytes": 65768,
-      "output_bytes": 8356,
-      "ratio": 0.12705266999148523,
+      "output_bytes": 9023,
+      "ratio": 0.1371943802457122,
       "elapsed_ms": 0,
       "mbps": 165.97602523659305
     },
     "brotli/q5/binary_100k": {
       "input_bytes": 25600,
-      "output_bytes": 705,
-      "ratio": 0.0275390625,
+      "output_bytes": 671,
+      "ratio": 0.0262109375,
       "elapsed_ms": 0,
       "mbps": 849.792531120332
     },

@@ -850,12 +850,25 @@ impl<'a> BinaryTreeMatchFinder<'a> {
     }
 
     fn match_len_from(&self, a: usize, b: usize, max: usize) -> usize {
+        let n = self.data.len();
+        let limit = max.min(n.saturating_sub(a)).min(n.saturating_sub(b));
+        if limit == 0 {
+            return 0;
+        }
+        let sa = &self.data[a..a + limit];
+        let sb = &self.data[b..b + limit];
         let mut l = 0usize;
-        while l < max {
-            match (self.data.get(a + l).copied(), self.data.get(b + l).copied()) {
-                (Some(x), Some(y)) if x == y => l += 1,
-                _ => break,
+        while l + 8 <= limit {
+            let wa = u64::from_le_bytes(sa[l..l + 8].try_into().unwrap());
+            let wb = u64::from_le_bytes(sb[l..l + 8].try_into().unwrap());
+            if wa == wb {
+                l += 8;
+            } else {
+                return l + (((wa ^ wb).trailing_zeros() as usize) >> 3);
             }
+        }
+        while l < limit && sa[l] == sb[l] {
+            l += 1;
         }
         l
     }

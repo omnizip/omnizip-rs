@@ -364,7 +364,10 @@ pub fn dictionary_lookup(
     distance_code: i32,
     max_distance: u32,
 ) -> Option<()> {
-    let dbg = std::env::var("BROTLI_DICT_DEBUG").is_ok();
+    // Cached: `dictionary_lookup` runs per dictionary match and the
+    // bare `std::env::var` takes the global environ lock every call.
+    static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dbg = *DBG.get_or_init(|| std::env::var("BROTLI_DICT_DEBUG").is_ok());
     if !(MIN_DICTIONARY_WORD_LENGTH as u32..=MAX_DICTIONARY_WORD_LENGTH as u32).contains(&copy_len)
     {
         if dbg {

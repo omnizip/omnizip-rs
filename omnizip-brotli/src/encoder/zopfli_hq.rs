@@ -121,9 +121,275 @@ const CACHE_INDEX: [usize; 16] = [0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1
 const CODE_DICT_SHORT: u32 = 17;
 const CACHE_OFFSET: [i32; 16] = [0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3];
 
+/// Upstream `kBrotliLog2Table` (fast_log.c). Its source literals carry a
+/// `f` suffix, so each entry is an f32 value widened to double — the
+/// reference `FastLog2` (v < 256) returns the f32-rounded log2.
+const K_BROTLI_LOG2_TABLE: [f64; 256] = [
+    0.0,
+    0.0,
+    1.0,
+    1.5849624872207642,
+    2.0,
+    2.321928024291992,
+    2.5849626064300537,
+    2.8073549270629883,
+    3.0,
+    3.1699249744415283,
+    3.321928024291992,
+    3.4594316482543945,
+    3.5849626064300537,
+    3.700439691543579,
+    3.8073549270629883,
+    3.906890630722046,
+    4.0,
+    4.087462902069092,
+    4.169925212860107,
+    4.247927665710449,
+    4.321928024291992,
+    4.392317295074463,
+    4.4594316482543945,
+    4.523561954498291,
+    4.584962368011475,
+    4.643856048583984,
+    4.700439929962158,
+    4.754887580871582,
+    4.807354927062988,
+    4.857981204986572,
+    4.906890392303467,
+    4.954196453094482,
+    5.0,
+    5.044394016265869,
+    5.087462902069092,
+    5.1292829513549805,
+    5.169925212860107,
+    5.209453582763672,
+    5.247927665710449,
+    5.285402297973633,
+    5.321928024291992,
+    5.3575520515441895,
+    5.392317295074463,
+    5.426264762878418,
+    5.4594316482543945,
+    5.4918532371521,
+    5.523561954498291,
+    5.554588794708252,
+    5.584962368011475,
+    5.614709854125977,
+    5.643856048583984,
+    5.672425270080566,
+    5.700439929962158,
+    5.7279205322265625,
+    5.754887580871582,
+    5.781359672546387,
+    5.807354927062988,
+    5.832890033721924,
+    5.857981204986572,
+    5.882643222808838,
+    5.906890392303467,
+    5.930737495422363,
+    5.954196453094482,
+    5.977280139923096,
+    6.0,
+    6.02236795425415,
+    6.044394016265869,
+    6.066089153289795,
+    6.087462902069092,
+    6.108524322509766,
+    6.1292829513549805,
+    6.149746894836426,
+    6.169925212860107,
+    6.18982458114624,
+    6.209453582763672,
+    6.228818893432617,
+    6.247927665710449,
+    6.266786575317383,
+    6.285402297973633,
+    6.303780555725098,
+    6.321928024291992,
+    6.339849948883057,
+    6.3575520515441895,
+    6.375039577484131,
+    6.392317295074463,
+    6.409390926361084,
+    6.426264762878418,
+    6.442943572998047,
+    6.4594316482543945,
+    6.475733280181885,
+    6.4918532371521,
+    6.5077948570251465,
+    6.523561954498291,
+    6.539158821105957,
+    6.554588794708252,
+    6.569855690002441,
+    6.584962368011475,
+    6.599912643432617,
+    6.614709854125977,
+    6.629356384277344,
+    6.643856048583984,
+    6.658211708068848,
+    6.672425270080566,
+    6.686500549316406,
+    6.700439929962158,
+    6.714245319366455,
+    6.7279205322265625,
+    6.741466999053955,
+    6.754887580871582,
+    6.768184185028076,
+    6.781359672546387,
+    6.7944159507751465,
+    6.807354927062988,
+    6.820178985595703,
+    6.832890033721924,
+    6.845489978790283,
+    6.857981204986572,
+    6.870364665985107,
+    6.882643222808838,
+    6.89481782913208,
+    6.906890392303467,
+    6.918863296508789,
+    6.930737495422363,
+    6.942514419555664,
+    6.954196453094482,
+    6.965784072875977,
+    6.977280139923096,
+    6.98868465423584,
+    7.0,
+    7.011227130889893,
+    7.02236795425415,
+    7.033422946929932,
+    7.044394016265869,
+    7.0552825927734375,
+    7.066089153289795,
+    7.076815605163574,
+    7.087462902069092,
+    7.098031997680664,
+    7.108524322509766,
+    7.118941307067871,
+    7.1292829513549805,
+    7.139551162719727,
+    7.149746894836426,
+    7.1598711013793945,
+    7.169925212860107,
+    7.1799092292785645,
+    7.18982458114624,
+    7.199672222137451,
+    7.209453582763672,
+    7.219168663024902,
+    7.228818893432617,
+    7.238404750823975,
+    7.247927665710449,
+    7.257387638092041,
+    7.266786575317383,
+    7.276124477386475,
+    7.285402297973633,
+    7.294620513916016,
+    7.303780555725098,
+    7.312882900238037,
+    7.321928024291992,
+    7.330916881561279,
+    7.339849948883057,
+    7.348728179931641,
+    7.3575520515441895,
+    7.366322040557861,
+    7.375039577484131,
+    7.38370418548584,
+    7.392317295074463,
+    7.400879383087158,
+    7.409390926361084,
+    7.417852401733398,
+    7.426264762878418,
+    7.434628009796143,
+    7.442943572998047,
+    7.451210975646973,
+    7.4594316482543945,
+    7.4676055908203125,
+    7.475733280181885,
+    7.483815670013428,
+    7.4918532371521,
+    7.4998459815979,
+    7.5077948570251465,
+    7.515699863433838,
+    7.523561954498291,
+    7.531381607055664,
+    7.539158821105957,
+    7.546894550323486,
+    7.554588794708252,
+    7.56224250793457,
+    7.569855690002441,
+    7.577428817749023,
+    7.584962368011475,
+    7.592456817626953,
+    7.599912643432617,
+    7.607330322265625,
+    7.614709854125977,
+    7.62205171585083,
+    7.629356384277344,
+    7.636624813079834,
+    7.643856048583984,
+    7.6510515213012695,
+    7.658211708068848,
+    7.6653361320495605,
+    7.672425270080566,
+    7.679480075836182,
+    7.686500549316406,
+    7.693487167358398,
+    7.700439929962158,
+    7.707359313964844,
+    7.714245319366455,
+    7.721099376678467,
+    7.7279205322265625,
+    7.734709739685059,
+    7.741466999053955,
+    7.74819278717041,
+    7.754887580871582,
+    7.761551380157471,
+    7.768184185028076,
+    7.774786949157715,
+    7.781359672546387,
+    7.787902355194092,
+    7.7944159507751465,
+    7.800899982452393,
+    7.807354927062988,
+    7.813781261444092,
+    7.820178985595703,
+    7.8265485763549805,
+    7.832890033721924,
+    7.839203834533691,
+    7.845489978790283,
+    7.851748943328857,
+    7.857981204986572,
+    7.8641862869262695,
+    7.870364665985107,
+    7.876516819000244,
+    7.882643222808838,
+    7.8887434005737305,
+    7.89481782913208,
+    7.900866985321045,
+    7.906890392303467,
+    7.91288948059082,
+    7.918863296508789,
+    7.924812316894531,
+    7.930737495422363,
+    7.936637878417969,
+    7.942514419555664,
+    7.948367118835449,
+    7.954196453094482,
+    7.9600019454956055,
+    7.965784072875977,
+    7.971543788909912,
+    7.977280139923096,
+    7.9829936027526855,
+    7.98868465423584,
+    7.994353294372559,
+];
+
 #[inline]
-fn fast_log2(v: usize) -> f32 {
-    (v as f64 + 0.5).log2() as f32
+fn fast_log2(v: usize) -> f64 {
+    if v < 256 {
+        K_BROTLI_LOG2_TABLE[v]
+    } else {
+        (v as f64).log2()
+    }
 }
 
 /// One DP node per input position (upstream `ZopfliNode`). `length`
@@ -274,7 +540,7 @@ pub(crate) fn set_cost(histogram: &[u32], literal_histogram: bool, cost: &mut [f
     for &h in histogram.iter() {
         sum += u64::from(h);
     }
-    let log2sum = fast_log2(sum as usize);
+    let log2sum = fast_log2(sum as usize) as f32;
     let mut missing_symbol_sum = sum;
     if !literal_histogram {
         for &h in histogram.iter() {
@@ -283,13 +549,13 @@ pub(crate) fn set_cost(histogram: &[u32], literal_histogram: bool, cost: &mut [f
             }
         }
     }
-    let missing_symbol_cost = fast_log2(missing_symbol_sum as usize) + 2.0;
+    let missing_symbol_cost = fast_log2(missing_symbol_sum as usize) as f32 + 2.0;
     for i in 0..histogram.len() {
         if histogram[i] == 0 {
             cost[i] = missing_symbol_cost;
             continue;
         }
-        let mut c = log2sum - fast_log2(histogram[i] as usize);
+        let mut c = log2sum - fast_log2(histogram[i] as usize) as f32;
         if c < 1.0 {
             c = 1.0;
         }
@@ -318,17 +584,17 @@ impl CostModel {
         }
         let mut cost_cmd = vec![0.0f32; NUM_CMD_SYMBOLS];
         for (i, c) in cost_cmd.iter_mut().enumerate() {
-            *c = fast_log2(11 + i);
+            *c = fast_log2(11 + i) as f32;
         }
         let mut cost_dist = vec![0.0f32; MAX_EFFECTIVE_DISTANCE_ALPHABET_SIZE];
         for (i, c) in cost_dist.iter_mut().enumerate() {
-            *c = fast_log2(20 + i);
+            *c = fast_log2(20 + i) as f32;
         }
         Self {
             cost_cmd,
             cost_dist,
             literal_costs,
-            min_cost_cmd: fast_log2(11),
+            min_cost_cmd: fast_log2(11) as f32,
         }
     }
 
@@ -348,7 +614,37 @@ impl CostModel {
                     hist_literal[usize::from(data[pos + j])] += 1;
                 }
             }
-            pos += ins + copy;
+            pos += ins;
+            if pos > n {
+                break;
+            }
+            if copy > 0 {
+                // Dictionary references advance by the PRODUCED length
+                // (a transform can omit or affix bytes); our Command
+                // stores the wire (word) length there, while upstream
+                // `CommandCopyLen` is the produced length.
+                let is_dict = (cmd.distance as usize)
+                    > (mlen_offset + pos)
+                        .min(crate::from_spec_encoder::MAX_BACKWARD_DISTANCE as usize);
+                let advance = if is_dict {
+                    let global_pos = mlen_offset + pos;
+                    let max_dist =
+                        (global_pos as u32).min(crate::from_spec_encoder::MAX_BACKWARD_DISTANCE);
+                    let mut tmp = Vec::with_capacity(copy + 8);
+                    match crate::dictionary::dictionary_lookup(
+                        &mut tmp,
+                        cmd.copy_len,
+                        cmd.distance as i32,
+                        max_dist,
+                    ) {
+                        Some(()) => tmp.len(),
+                        None => copy,
+                    }
+                } else {
+                    copy
+                };
+                pos += advance;
+            }
             if pos > n {
                 break;
             }
@@ -564,9 +860,9 @@ fn estimate_literal_bit_costs_utf8(data: &[u8], cost: &mut [f32]) {
             lit_cost += 0.5;
         }
         if i < 2000 {
-            lit_cost += 0.35 + (0.35 / 2000.0) * i as f64 as f32;
+            lit_cost += 0.35 + (0.35 / 2000.0) * i as f64;
         }
-        cost[i] = lit_cost;
+        cost[i] = lit_cost as f32;
         let _ = &mut in_window;
         if i >= window_half {
             in_window -= 1;
@@ -606,7 +902,7 @@ fn estimate_literal_bit_costs(data: &[u8], cost: &mut [f32]) {
             lit_cost *= 0.5;
             lit_cost += 0.5;
         }
-        cost[i] = lit_cost;
+        cost[i] = lit_cost as f32;
     }
 }
 
@@ -616,34 +912,25 @@ pub(crate) fn long_dist_symbol(distance: u32) -> usize {
     if distance == 0 {
         return 0;
     }
-    // DELIBERATE divergence from upstream PrefixEncodeCopyDistance:
-    // this loop-form always returns the EVEN symbol of each pair (the
-    // `odd` compare can never fire after the loop breaks), pricing
-    // first-half-bucket distances one extra bit high. Making it exact
-    // (odd/even prefix split) was A/B'd across the 11-file corpus on
-    // 2026-09-11: q10+q11 net +1.23% bytes, csv2m q11 alone +41%
-    // (the +1-bit bias steers the DP onto rep codes and near matches,
-    // which is why csv2m q11 ships at S=0.796). Upstream-exact pricing
-    // exposed a second DP divergence (plists dict recall still 1,902
-    // vs ref 2,189) that this bias was masking — task 15. Until that
-    // root cause is fixed, the accidental form is the better parse.
-    let d = distance - 1;
-    let mut nbits = 1u32;
-    while nbits < 24 {
-        let limit = (3u64 << nbits) - 4;
-        if u64::from(d) < limit {
-            break;
-        }
-        nbits += 1;
+    // Upstream `PrefixEncodeCopyDistance` for npostfix=0, ndirect=0
+    // (the DP's cost model runs against the default distance params):
+    // `distance_code = distance + 15`; long codes map to a symbol pair
+    // `16 + 2*(nbits-1) + prefix` where prefix is the odd/even half of
+    // the bucket. (An earlier loop-form always returned the even symbol;
+    // with the DP now reference-faithful it is priced exactly.)
+    let dist_code = distance + 15;
+    if dist_code < 16 {
+        return dist_code as usize;
     }
-    let odd = u64::from(d) >= (3u64 << nbits) - 4;
-    let distval = (nbits - 1) * 2 + odd as u32;
-    16 + distval as usize
+    let dist = 4u64 + u64::from(dist_code - 16);
+    let bucket = (63 - dist.leading_zeros()) as usize - 1;
+    let prefix = ((dist >> bucket) & 1) as usize;
+    16 + 2 * (bucket - 1) + prefix
 }
 
 /// Collect per-position match lists once (upstream
 /// `FindAllMatchesH10` semantics on the H10 binary tree, with the
-/// quality-11 short-match scan at backward <= 64), applying the
+/// quality-11 short-match scan at backward <= 63), applying the
 /// long-copy skip: when the longest match exceeds MAX_ZOPFLI_LEN,
 /// keep only it and zero the tail positions.
 #[allow(clippy::type_complexity)]
@@ -666,11 +953,14 @@ pub(crate) fn collect_matches(
         let mut best_len = 1usize;
         let mut stop = i.saturating_sub(short_max_backward);
         // Short-match scan: only while nothing longer than 2 found.
-        let mut j = i;
-        while j > stop && best_len <= 2 {
-            let prev = j - 1;
+        // Upstream `for (i = cur_ix - 1; i > stop; --i)`: the first
+        // candidate is cur_ix - 1 and the last is stop + 1, i.e. at most
+        // short_max_backward - 1 bytes back.
+        let mut prev_ix = i;
+        while prev_ix > stop + 1 && best_len <= 2 {
+            prev_ix -= 1;
+            let prev = prev_ix;
             if data[i] != data[prev] || data[i + 1] != data[prev + 1] {
-                j -= 1;
                 continue;
             }
             let mut len = 0usize;
@@ -681,7 +971,6 @@ pub(crate) fn collect_matches(
                 best_len = len;
                 matches.push(((i - prev) as u32, len as u32));
             }
-            j -= 1;
         }
         let _ = &mut stop;
         tree.store_and_find(i, &mut cur);
@@ -828,9 +1117,14 @@ fn compute_distance_cache(pos: usize, starting: &[i32; 4], nodes: &[Node], gap: 
         }
         p = nodes[p - node.copy_len() - node.insert_len()].shortcut() as usize;
     }
+    // Upstream `for (; idx < 4; ++idx) dist_cache[idx] = *starting_dist_cache++;`
+    // takes the fallback values from the START of the starting cache
+    // (index 0 first), not at the matching slot index.
+    let mut sidx = 0usize;
     while idx < 4 {
-        cache[idx] = starting[idx];
+        cache[idx] = starting[sidx];
         idx += 1;
+        sidx += 1;
     }
     cache
 }
@@ -1263,7 +1557,7 @@ pub(crate) fn parse_hq_with(
         (Vec::new(), vec![0u32; n + 1])
     };
 
-    let starting_cache: [i32; 4] = [16, 15, 11, 4];
+    let starting_cache: [i32; 4] = [4, 11, 15, 16];
     let mut nodes = vec![
         Node {
             length: 1,

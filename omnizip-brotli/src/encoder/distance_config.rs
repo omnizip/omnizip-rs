@@ -139,28 +139,30 @@ impl DistanceConfig {
     /// distance exceeds a trial's max_distance (upstream skips such
     /// configs the same way).
     fn search(commands: &[super::super::from_spec_encoder::Command]) -> Option<Self> {
+        // Upstream ComputeDistanceCost walks each command's stored
+        // distance CODE (short code 0..15 for ring-reachable distances,
+        // else `distance + 15`), not the raw distance.
+        let codes = crate::from_spec_encoder::search_distance_codes(commands, 0);
         let mut best = Self::new(0, 0);
         let mut best_cost = f64::INFINITY;
         let mut ndirect_msb: u32 = 0;
         for npostfix in 0..=3u8 {
             while ndirect_msb < 16 {
                 let cfg = Self::new(npostfix, ndirect_msb as u8);
-                let mut hist = vec![0u32; cfg.alphabet_size()];
+                let alphabet = cfg.alphabet_size();
+                let mut hist = vec![0u32; alphabet];
                 let mut extra_bits = 0f64;
                 let mut ok = true;
-                for c in commands {
-                    if c.copy_len == 0 || c.distance == 0 {
-                        continue;
-                    }
-                    if c.distance <= NUM_SHORT + cfg.ndirect() {
-                        // Short/direct codes carry no extra bits and no
-                        // re-encoding risk.
-                        hist[(c.distance + NUM_SHORT - 1) as usize] += 1;
-                        continue;
-                    }
-                    let (sym, _extra, nbits) = prefix_encode_distance(c.distance, &cfg);
+                for &code in &codes {
+                    let (sym, nbits) = if code < NUM_SHORT + cfg.ndirect() {
+                        (code, 0u32)
+                    } else {
+                        let d = code - (NUM_SHORT - 1);
+                        let (sym, _extra, nbits) = prefix_encode_distance(d, &cfg);
+                        (sym, nbits)
+                    };
                     let idx = sym as usize;
-                    if idx >= hist.len() {
+                    if idx >= alphabet {
                         ok = false;
                         break;
                     }

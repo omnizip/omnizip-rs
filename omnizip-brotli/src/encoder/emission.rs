@@ -1427,6 +1427,44 @@ pub(crate) fn emit_metablock_from_commands(
         }
     }
 
+    // Reference `BrotliOptimizeHistograms`: smooth the final histogram
+    // counts into flat RLE-friendly runs before the code lengths are
+    // built (entropy_encode.c `BrotliOptimizeHuffmanCountsForRle`). The
+    // code-length arrays shrink; the smoothed counts no longer match
+    // the symbol stream (the reference pays the same small cost).
+    {
+        let mut good_for_rle = vec![0u8; 704];
+        for freq in &mut lit_freqs {
+            crate::encoder::block_splitter::optimize_huffman_counts_for_rle(
+                freq,
+                &mut good_for_rle[..256],
+            );
+        }
+        for freq in &mut cmd_freqs_per_block {
+            crate::encoder::block_splitter::optimize_huffman_counts_for_rle(
+                freq,
+                &mut good_for_rle,
+            );
+        }
+        crate::encoder::block_splitter::optimize_huffman_counts_for_rle(
+            &mut cmd_freq,
+            &mut good_for_rle,
+        );
+        if ntrees_d > 1 {
+            for freq in &mut dist_freqs_per_ctx {
+                crate::encoder::block_splitter::optimize_huffman_counts_for_rle(
+                    freq,
+                    &mut good_for_rle[..dist_alphabet],
+                );
+            }
+        } else {
+            crate::encoder::block_splitter::optimize_huffman_counts_for_rle(
+                &mut dist_freq,
+                &mut good_for_rle[..dist_alphabet],
+            );
+        }
+    }
+
     // Build per-tree literal Huffman tables.
     let mut lit_lengths_per_tree: Vec<omnizip_codecs::HuffmanLengths> =
         Vec::with_capacity(lit_freqs.len());
