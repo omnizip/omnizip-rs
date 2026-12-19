@@ -623,9 +623,23 @@ impl SequenceExecutor {
             }
             let src_start = output.len() - distance_us;
             output.reserve(ml);
-            for i in 0..ml {
-                let byte = output[src_start + (i % distance_us)];
-                output.push(byte);
+            if distance_us >= ml {
+                // Non-overlapping: one bulk copy.
+                output.extend_from_within(src_start..src_start + ml);
+            } else {
+                // Overlapping (RLE-style): copy the `distance`-byte
+                // period once, then double the produced run by copying
+                // it onto itself until `ml` bytes are filled. Every
+                // copy source lies entirely before the destination, so
+                // each step is a plain forward memcpy.
+                let dst_start = output.len();
+                output.extend_from_within(src_start..dst_start);
+                let mut produced = distance_us;
+                while produced < ml {
+                    let take = produced.min(ml - produced);
+                    output.extend_from_within(dst_start..dst_start + take);
+                    produced += take;
+                }
             }
         }
 
