@@ -16,18 +16,18 @@ name = "archive_determinism"
 path = "archive_determinism.rs"
 
 [dev-dependencies]
-omnizip-codecs = { path = "../../omnizip-codecs", version = "0.21.132" }
-omnizip-lzma = { path = "../../omnizip-lzma", version = "0.21.132" }
-omnizip-zstd = { path = "../../omnizip-zstd", version = "0.21.132" }
-omnizip-brotli = { path = "../../omnizip-brotli", version = "0.21.132" }
-omnizip-bzip2 = { path = "../../omnizip-bzip2", version = "0.21.132" }
-omnizip-lz4 = { path = "../../omnizip-lz4", version = "0.21.132" }
-omnizip-deflate = { path = "../../omnizip-deflate", version = "0.21.132" }
-omnizip-flac = { path = "../../omnizip-flac", version = "0.21.132" }
-omnizip-libdeflate = { path = "../../omnizip-libdeflate", version = "0.21.132" }
-omnizip-ppmd = { path = "../../omnizip-ppmd", version = "0.21.132" }
-omnizip-snappy = { path = "../../omnizip-snappy", version = "0.21.132" }
-omnizip-ricepp = { path = "../../omnizip-ricepp", version = "0.21.132" }
+omnizip-codecs = { path = "../../omnizip-codecs", version = "0.21.133" }
+omnizip-lzma = { path = "../../omnizip-lzma", version = "0.21.133" }
+omnizip-zstd = { path = "../../omnizip-zstd", version = "0.21.133" }
+omnizip-brotli = { path = "../../omnizip-brotli", version = "0.21.133" }
+omnizip-bzip2 = { path = "../../omnizip-bzip2", version = "0.21.133" }
+omnizip-lz4 = { path = "../../omnizip-lz4", version = "0.21.133" }
+omnizip-deflate = { path = "../../omnizip-deflate", version = "0.21.133" }
+omnizip-flac = { path = "../../omnizip-flac", version = "0.21.133" }
+omnizip-libdeflate = { path = "../../omnizip-libdeflate", version = "0.21.133" }
+omnizip-ppmd = { path = "../../omnizip-ppmd", version = "0.21.133" }
+omnizip-snappy = { path = "../../omnizip-snappy", version = "0.21.133" }
+omnizip-ricepp = { path = "../../omnizip-ricepp", version = "0.21.133" }
 omnizip-bench = { path = "../../omnizip-bench", version = "0.21.102" }
 
 [lints]

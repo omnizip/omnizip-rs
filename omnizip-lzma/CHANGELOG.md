@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add block_size and depth options to LzmaOptions by @[object]
+
+### Other
+
+- Word-at-a-time BT4 walk and slice-window match lengths by @[object]
+
+### Added
+
 - Expose raw LZMA/LZMA2, Ruby-compatible filters, and checksum surfaces by @[object]
 
 ### Fixed
