@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Reference-faithful HQ DP, histogram RLE and distance search (q11) by @[object]
+
+### Other
+
 - Fix q6/q9 single-stream sizes; parallel bzip2 blocks by @[object]
 
 ### Other
