@@ -17,6 +17,7 @@ pub mod lazy;
 pub mod ldm;
 pub mod match_finder;
 pub mod opt;
+pub mod row;
 pub mod sequences;
 
 use crate::{ZstdError, ZstdLevel};

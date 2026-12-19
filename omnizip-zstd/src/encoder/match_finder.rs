@@ -192,6 +192,13 @@ pub struct MatchState {
     pub(crate) chain_table: Vec<u32>,
     /// Mask for `chain_table` indexing (chain table size - 1).
     pub(crate) chain_mask: usize,
+    /// Row-based match finder tag table (`ZSTD_RowFindBestMatch`
+    /// shape): one byte per hash-table entry. Each row is
+    /// `1 << row_log` bytes; byte 0 of a row holds the rotating head
+    /// index and the remaining slots hold the 8-bit hash tag of the
+    /// position stored in the matching `hash_table` entry. Lazily
+    /// allocated by [`enable_row`](Self::enable_row).
+    pub(crate) tag_table: Vec<u8>,
     /// `ms->lazySkipping`: once the step acceleration exceeds 8,
     /// catch-up inserts stop covering every position.
     pub(crate) lazy_skipping: bool,
@@ -210,6 +217,7 @@ impl MatchState {
             next_to_update: 0,
             chain_table: Vec::new(),
             chain_mask: 0,
+            tag_table: Vec::new(),
             lazy_skipping: false,
         }
     }
@@ -226,6 +234,18 @@ impl MatchState {
             self.chain_table = vec![0; size];
         }
         self.chain_mask = size - 1;
+    }
+
+    /// Allocate the row-based match finder's tag table for a hash
+    /// table of `1 << hash_log` entries. Called once per frame when
+    /// the lazy-family parser dispatches to
+    /// [`crate::encoder::row`]; [`clear`](Self::clear) resets both
+    /// tables between frames.
+    pub fn enable_row(&mut self, hash_log: u32) {
+        let size = 1usize << hash_log;
+        if self.tag_table.len() != size {
+            self.tag_table = vec![0; size];
+        }
     }
 
     /// Enable hash chain walking. Allocates the chain table.
@@ -281,6 +301,9 @@ impl MatchState {
         }
         if !self.chain_table.is_empty() {
             self.chain_table.fill(0);
+        }
+        if !self.tag_table.is_empty() {
+            self.tag_table.fill(0);
         }
         self.next_to_update = 0;
         self.lazy_skipping = false;
