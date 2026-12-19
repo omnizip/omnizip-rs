@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Expose archive entry metadata accessors by @[object]
+
+### Added
+
 - Expose raw LZMA/LZMA2, Ruby-compatible filters, and checksum surfaces by @[object]
 - Expose the RAR4 STORE writer over FFI by @[object]
 - Complete RAR writer features and wire Rust tiers through FFI by @[object]
