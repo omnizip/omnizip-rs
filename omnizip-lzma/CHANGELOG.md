@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Raise block-parallel worker cap to 16 and work-steal blocks by @[object]
+
 ### Added
 
 - Add block_size and depth options to LzmaOptions by @[object]

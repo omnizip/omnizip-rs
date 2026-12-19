@@ -14,7 +14,7 @@ name = "omnizip_iso"
 path = "src/lib.rs"
 
 [dependencies]
-omnizip-archive-core = { path = "../omnizip-archive-core", version = "0.21.133" }
+omnizip-archive-core = { path = "../omnizip-archive-core", version = "0.21.134" }
 
 [lints]
 workspace = true
