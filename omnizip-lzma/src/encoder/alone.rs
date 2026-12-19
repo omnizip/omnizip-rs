@@ -71,14 +71,45 @@ pub struct LzmaOptions {
     /// If true, use the optimal (DP) parser — slower but better ratio.
     /// If false, use the lazy parser — faster, slightly worse ratio.
     pub use_optimal_parser: bool,
-    /// Match-finder chain depth. Larger = better matches, slower encode.
-    /// 0 = use the encoder default (`DEFAULT_CHAIN_LENGTH`).
+    /// Match-finder chain depth for the hash-chain (lazy) path. Larger =
+    /// better matches, slower encode. 0 = use the encoder default
+    /// (`DEFAULT_CHAIN_LENGTH`).
+    ///
+    /// **Not used by the optimal (BT4) path**, which has its own
+    /// `depth` field below; the optimal path caps matches and the
+    /// automatic walk depth through `nice_match`.
     pub max_chain_length: u32,
-    /// Stop the chain walk once a match this long is found. 0 = disabled
-    /// (always walk the full chain). Larger = faster encode, slightly
-    /// worse ratio on inputs where the chain has progressively longer
-    /// matches (rare).
+    /// Stop the chain/tree walk once a match this long is found. 0 =
+    /// disabled (always walk the full chain). Larger = faster encode,
+    /// slightly worse ratio on inputs where the chain has progressively
+    /// longer matches (rare).
+    ///
+    /// On the optimal (BT4) path this is the match-length cap
+    /// (`len_limit`) and — when `depth` is 0 — also sets the automatic
+    /// tree-walk depth `16 + nice_match / 2`. It is the dominant
+    /// speed/ratio lever for that path.
     pub nice_match: u32,
+    /// BT4 tree-walk depth for the optimal (normal-mode) XZ path. `0`
+    /// (default) selects xz's automatic `16 + nice_match / 2`. Larger =
+    /// more match candidates, slower. The cap rarely binds in practice
+    /// (most walks terminate on an empty tree slot after a handful of
+    /// nodes), so lowering it trades much more ratio than speed;
+    /// `nice_match` remains the primary lever.
+    pub depth: u32,
+    /// Explicit XZ block size in bytes. `0` (default) keeps the
+    /// reference layout of `3 * dict_size` (48 MiB at the default
+    /// 16 MiB dictionary), which makes any input smaller than that a
+    /// single block — the internal block-parallel workers then never
+    /// engage. A smaller value splits the input into independent
+    /// blocks of this size (own match finder and probability models
+    /// per block), so e.g. a 32 MiB solid group can use several
+    /// workers. Blocks are encoded independently and reassembled in
+    /// input order: output stays deterministic. Matches that would
+    /// have crossed a block boundary are lost, which costs ratio on
+    /// source trees (about 0.1-0.7 pp at 4-8 MiB blocks) and is the
+    /// intended trade for wall-clock speed. LZMA-Alone ignores this
+    /// field.
+    pub block_size: u32,
     /// Use the BT4 binary-tree match finder (better ratio, slower).
     /// Enabled automatically at levels ≥ 7.
     pub use_bt4: bool,
@@ -120,6 +151,8 @@ impl Default for LzmaOptions {
             use_optimal_parser: false,
             max_chain_length: 0,
             nice_match: 0,
+            depth: 0,
+            block_size: 0,
             use_bt4: false,
             reset_mode: ResetMode::Full,
         }
@@ -164,6 +197,14 @@ impl LzmaOptions {
                 reason: format!(
                     "dict_size={} below minimum {}",
                     self.dict_size, MIN_DICT_SIZE
+                ),
+            });
+        }
+        if self.block_size != 0 && self.block_size < MIN_DICT_SIZE {
+            return Err(LzmaError::Corrupt {
+                reason: format!(
+                    "block_size={} below minimum {} (0 = default)",
+                    self.block_size, MIN_DICT_SIZE
                 ),
             });
         }

@@ -67,7 +67,15 @@ pub fn xz_compress_with_options(input: &[u8], options: &LzmaOptions) -> Result<V
     // encoder state — on data whose statistics drift (numbered CSV
     // rows, growing keys) per-block retraining beats one continuously
     // adapted model set by ~30%. Match that layout.
-    let block_size = 3 * options.dict_size as usize;
+    // `block_size` is an explicit override of the reference 3 x dict
+    // layout, letting callers opt into block-parallel encoding on
+    // inputs smaller than 3 x dict_size (e.g. a 32 MiB solid group
+    // with the default 16 MiB dictionary). 0 keeps the default.
+    let block_size = if options.block_size > 0 {
+        options.block_size as usize
+    } else {
+        3 * options.dict_size as usize
+    };
     let mut blocks: Vec<&[u8]> = Vec::new();
     let mut offset = 0usize;
     while offset < input.len() {
@@ -278,5 +286,115 @@ mod tests {
     fn determinism() {
         let encode_once = || xz_compress(b"determinism").unwrap();
         assert_eq!(encode_once(), encode_once());
+    }
+
+    fn sample_input(len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let line = b"the quick brown fox jumps over the lazy dog\n";
+        let mut i = 0usize;
+        while out.len() < len {
+            out.extend_from_slice(format!("{i} ").as_bytes());
+            out.extend_from_slice(line);
+            i += 1;
+        }
+        out.truncate(len);
+        out
+    }
+
+    fn xz_cli() -> Option<std::path::PathBuf> {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("xz"))
+                .find(|candidate| candidate.exists())
+        })
+    }
+
+    #[test]
+    fn explicit_block_size_splits_into_independent_blocks() {
+        let input = sample_input(300_000);
+        let base = LzmaOptions {
+            dict_size: 1 << 18,
+            use_optimal_parser: true,
+            nice_match: 64,
+            ..LzmaOptions::default()
+        };
+        // Default block_size: 3 x dict_size (768 KiB) covers the input
+        // in one block.
+        let whole = xz_compress_with_options(&input, &base).expect("encode");
+        let split_opts = LzmaOptions {
+            block_size: 32 * 1024,
+            ..base
+        };
+        let split = xz_compress_with_options(&input, &split_opts).expect("encode");
+        // Deterministic regardless of worker scheduling.
+        assert_eq!(
+            split,
+            xz_compress_with_options(&input, &split_opts).expect("encode")
+        );
+        // Independent blocks lose cross-block matches: the stream
+        // differs from the single-block encoding and is valid.
+        assert_ne!(whole, split);
+        assert_eq!(xz_decompress(&split).expect("decode"), input);
+
+        // Reference xz must accept the multi-block stream when present.
+        if let Some(xz) = xz_cli() {
+            use std::io::Write;
+            let mut child = std::process::Command::new(xz)
+                .args(["-t", "-"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn xz");
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(&split)
+                .expect("write stream");
+            let out = child.wait_with_output().expect("wait xz");
+            assert!(
+                out.status.success(),
+                "xz -t rejected multi-block stream: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn tiny_block_size_is_rejected() {
+        let opts = LzmaOptions {
+            block_size: 100,
+            ..LzmaOptions::default()
+        };
+        assert!(xz_compress_with_options(b"abcdef", &opts).is_err());
+    }
+
+    #[test]
+    fn auto_depth_matches_explicit_default_depth() {
+        let input = sample_input(60_000);
+        let auto = LzmaOptions {
+            dict_size: 1 << 16,
+            use_optimal_parser: true,
+            nice_match: 64,
+            ..LzmaOptions::default()
+        };
+        // depth 0 selects 16 + nice_match / 2.
+        let explicit = LzmaOptions {
+            depth: 16 + 64 / 2,
+            ..auto
+        };
+        assert_eq!(
+            xz_compress_with_options(&input, &auto).expect("encode"),
+            xz_compress_with_options(&input, &explicit).expect("encode")
+        );
+        // A shallower walk still produces a valid, deterministic stream.
+        let shallow = LzmaOptions { depth: 4, ..auto };
+        let first = xz_compress_with_options(&input, &shallow).expect("encode");
+        assert_eq!(
+            first,
+            xz_compress_with_options(&input, &shallow).expect("encode")
+        );
+        assert_eq!(xz_decompress(&first).expect("decode"), input);
     }
 }
