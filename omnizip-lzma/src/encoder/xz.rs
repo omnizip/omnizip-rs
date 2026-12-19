@@ -50,6 +50,18 @@ pub fn xz_compress(input: &[u8]) -> Result<Vec<u8>, LzmaError> {
 /// Returns [`LzmaError::Corrupt`] on parameter validation failure or
 /// internal arithmetic overflow.
 pub fn xz_compress_with_options(input: &[u8], options: &LzmaOptions) -> Result<Vec<u8>, LzmaError> {
+    xz_compress_inner(input, options, None)
+}
+
+/// Body of [`xz_compress_with_options`]. `workers` overrides the
+/// block-parallel worker count (`None` = automatic). The override
+/// exists so tests can prove that sequential and parallel encodings
+/// are byte-identical; every value yields the same container bytes.
+fn xz_compress_inner(
+    input: &[u8],
+    options: &LzmaOptions,
+    workers: Option<usize>,
+) -> Result<Vec<u8>, LzmaError> {
     options.validate()?;
     let mut out = Vec::new();
 
@@ -92,7 +104,7 @@ pub fn xz_compress_with_options(input: &[u8], options: &LzmaOptions) -> Result<V
     // the payloads are produced. Encode them on scoped worker threads
     // when available — matching reference xz's default multithreaded
     // behavior — and sequentially on wasm/single-block inputs.
-    let payloads = encode_blocks(&blocks, options)?;
+    let payloads = encode_blocks(&blocks, options, workers)?;
 
     let mut records: Vec<(u64, u64)> = Vec::new();
     for (chunk, lzma2_payload) in blocks.iter().zip(payloads) {
@@ -133,56 +145,107 @@ pub fn xz_compress_with_options(input: &[u8], options: &LzmaOptions) -> Result<V
     Ok(out)
 }
 
-/// Encode each block's LZMA2 payload. Multi-block inputs are fanned
-/// out across scoped worker threads (capped at the CPU count and 4 —
-/// each worker holds its own match finder, so memory scales with
-/// workers, exactly like reference xz's threaded mode). Output is
-/// byte-identical to sequential encoding: blocks never share state
-/// and results are reassembled in input order.
-fn encode_blocks(blocks: &[&[u8]], options: &LzmaOptions) -> Result<Vec<Vec<u8>>, LzmaError> {
-    let encode =
-        |chunk: &&[u8]| crate::encoder::lzma2::encode_lzma2_stream_with_options(chunk, options);
+/// Upper bound on block-parallel worker threads. Each worker holds its
+/// own match finder (about 170 MiB at the default 16 MiB dictionary,
+/// the same order as liblzma's normal-mode encoder), so the count is
+/// capped to keep peak memory bounded on many-core hosts. The output
+/// never depends on the worker count: blocks are independent and
+/// reassembled in input order.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_BLOCK_WORKERS: usize = 16;
 
+/// Encode each block's LZMA2 payload. Multi-block inputs are fanned
+/// out across scoped worker threads (capped at the CPU count and
+/// [`MAX_BLOCK_WORKERS`] — each worker holds its own match finder, so
+/// memory scales with workers, exactly like reference xz's threaded
+/// mode). Output is byte-identical to sequential encoding: blocks
+/// never share state and results are reassembled in input order.
+fn encode_blocks(
+    blocks: &[&[u8]],
+    options: &LzmaOptions,
+    workers: Option<usize>,
+) -> Result<Vec<Vec<u8>>, LzmaError> {
     #[cfg(target_arch = "wasm32")]
     {
+        let _ = workers;
+        let encode =
+            |chunk: &&[u8]| crate::encoder::lzma2::encode_lzma2_stream_with_options(chunk, options);
         blocks.iter().map(encode).collect()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let workers = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(blocks.len())
-            .min(4);
-        if workers <= 1 {
-            return blocks.iter().map(encode).collect();
-        }
-
-        let mut results: Vec<Option<Result<Vec<u8>, LzmaError>>> =
-            (0..blocks.len()).map(|_| None).collect();
-        let per = blocks.len().div_ceil(workers);
-        let block_chunks: Vec<&[&[u8]]> = blocks.chunks(per).collect();
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = block_chunks
-                .into_iter()
-                .zip(results.chunks_mut(per))
-                .map(|(block_chunk, result_chunk)| {
-                    scope.spawn(move || {
-                        for (slot, block) in result_chunk.iter_mut().zip(block_chunk) {
-                            *slot = Some(encode(block));
-                        }
-                    })
-                })
-                .collect();
-            for h in handles {
-                h.join().expect("block encoder panicked");
-            }
-        });
-        results
-            .into_iter()
-            .map(|r| r.expect("every block encoded"))
-            .collect()
+        let workers = workers
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+            })
+            .min(MAX_BLOCK_WORKERS)
+            .min(blocks.len());
+        encode_blocks_with_workers(blocks, options, workers)
     }
+}
+
+/// One block's encoding outcome, tagged with its index in the block list.
+#[cfg(not(target_arch = "wasm32"))]
+type IndexedBlockResult = (usize, Result<Vec<u8>, LzmaError>);
+
+/// Encode every block across `workers` scoped threads (clamped to the
+/// block count; 0 or 1 encodes sequentially). Workers claim block
+/// indices from a shared counter, so a slow block does not pin a worker
+/// to a static chunk. Each result is stored under its block's index:
+/// the returned payloads — and therefore the container bytes — are
+/// byte-identical for any `workers` value.
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_blocks_with_workers(
+    blocks: &[&[u8]],
+    options: &LzmaOptions,
+    workers: usize,
+) -> Result<Vec<Vec<u8>>, LzmaError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let encode =
+        |chunk: &&[u8]| crate::encoder::lzma2::encode_lzma2_stream_with_options(chunk, options);
+
+    let workers = workers.min(blocks.len());
+    if workers <= 1 {
+        return blocks.iter().map(encode).collect();
+    }
+
+    let next = AtomicUsize::new(0);
+    let collected: Vec<Vec<IndexedBlockResult>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= blocks.len() {
+                            break;
+                        }
+                        local.push((index, encode(&blocks[index])));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("block encoder panicked"))
+            .collect()
+    });
+
+    let mut results: Vec<Option<Result<Vec<u8>, LzmaError>>> =
+        (0..blocks.len()).map(|_| None).collect();
+    for local in collected {
+        for (index, result) in local {
+            results[index] = Some(result);
+        }
+    }
+    results
+        .into_iter()
+        .map(|r| r.expect("every block encoded"))
+        .collect()
 }
 
 /// Write one XZ block (header + LZMA2 payload + padding + CRC32
@@ -368,6 +431,37 @@ mod tests {
             ..LzmaOptions::default()
         };
         assert!(xz_compress_with_options(b"abcdef", &opts).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn worker_count_does_not_change_xz_output() {
+        let input = sample_input(200_000);
+        let opts = LzmaOptions {
+            dict_size: 1 << 18,
+            use_optimal_parser: true,
+            nice_match: 64,
+            block_size: 32 * 1024,
+            ..LzmaOptions::default()
+        };
+        // 200_000 B at 32 KiB blocks = 6 full blocks + a short tail, so
+        // any mis-ordering of the reassembly would show.
+        assert_eq!(input.len().div_ceil(opts.block_size as usize), 7);
+        let sequential = xz_compress_inner(&input, &opts, Some(1)).expect("encode");
+        assert_eq!(xz_decompress(&sequential).expect("decode"), input);
+        for workers in [0, 2, 3, 4, 5, 8, 32] {
+            assert_eq!(
+                xz_compress_inner(&input, &opts, Some(workers)).expect("encode"),
+                sequential,
+                "workers={workers} diverged from the sequential xz stream"
+            );
+        }
+        // The automatic worker count (available parallelism) produces
+        // the same stream too.
+        assert_eq!(
+            xz_compress_with_options(&input, &opts).expect("encode"),
+            sequential
+        );
     }
 
     #[test]
