@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Expose archive entry metadata accessors by @[object]
+
+### Added
+
 - Close write-side parity gaps across zip, tar, cpio, and xar by @[object]
 
 ### Added
