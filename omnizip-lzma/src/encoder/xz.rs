@@ -491,4 +491,44 @@ mod tests {
         );
         assert_eq!(xz_decompress(&first).expect("decode"), input);
     }
+
+    #[test]
+    fn greedy_match_len_and_skip_insert_stride_knobs() {
+        let input = sample_input(120_000);
+        let base = LzmaOptions {
+            dict_size: 1 << 18,
+            use_optimal_parser: true,
+            nice_match: 19,
+            lc: 4,
+            pb: 0,
+            ..LzmaOptions::default()
+        };
+        let tuned = LzmaOptions {
+            greedy_match_len: 16,
+            skip_insert_stride: 2,
+            ..base
+        };
+        let a = xz_compress_with_options(&input, &tuned).expect("encode");
+        assert_eq!(
+            a,
+            xz_compress_with_options(&input, &tuned).expect("encode"),
+            "tuned knobs must be deterministic"
+        );
+        assert_eq!(xz_decompress(&a).expect("decode"), input);
+
+        // `greedy_match_len` 0 = nice_match, and `skip_insert_stride`
+        // 0/1 = insert every position: the reference parse.
+        let base_out = xz_compress_with_options(&input, &base).expect("encode");
+        let same = LzmaOptions {
+            greedy_match_len: 19,
+            skip_insert_stride: 1,
+            ..base
+        };
+        assert_eq!(
+            base_out,
+            xz_compress_with_options(&input, &same).expect("encode"),
+            "default knobs must reproduce the reference parse"
+        );
+        assert_ne!(a, base_out, "the tuned knobs must change the parse");
+    }
 }

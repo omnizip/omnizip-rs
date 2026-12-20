@@ -232,7 +232,13 @@ pub fn encode_lzma2_stream_with_options(
         // tuning table already lands on).
         let mut mf =
             omnizip_codecs::Bt4MatchFinder::new(input, options.dict_size, nice_len, options.depth);
-        let mut st = OptimumState::new(nice_len, options.dict_size, pb);
+        let mut st = OptimumState::new(
+            nice_len,
+            options.dict_size,
+            pb,
+            options.greedy_match_len,
+            options.skip_insert_stride,
+        );
         let mut encoder =
             crate::encoder::Lzma1Encoder::with_dict_size(lc, lp, pb, options.dict_size)
                 .without_eopm();

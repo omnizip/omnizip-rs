@@ -110,6 +110,27 @@ pub struct LzmaOptions {
     /// intended trade for wall-clock speed. LZMA-Alone ignores this
     /// field.
     pub block_size: u32,
+    /// Short-circuit the optimal parser to a greedy decision once the
+    /// longest match (or rep match) at the decision position reaches
+    /// this length. `0` (default) uses `nice_match` — the reference
+    /// behavior. A value below `nice_match` keeps the match-length cap
+    /// (`nice_match`) and the BT4 search unchanged but skips the DP
+    /// lookahead for long matches: the parser takes the match greedily
+    /// and `mf_skip`s the rest, exactly like the existing nice-length
+    /// short-circuit. This is a speed/ratio trade on the same frontier
+    /// as `nice_match`; see `skip_insert_stride` for a complementary
+    /// lever.
+    pub greedy_match_len: u32,
+    /// Insert only every Nth skipped position into the BT4 match finder
+    /// when the optimal parser skips ahead inside a greedily taken
+    /// match (`mf_skip`). `0` or `1` (default) inserts every position —
+    /// the reference behavior. `2` inserts every other one: the
+    /// skip-side tree walks are ~60 % of the BT4 walk budget at small
+    /// `nice_match` values, and halving them moves the instruction/
+    /// ratio frontier a few percent at a small ratio cost. Only the
+    /// match finder's candidate index is thinned; emitted matches and
+    /// the bitstream remain conformant and deterministic.
+    pub skip_insert_stride: u32,
     /// Use the BT4 binary-tree match finder (better ratio, slower).
     /// Enabled automatically at levels ≥ 7.
     pub use_bt4: bool,
@@ -153,6 +174,8 @@ impl Default for LzmaOptions {
             nice_match: 0,
             depth: 0,
             block_size: 0,
+            greedy_match_len: 0,
+            skip_insert_stride: 0,
             use_bt4: false,
             reset_mode: ResetMode::Full,
         }
