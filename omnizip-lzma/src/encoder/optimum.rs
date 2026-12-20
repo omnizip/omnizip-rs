@@ -102,6 +102,12 @@ pub struct OptimumState {
     align_price_count: u32,
     stats_file_pos: Option<u64>,
     ladder: Vec<(u32, u32)>,
+    /// Greedy short-circuit length: `nice_len` unless the caller set
+    /// `LzmaOptions::greedy_match_len`.
+    greedy_len: u32,
+    /// `mf_skip` insertion stride (`LzmaOptions::skip_insert_stride`,
+    /// clamped to >= 1).
+    skip_stride: u32,
 }
 
 /// `lzma_memcmplen` — count matching bytes between `a` and `b`,
@@ -143,12 +149,21 @@ fn not_equal_16(data: &[u8], a: usize, b: usize) -> bool {
 impl OptimumState {
     /// Construct parse state. `nice_len` / `dict_size` come from the
     /// encoder options; `pb` sizes the position-state dimension.
+    /// `greedy_len` 0 = `nice_len`; `skip_stride` 0/1 = insert every
+    /// skipped position.
     #[must_use]
-    pub fn new(nice_len: u32, dict_size: u32, _pb: u32) -> Self {
+    pub fn new(nice_len: u32, dict_size: u32, _pb: u32, greedy_len: u32, skip_stride: u32) -> Self {
+        let nice_len = nice_len.clamp(4, MATCH_LEN_MAX);
         Self {
             read_pos: 0,
             read_ahead: 0,
-            nice_len: nice_len.clamp(4, MATCH_LEN_MAX),
+            nice_len,
+            greedy_len: if greedy_len == 0 {
+                nice_len
+            } else {
+                greedy_len.max(2)
+            },
+            skip_stride: skip_stride.max(1),
             dict_size,
             matches: Vec::with_capacity(MATCH_LEN_MAX as usize + 1),
             longest_match_length: 0,
@@ -181,7 +196,6 @@ fn helper1(
     back_res: &mut u32,
     len_res: &mut u32,
 ) -> Option<u32> {
-    let nice_len = st.nice_len;
     let len_main;
     let matches_count;
 
@@ -218,14 +232,14 @@ fn helper1(
         }
     }
 
-    if rep_lens[rep_max_index] >= nice_len {
+    if rep_lens[rep_max_index] >= st.greedy_len {
         *back_res = rep_max_index as u32;
         *len_res = rep_lens[rep_max_index];
         mf_skip(st, input, bt, *len_res - 1);
         return None;
     }
 
-    if len_main >= nice_len {
+    if len_main >= st.greedy_len {
         *back_res = st.matches[matches_count - 1].dist + REPS as u32;
         *len_res = len_main;
         mf_skip(st, input, bt, len_main - 1);
@@ -825,9 +839,11 @@ fn mf_find(_enc: &Lzma1Encoder, st: &mut OptimumState, input: &[u8], bt: &mut Bt
 /// Port of `mf_skip`: run `amount` positions through the finder
 /// without searching.
 fn mf_skip(st: &mut OptimumState, input: &[u8], bt: &mut Bt4MatchFinder<'_>, amount: u32) {
-    for _ in 0..amount {
+    for i in 0..amount {
         let p = st.read_pos;
-        if p + 4 <= input.len() {
+        // `skip_stride` > 1 thins the match-finder insertions inside a
+        // skipped (greedily taken) match; `i == 0` is always inserted.
+        if p + 4 <= input.len() && (st.skip_stride == 1 || i % st.skip_stride == 0) {
             bt.skip(p);
         }
         st.read_pos += 1;
@@ -1044,7 +1060,7 @@ impl Lzma1Encoder {
         while cur < len_end {
             mf_find(self, st, input, bt);
             let longest = st.longest_match_length;
-            if longest >= st.nice_len {
+            if longest >= st.greedy_len {
                 break;
             }
 
