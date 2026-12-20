@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Merge cabriolet and excavate-rs crates into the unified workspace by @[object]
+
 ### Added
 
 - Expose archive entry metadata accessors by @[object]
