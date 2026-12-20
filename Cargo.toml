@@ -3,6 +3,8 @@
 # break cargo metadata (fixes release-plz historical comparison).
 members = [
     "ozip",
+    "cabriolet",
+    "excavate",
     "omnizip-rar",
     "omnizip-par2",
     "omnizip-ole",

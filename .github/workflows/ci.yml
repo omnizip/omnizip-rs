@@ -219,6 +219,8 @@ jobs:
             crates: omnizip-archive-core omnizip-tar omnizip-zip omnizip-cpio omnizip-sevenzip omnizip-rpm
           - name: containers-b
             crates: omnizip-iso omnizip-xar omnizip-ole omnizip-par2 omnizip-rar
+          - name: formats
+            crates: cabriolet excavate-rs
           - name: harness
             crates: >-
               ozip omnizip-bench omnizip-differential omnizip-determinism
@@ -257,12 +259,15 @@ jobs:
       - name: Run tests
         shell: bash
         env:
+          CABRIOLET_TESTSUITE_DIR: ${{ github.workspace }}/../cabriolet-testsuite
           EXCAVATE_TESTSUITE_DIR: ${{ github.workspace }}/../excavate-testsuite
         run: |
           # Corpus fixtures for container-format conformance tests; the
           # tests skip when the clone fails, so a corpus outage must not
           # block codec CI.
           git clone --depth 1 https://github.com/omnizip/excavate-testsuite ../excavate-testsuite \
+            || echo "corpus clone failed; corpus tests will skip"
+          git clone --depth 1 https://github.com/omnizip/cabriolet-testsuite ../cabriolet-testsuite \
             || echo "corpus clone failed; corpus tests will skip"
           for crate in ${{ matrix.group.crates }}; do
             echo "::group::cargo test -p $crate"
@@ -354,7 +359,7 @@ jobs:
           -p omnizip-fsst -p omnizip-ricepp -p omnizip-flac -p omnizip-filters
           -p omnizip-libdeflate -p omnizip-blosc
           -p omnizip-crypto -p omnizip-zip -p omnizip-rar
-          -p omnizip-sevenzip -p omnizip-par2
+          -p omnizip-sevenzip -p omnizip-par2 -p cabriolet -p excavate-rs
 
       - name: Check the same set cross-target aarch64 (cfg-gated dep edges)
         run: >

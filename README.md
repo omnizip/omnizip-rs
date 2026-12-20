@@ -1,9 +1,11 @@
 # omnizip-rs — pure-Rust compression codecs and containers
 
-A 35-crate workspace of pure-Rust compression codecs and archive containers,
+A 43-crate workspace of pure-Rust compression codecs and archive containers,
 ported line-by-line from the [omnizip](https://github.com/omnizip/omnizip)
 Ruby reference implementations (the C references — xz, zstd — were consulted
 for performance tuning only, never as the porting basis). MIT OR Apache-2.0.
+Microsoft's container formats (`cabriolet`) and recursive nested-archive
+extraction (`excavate-rs`) live in this workspace too.
 
 Every encoder is **byte-deterministic**: the same input + level produces
 byte-identical output across runs, machines, and Rust versions. The
@@ -49,6 +51,7 @@ assert_eq!(zstd.decompress(&compressed, data.len())?, data);
 | Codecs | `omnizip-lzma` (LZMA/LZMA2/XZ) · `omnizip-zstd` · `omnizip-brotli` · `omnizip-deflate` · `omnizip-deflate64` · `omnizip-libdeflate` · `omnizip-bzip2` · `omnizip-ppmd` (PPMd7/8) · `omnizip-lz4` · `omnizip-snappy` · `omnizip-glza` · `omnizip-zpaq` · `omnizip-flac` · `omnizip-fsst` · `omnizip-ricepp` · `omnizip-blosc` |
 | Shared | `omnizip-codecs` (trait + registry + streaming/chunked/profiles/checksums) · `omnizip-filters` (BCJ x86/ARM/ARM64/IA64/PPC/SPARC, delta, shuffle) · `omnizip-checksum` · `omnizip-crypto` |
 | Containers | `omnizip-tar` · `omnizip-zip` (incl. AES, zip64) · `omnizip-sevenzip` · `omnizip-rar` (RAR3/4/5 read, RAR4 LZ/PPMd/AES, RAR5 LZ/AES) · `omnizip-cpio` · `omnizip-iso` · `omnizip-xar` · `omnizip-rpm` · `omnizip-ole` · `omnizip-par2` · `omnizip-archive-core` |
+| Formats | `cabriolet` (Microsoft formats — CAB none/MSZIP/LZX/Quantum/LZSS, CHM, HLP, LIT, KWAJ, SZDD, OAB, InstallShield) · `excavate-rs` (recursive nested-archive extraction over zip/tar/gzip/xz/cpio/rpm/xar/OLE/CAB/7z) |
 | App / FFI | `ozip` (CLI) · `omnizip-ffi` (C-ABI cdylib for the Ruby gem) · `omnizip-bench` |
 | Test crates | `tests/differential` · `tests/determinism` · `tests/property` · `tests/benchmarks` · `tests/conformance` · `tests/security` · `tests/fuzz_smoke` |
 
