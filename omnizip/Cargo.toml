@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Umbrella crate for omnizip — re-exports every codec, container, and format crate in the workspace"
-keywords = ["compression", "archive", "zip", "tar", "zstd", "lzma", "cab"]
+keywords = ["compression", "archive", "zip", "zstd", "cab"]
 categories = ["compression"]
 
 [lib]
