@@ -1,0 +1,54 @@
+[package]
+name = "omnizip"
+version = "0.21.135"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Umbrella crate for omnizip — re-exports every codec, container, and format crate in the workspace"
+keywords = ["compression", "archive", "zip", "tar", "zstd", "lzma", "cab"]
+categories = ["compression"]
+
+[lib]
+name = "omnizip"
+path = "src/lib.rs"
+
+[dependencies]
+omnizip-archive-core = { path = "../omnizip-archive-core", version = "0.21.135" }
+omnizip-blosc = { path = "../omnizip-blosc", version = "0.21.135" }
+omnizip-brotli = { path = "../omnizip-brotli", version = "0.21.135" }
+omnizip-bzip2 = { path = "../omnizip-bzip2", version = "0.21.135" }
+omnizip-checksum = { path = "../omnizip-checksum", version = "0.21.135" }
+omnizip-codecs = { path = "../omnizip-codecs", version = "0.21.135" }
+omnizip-cpio = { path = "../omnizip-cpio", version = "0.21.135" }
+omnizip-crypto = { path = "../omnizip-crypto", version = "0.21.135" }
+omnizip-deflate = { path = "../omnizip-deflate", version = "0.21.135" }
+omnizip-deflate64 = { path = "../omnizip-deflate64", version = "0.21.135" }
+omnizip-ffi = { path = "../omnizip-ffi", version = "0.21.135" }
+omnizip-filters = { path = "../omnizip-filters", version = "0.21.135" }
+omnizip-flac = { path = "../omnizip-flac", version = "0.21.135" }
+omnizip-fsst = { path = "../omnizip-fsst", version = "0.21.135" }
+omnizip-glza = { path = "../omnizip-glza", version = "0.21.135" }
+omnizip-iso = { path = "../omnizip-iso", version = "0.21.135" }
+omnizip-libdeflate = { path = "../omnizip-libdeflate", version = "0.21.135" }
+omnizip-lz4 = { path = "../omnizip-lz4", version = "0.21.135" }
+omnizip-lzma = { path = "../omnizip-lzma", version = "0.21.135" }
+omnizip-ole = { path = "../omnizip-ole", version = "0.21.135" }
+omnizip-par2 = { path = "../omnizip-par2", version = "0.21.135" }
+omnizip-ppmd = { path = "../omnizip-ppmd", version = "0.21.135" }
+omnizip-rar = { path = "../omnizip-rar", version = "0.21.135" }
+omnizip-ricepp = { path = "../omnizip-ricepp", version = "0.21.135" }
+omnizip-rpm = { path = "../omnizip-rpm", version = "0.21.135" }
+omnizip-sevenzip = { path = "../omnizip-sevenzip", version = "0.21.135" }
+omnizip-snappy = { path = "../omnizip-snappy", version = "0.21.135" }
+omnizip-tar = { path = "../omnizip-tar", version = "0.21.135" }
+omnizip-xar = { path = "../omnizip-xar", version = "0.21.135" }
+omnizip-zip = { path = "../omnizip-zip", version = "0.21.135" }
+omnizip-zpaq = { path = "../omnizip-zpaq", version = "0.21.135" }
+omnizip-zstd = { path = "../omnizip-zstd", version = "0.21.135" }
+cabriolet = { path = "../cabriolet", version = "0.21.135" }
+excavate-rs = { path = "../excavate", version = "0.21.135" }
+
+[lints]
+workspace = true
