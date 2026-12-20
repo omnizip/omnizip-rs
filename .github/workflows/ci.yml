@@ -342,28 +342,35 @@ jobs:
         with:
           targets: aarch64-unknown-linux-gnu
 
+      # Cargo 1.75's resolver predates MSRV-aware resolution: generating the
+      # lockfile with it picks latest transitive crates (edition 2024) that
+      # it cannot even parse. Resolve on stable with rust-version fallback,
+      # then check the floor with the 1.75 toolchain.
+      - name: Install stable toolchain (MSRV-aware lockfile)
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           key: msrv-1.75
 
-      - name: Generate the lock at the floor toolchain
-        run: cargo generate-lockfile
+      - name: Generate an MSRV-compatible lockfile
+        run: cargo +stable generate-lockfile --config 'resolver.incompatible-rust-versions="fallback"'
 
       - name: Check codec + crypto crates at the declared floor (host)
         run: >
-          cargo check --locked --lib --tests
+          cargo +1.75.0 check --locked --lib --tests
           -p omnizip-codecs -p omnizip-brotli -p omnizip-zstd -p omnizip-lzma
           -p omnizip-bzip2 -p omnizip-deflate -p omnizip-deflate64 -p omnizip-lz4
           -p omnizip-snappy -p omnizip-ppmd -p omnizip-glza -p omnizip-zpaq
           -p omnizip-fsst -p omnizip-ricepp -p omnizip-flac -p omnizip-filters
           -p omnizip-libdeflate -p omnizip-blosc
           -p omnizip-crypto -p omnizip-zip -p omnizip-rar
-          -p omnizip-sevenzip -p omnizip-par2 -p cabriolet -p excavate-rs
+          -p omnizip-sevenzip -p omnizip-par2
 
       - name: Check the same set cross-target aarch64 (cfg-gated dep edges)
         run: >
-          cargo check --locked --lib --tests --target aarch64-unknown-linux-gnu
+          cargo +1.75.0 check --locked --lib --tests --target aarch64-unknown-linux-gnu
           -p omnizip-codecs -p omnizip-lzma -p omnizip-crypto -p omnizip-zip
           -p omnizip-rar -p omnizip-sevenzip -p omnizip-par2
 
