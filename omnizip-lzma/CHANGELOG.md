@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add greedy_match_len and skip_insert_stride optimal-parser knobs by @[object]
+
 ### Other
 
 - Raise block-parallel worker cap to 16 and work-steal blocks by @[object]
