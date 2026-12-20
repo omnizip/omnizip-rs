@@ -52,3 +52,8 @@ excavate-rs = { path = "../excavate", version = "0.21.135" }
 
 [lints]
 workspace = true
+
+[package.metadata.cargo-machete]
+# The crate's library name is `excavate` (package `excavate-rs`), so its
+# `pub use excavate;` re-export is not matched to the package name.
+ignored = ["excavate-rs"]
