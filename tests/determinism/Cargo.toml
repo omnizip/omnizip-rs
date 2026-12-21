@@ -22,4 +22,4 @@ omnizip-bench = { path = "../../omnizip-bench", version = "0.21.102" }
 workspace = true
 
 [dependencies]
-omnizip = { path = "../../omnizip", version = "0.21.136" }
+omnizip = { path = "../../omnizip", version = "0.21.137" }
