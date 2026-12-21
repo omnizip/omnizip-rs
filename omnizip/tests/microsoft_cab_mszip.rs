@@ -56,7 +56,7 @@ fn parses_all_cabextract_fixtures() {
     let mut errors = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().is_none_or(|e| e != "cab") {
+        if path.extension().map_or(true, |e| e != "cab") {
             continue;
         }
         let data = match std::fs::read(&path) {
