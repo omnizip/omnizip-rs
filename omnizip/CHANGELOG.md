@@ -9,4 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Fix unit test invocation and keep integration test at MSRV 1.75 by @[object]
+- Merge workspace into single omnizip crate with flat modules by @[object]
+
+### Other
+
 - Updated the following local packages: omnizip-codecs, omnizip-bzip2, omnizip-libdeflate, omnizip-checksum, omnizip-crypto, omnizip-filters, omnizip-lzma, omnizip-archive-core, omnizip-cpio, omnizip-iso, omnizip-par2, omnizip-rar, omnizip-zstd, omnizip-rpm, omnizip-sevenzip, omnizip-tar, omnizip-deflate64, omnizip-zip, omnizip-lz4, cabriolet, omnizip-ole, omnizip-xar, excavate-rs, omnizip-blosc, omnizip-brotli, omnizip-deflate, omnizip-ppmd, omnizip-ffi, omnizip-flac, omnizip-fsst, omnizip-glza, omnizip-ricepp, omnizip-snappy, omnizip-zpaq by @[object]
