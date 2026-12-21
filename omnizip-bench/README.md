@@ -18,7 +18,19 @@ cargo run -p omnizip-bench --release -- --codec zstd,lzma,deflate --level 3,6,9 
 
 # JSON output for piping into a notebook
 cargo run -p omnizip-bench --release -- --corpus calgary --format json > results.json
+
+# Compare every codec against its reference CLI (xz, zstd, brotli, gzip,
+# bzip2, libdeflate-gzip, lz4, 7zz) on the corpus concatenated into one
+# stream — ratio + encode/decode throughput side by side
+cargo run -p omnizip-bench --release -- --compare --corpus calgary
 ```
+
+`--compare` runs each codec in-process and the matching CLI (from
+`src/reference.rs`) on the same concatenated input, reporting both sides'
+compressed size, ratio, and best-of-N encode/decode MiB/s. Codecs with no
+reference CLI (snappy, zpaq, glza, fsst, ricepp, blosc, ppmd8) still get a
+row with their own numbers. Reference timings include CLI process startup;
+timings from a shared machine are directional.
 
 ## Layout
 
@@ -31,6 +43,7 @@ MECE modules, dependencies always downward:
 | `synthetic` | In-process corpora (zeros/random/text/mixed)            |
 | `runner`    | Orchestrates `(codec, level, file)` → `BenchmarkResult` |
 | `report`    | `Reporter` trait + CSV / JSON / Markdown impls          |
+| `reference` | Competitor-CLI comparison (`--compare`)                 |
 
 ## Adding a codec
 

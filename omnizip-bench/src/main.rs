@@ -4,8 +4,8 @@ use std::io::{self, Write};
 
 use clap::{Parser, ValueEnum};
 use omnizip_bench::{
-    default_codecs, known_corpora, run_suite, synthetic, Corpus, CsvReporter, JsonReporter,
-    MarkdownReporter, Reporter,
+    default_codecs, known_corpora, run_suite, synthetic, Corpus, CorpusFile, CsvReporter,
+    JsonReporter, MarkdownReporter, Reporter,
 };
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -38,6 +38,16 @@ struct Args {
     #[arg(long, default_value = "0")]
     synthetic: usize,
 
+    /// Select one synthetic corpus by name (use with --synthetic for the
+    /// size; default 1 MiB). Names: zeros, random, text, mixed, llm-*.
+    #[arg(long)]
+    synthetic_name: Option<String>,
+
+    /// In --compare mode, truncate the concatenated corpus input to the
+    /// first N bytes (for very slow codecs or aligned pixel inputs).
+    #[arg(long)]
+    max_bytes: Option<usize>,
+
     /// Iterations per case (best-of is reported). Default 3.
     #[arg(long, default_value_t = 3)]
     iterations: u32,
@@ -58,6 +68,12 @@ struct Args {
     /// format, with the determinism double-run check).
     #[arg(long)]
     archives: bool,
+
+    /// Compare each codec against its reference CLI (xz, zstd, brotli,
+    /// gzip, bzip2, lz4, 7zz, ...) with the corpus concatenated into one
+    /// stream. Codecs without a reference CLI still report their row.
+    #[arg(long)]
+    compare: bool,
 
     /// Diff two benchmark JSON outputs (positional args after `--`).
     /// Usage: omnizip-bench --diff -- baseline.json current.json
@@ -216,7 +232,20 @@ fn main() {
         std::process::exit(1);
     }
 
-    let corpora: Vec<Corpus> = if args.synthetic > 0 {
+    let corpora: Vec<Corpus> = if let Some(name) = &args.synthetic_name {
+        let size = if args.synthetic > 0 {
+            args.synthetic
+        } else {
+            1_048_576
+        };
+        match synthetic::by_name(name, size) {
+            Ok(corpus) => vec![corpus],
+            Err(e) => {
+                eprintln!("[bench] synthetic corpus error: {e}");
+                std::process::exit(2);
+            }
+        }
+    } else if args.synthetic > 0 {
         synthetic::all(args.synthetic)
     } else {
         let names = args
@@ -232,6 +261,46 @@ fn main() {
                 std::process::exit(2);
             })
     };
+
+    if args.compare {
+        let mut rows = Vec::new();
+        for corpus in &corpora {
+            let corpus = match args.max_bytes {
+                Some(limit) => {
+                    let mut bytes = Vec::new();
+                    for file in corpus.files() {
+                        bytes.extend_from_slice(file.content());
+                    }
+                    bytes.truncate(limit);
+                    Corpus::new(
+                        format!("{}-first-{limit}", corpus.name()),
+                        vec![CorpusFile::in_memory("prefix.bin", bytes)],
+                    )
+                }
+                None => corpus.clone(),
+            };
+            eprintln!(
+                "[bench] comparing {} codec(s) against reference CLIs on {} ({} files, {} bytes)",
+                codecs.len(),
+                corpus.name(),
+                corpus.files().len(),
+                corpus.total_size()
+            );
+            rows.extend(omnizip_bench::run_comparison(
+                &codecs,
+                &corpus,
+                args.iterations,
+            ));
+        }
+        let report = match args.format {
+            Format::Csv => omnizip_bench::comparison_csv(&rows),
+            Format::Json => serde_json::to_string_pretty(&rows)
+                .unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}")),
+            Format::Markdown => omnizip_bench::comparison_markdown(&rows),
+        };
+        print!("{report}");
+        return;
+    }
 
     let mut all_results = Vec::new();
     for corpus in &corpora {
