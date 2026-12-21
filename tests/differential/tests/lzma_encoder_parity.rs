@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use omnizip_lzma::{lzma_alone_compress, lzma_alone_decompress};
+use omnizip::lzma::{lzma_alone_compress, lzma_alone_decompress};
 
 #[test]
 fn rust_encoder_round_trips_via_rust_decoder() {

@@ -11,7 +11,7 @@
 //! On failure, proptest shrinks to a minimal failing case and
 //! persists it to `proptest-regressions/` for reproducibility.
 
-use omnizip_codecs::{Codec, CompressionLevel};
+use omnizip::codecs::{Codec, CompressionLevel};
 use proptest::prelude::*;
 
 /// Any byte sequence up to 4 KiB.
@@ -59,7 +59,7 @@ proptest! {
 
     #[test]
     fn brotli_round_trip_arbitrary(input in arbitrary_bytes()) {
-        let codec = omnizip_brotli::BrotliCodec::new();
+        let codec = omnizip::brotli::BrotliCodec::new();
         for &level in &[1u8, 5, 11] {
             let compressed = codec.compress(&input, CompressionLevel::new(level))?;
             if input.is_empty() { continue; }
@@ -71,7 +71,7 @@ proptest! {
 
     #[test]
     fn brotli_round_trip_text(input in text_bytes()) {
-        let codec = omnizip_brotli::BrotliCodec::new();
+        let codec = omnizip::brotli::BrotliCodec::new();
         let compressed = codec.compress(&input, CompressionLevel::new(5))?;
         if input.is_empty() { return Ok(()); }
         let decompressed = codec.decompress(&compressed, input.len() as u32)?;
@@ -80,7 +80,7 @@ proptest! {
 
     #[test]
     fn brotli_round_trip_repetitive(input in repetitive_bytes()) {
-        let codec = omnizip_brotli::BrotliCodec::new();
+        let codec = omnizip::brotli::BrotliCodec::new();
         let compressed = codec.compress(&input, CompressionLevel::new(5))?;
         let decompressed = codec.decompress(&compressed, input.len() as u32)?;
         prop_assert_eq!(decompressed, input);
@@ -88,7 +88,7 @@ proptest! {
 
     #[test]
     fn brotli_round_trip_csv(input in csv_like_bytes()) {
-        let codec = omnizip_brotli::BrotliCodec::new();
+        let codec = omnizip::brotli::BrotliCodec::new();
         let compressed = codec.compress(&input, CompressionLevel::new(5))?;
         if input.is_empty() { return Ok(()); }
         let decompressed = codec.decompress(&compressed, input.len() as u32)?;
@@ -97,7 +97,7 @@ proptest! {
 
     #[test]
     fn zstd_round_trip_arbitrary(input in arbitrary_bytes()) {
-        let codec = omnizip_zstd::ZstdCodec::new();
+        let codec = omnizip::zstd::ZstdCodec::new();
         for &level in &[1u8, 9, 19] {
             let compressed = codec.compress(&input, CompressionLevel::new(level))?;
             if input.is_empty() { continue; }
@@ -109,7 +109,7 @@ proptest! {
 
     #[test]
     fn lzma_round_trip_arbitrary(input in arbitrary_bytes()) {
-        let codec = omnizip_lzma::LzmaCodec::new();
+        let codec = omnizip::lzma::LzmaCodec::new();
         for &level in &[1u8, 5, 9] {
             let compressed = codec.compress(&input, CompressionLevel::new(level))?;
             if input.is_empty() { continue; }
@@ -121,7 +121,7 @@ proptest! {
 
     #[test]
     fn lz4_round_trip_arbitrary(input in arbitrary_bytes()) {
-        let codec = omnizip_lz4::Lz4FastCodec;
+        let codec = omnizip::lz4::Lz4FastCodec;
         let compressed = codec.compress(&input, CompressionLevel::new(1))?;
         if input.is_empty() { return Ok(()); }
         let decompressed = codec.decompress(&compressed, input.len() as u32)?;
@@ -130,7 +130,7 @@ proptest! {
 
     #[test]
     fn deflate_round_trip_arbitrary(input in arbitrary_bytes()) {
-        let codec = omnizip_deflate::DeflateCodec::new();
+        let codec = omnizip::deflate::DeflateCodec::new();
         let compressed = codec.compress(&input, CompressionLevel::new(6))?;
         if input.is_empty() { return Ok(()); }
         let decompressed = codec.decompress(&compressed, input.len() as u32)?;
@@ -140,7 +140,7 @@ proptest! {
     #[test]
     fn brotli_deterministic(input in arbitrary_bytes()) {
         // Same input + level must produce byte-identical output across runs.
-        let codec = omnizip_brotli::BrotliCodec::new();
+        let codec = omnizip::brotli::BrotliCodec::new();
         let a = codec.compress(&input, CompressionLevel::new(5))?;
         let b = codec.compress(&input, CompressionLevel::new(5))?;
         prop_assert_eq!(a, b);
@@ -148,7 +148,7 @@ proptest! {
 
     #[test]
     fn zstd_deterministic(input in arbitrary_bytes()) {
-        let codec = omnizip_zstd::ZstdCodec::new();
+        let codec = omnizip::zstd::ZstdCodec::new();
         let a = codec.compress(&input, CompressionLevel::new(9))?;
         let b = codec.compress(&input, CompressionLevel::new(9))?;
         prop_assert_eq!(a, b);

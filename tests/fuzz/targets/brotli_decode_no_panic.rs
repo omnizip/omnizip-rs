@@ -6,11 +6,11 @@
 
 #![no_main]
 
-use omnizip_codecs::Codec;
+use omnizip::codecs::Codec;
 
 #[cfg(fuzzing)]
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-    let codec = omnizip_brotli::BrotliCodec::new();
+    let codec = omnizip::brotli::BrotliCodec::new();
     // Errors are fine; we just check no panic.
     let _ = codec.decompress(data, 65536);
 });

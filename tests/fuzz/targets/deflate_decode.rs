@@ -1,8 +1,8 @@
 //! Fuzz target: decoder must never panic on arbitrary input.
 #![no_main]
-use omnizip_codecs::Codec;
-fn decode(data: &[u8]) -> Result<Vec<u8>, omnizip_codecs::OmnizipError> {
-    omnizip_deflate::DeflateCodec.decompress(data, u32::MAX)
+use omnizip::codecs::Codec;
+fn decode(data: &[u8]) -> Result<Vec<u8>, omnizip::codecs::OmnizipError> {
+    omnizip::deflate::DeflateCodec.decompress(data, u32::MAX)
 }
 
 #[cfg(fuzzing)]

@@ -36,17 +36,17 @@ pub use corpus::{known_corpora, Corpus, CorpusError, CorpusFile};
 pub use report::{CsvReporter, JsonReporter, MarkdownReporter, Reporter};
 pub use runner::run_suite;
 
-use omnizip_brotli::BrotliCodec;
-use omnizip_bzip2::Bzip2Codec;
-use omnizip_deflate::DeflateCodec;
-use omnizip_deflate64::Deflate64Codec;
-use omnizip_glza::GlzaCodec;
-use omnizip_lz4::{Lz4FastCodec, Lz4HcCodec};
-use omnizip_lzma::LzmaCodec;
-use omnizip_ppmd::{Ppmd7Codec, Ppmd8Codec};
-use omnizip_snappy::SnappyCodec;
-use omnizip_zpaq::ZpaqCodec;
-use omnizip_zstd::ZstdCodec;
+use omnizip::brotli::BrotliCodec;
+use omnizip::bzip2::Bzip2Codec;
+use omnizip::deflate::DeflateCodec;
+use omnizip::deflate64::Deflate64Codec;
+use omnizip::glza::GlzaCodec;
+use omnizip::lz4::{Lz4FastCodec, Lz4HcCodec};
+use omnizip::lzma::LzmaCodec;
+use omnizip::ppmd::{Ppmd7Codec, Ppmd8Codec};
+use omnizip::snappy::SnappyCodec;
+use omnizip::zpaq::ZpaqCodec;
+use omnizip::zstd::ZstdCodec;
 
 /// Return the default set of codecs the benchmark knows about.
 ///

@@ -16,29 +16,10 @@ name = "archive_determinism"
 path = "archive_determinism.rs"
 
 [dev-dependencies]
-omnizip-codecs = { path = "../../omnizip-codecs", version = "0.21.136" }
-omnizip-lzma = { path = "../../omnizip-lzma", version = "0.21.136" }
-omnizip-zstd = { path = "../../omnizip-zstd", version = "0.21.136" }
-omnizip-brotli = { path = "../../omnizip-brotli", version = "0.21.136" }
-omnizip-bzip2 = { path = "../../omnizip-bzip2", version = "0.21.136" }
-omnizip-lz4 = { path = "../../omnizip-lz4", version = "0.21.136" }
-omnizip-deflate = { path = "../../omnizip-deflate", version = "0.21.136" }
-omnizip-flac = { path = "../../omnizip-flac", version = "0.21.136" }
-omnizip-libdeflate = { path = "../../omnizip-libdeflate", version = "0.21.136" }
-omnizip-ppmd = { path = "../../omnizip-ppmd", version = "0.21.136" }
-omnizip-snappy = { path = "../../omnizip-snappy", version = "0.21.136" }
-omnizip-ricepp = { path = "../../omnizip-ricepp", version = "0.21.136" }
 omnizip-bench = { path = "../../omnizip-bench", version = "0.21.102" }
 
 [lints]
 workspace = true
 
 [dependencies]
-omnizip-archive-core = { path = "../../omnizip-archive-core" }
-omnizip-tar = { path = "../../omnizip-tar" }
-omnizip-zip = { path = "../../omnizip-zip" }
-omnizip-sevenzip = { path = "../../omnizip-sevenzip" }
-omnizip-iso = { path = "../../omnizip-iso" }
-omnizip-xar = { path = "../../omnizip-xar" }
-omnizip-rar = { path = "../../omnizip-rar" }
-omnizip-ole = { path = "../../omnizip-ole" }
+omnizip = { path = "../../omnizip", version = "0.21.136" }

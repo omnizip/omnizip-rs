@@ -1,6 +1,6 @@
 name: WASM Build
 
-# Verifies that all codec crates compile to wasm32-unknown-unknown.
+# Verifies that the omnizip crate (all codec modules) compiles to wasm32-unknown-unknown.
 # Pure-Rust invariant (ADR-0001) should make this Just Work, but
 # transitive dependencies (std::time, std::thread) can break it.
 
@@ -22,15 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         crate:
-          - omnizip-brotli
-          - omnizip-zstd
-          - omnizip-lzma
-          - omnizip-lz4
-          - omnizip-deflate
-          - omnizip-snappy
-          - omnizip-bzip2
-          - omnizip-codecs
-          - omnizip-filters
+          - omnizip
 
     steps:
       - uses: actions/checkout@v4
@@ -41,7 +33,7 @@ jobs:
 
       - name: Build ${{ matrix.crate }} to WASM
         run: |
-          cargo build -p ${{ matrix.crate }} --target wasm32-unknown-unknown --no-default-features 2>&1 | tee wasm-build.log
+          cargo build -p ${{ matrix.crate }} --target wasm32-unknown-unknown 2>&1 | tee wasm-build.log
           exit ${PIPESTATUS[0]}
 
       - name: Report WASM build failures

@@ -4,23 +4,8 @@
 set -e
 
 CRATES=(
-    omnizip-codecs
-    omnizip-filters
-    omnizip-lzma
-    omnizip-zstd
-    omnizip-flac
-    omnizip-snappy
-    omnizip-lz4
-    omnizip-deflate
-    omnizip-deflate64
-    omnizip-brotli
-    omnizip-fsst
-    omnizip-ricepp
-    omnizip-blosc
-    omnizip-glza
-    omnizip-ppmd
-    omnizip-zpaq
-    omnizip-bzip2
+    omnizip
+    omnizip-ffi
 )
 
 echo "Publishing ${#CRATES[@]} crates..."

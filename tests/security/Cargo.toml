@@ -9,11 +9,7 @@ description = "Extraction-security corpus tests"
 publish = false
 
 [dependencies]
-omnizip-archive-core = { path = "../../omnizip-archive-core" }
-omnizip-tar = { path = "../../omnizip-tar" }
-omnizip-zip = { path = "../../omnizip-zip" }
-omnizip-cpio = { path = "../../omnizip-cpio" }
-omnizip-rar = { path = "../../omnizip-rar" }
+omnizip = { path = "../../omnizip", version = "0.21.136" }
 
 [lints]
 workspace = true

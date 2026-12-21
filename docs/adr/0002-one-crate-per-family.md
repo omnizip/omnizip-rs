@@ -1,6 +1,6 @@
 # ADR-0002: One crate per algorithm family
 
-- **Status:** accepted
+- **Status:** superseded by [ADR-0011](0011-single-crate-modules.md)
 - **Date:** 2026-07-15
 - **Deciders:** Ronald Tse, omnizip-rs maintainers
 

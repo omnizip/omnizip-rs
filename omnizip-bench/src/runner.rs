@@ -153,8 +153,8 @@ where
 mod tests {
     use super::*;
     use crate::corpus::CorpusFile;
-    use omnizip_deflate::DeflateCodec;
-    use omnizip_zpaq::ZpaqCodec;
+    use omnizip::deflate::DeflateCodec;
+    use omnizip::zpaq::ZpaqCodec;
 
     #[test]
     fn run_suite_on_synthetic_corpus() {

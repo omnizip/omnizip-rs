@@ -1,4 +1,4 @@
-//! Differential parity for `omnizip_lzma::lzip_decompress` against the
+//! Differential parity for `omnizip::lzma::lzip_decompress` against the
 //! reference `xz -d` oracle. Covers every `.lz` fixture under
 //! `tests/fixtures/lzma/`.
 
@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use omnizip_lzma::lzip_decompress;
+use omnizip::lzma::lzip_decompress;
 
 fn fixtures_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

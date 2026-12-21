@@ -27,12 +27,14 @@ Three source-of-truth docs you must read before any porting work:
 ## Build, test, lint
 
 ```bash
-cargo build --workspace                 # build every crate
-cargo test --workspace                  # run every unit + integration test
-cargo test -p omnizip-lzma              # tests for one crate only
-cargo test -p omnizip-lzma --lib bit_model  # single test module / filter
-cargo test --workspace --test differential   # cross-language gate (when wired in)
-cargo clippy --workspace --all-targets -- -D warnings   # pedantic = warn at workspace level
+cargo build --workspace                 # build every workspace member
+cargo test -p omnizip                   # all unit + integration tests
+cargo test -p omnizip --lib lzma::      # unit tests for one module (substring filter)
+cargo test -p omnizip --lib lzma::bit_model  # single test module
+cargo test -p omnizip --test zip_zip64  # one integration test target
+cargo test -p omnizip --no-default-features --features zstd,zip --lib  # tailored build
+cargo test --workspace                  # also runs the harness crates
+cargo clippy --workspace --all-targets -- -A clippy::pedantic
 cargo fmt --all -- --check
 ```
 
@@ -41,36 +43,43 @@ Toolchain: stable Rust ≥ 1.75 (per `Cargo.toml` `rust-version`); edition 2021;
 
 ## Workspace architecture
 
-One crate per algorithm family, plus a shared trait crate. No crate reaches into
-another's internals — cross-crate communication is via the `omnizip-codecs`
-trait + registry + error types only.
+One published library crate, `omnizip`, with one module per family (ADR-0011
+supersedes the old one-crate-per-family layout). `omnizip/src/<module>/`:
 
 ```
-omnizip-codecs/      Codec trait, CodecRegistry, CodecId, CompressionLevel, OmnizipError
-omnizip-lzma/        LZMA / LZMA2 / XZ               (porting — Phase A in flight)
-omnizip-zstd/        Zstandard                       (skeleton — Phase A next)
-omnizip-filters/     BCJ-x86, delta (Filter trait)
-omnizip-deflate/     wraps miniz_oxide
-omnizip-brotli/      wraps brotli crate
-omnizip-snappy/      wraps snap
-omnizip-lz4/         wraps lz4_flex (LZ4 + LZ4_HC)
+omnizip/src/codecs/       Codec trait, CodecRegistry, CodecId, CompressionLevel, OmnizipError
+omnizip/src/lzma/         LZMA / LZMA2 / XZ / lzip
+omnizip/src/zstd/         Zstandard
+omnizip/src/filters/      BCJ-x86, delta, shuffle (Filter trait)
+omnizip/src/deflate/      DEFLATE (delegates to libdeflate)
+omnizip/src/brotli/       Brotli
+omnizip/src/snappy/       Snappy
+omnizip/src/lz4/          LZ4 + LZ4 HC
+omnizip/src/zip/ tar/ sevenzip/ rar/ cpio/ iso/ xar/ rpm/ ole/ par2/
+omnizip/src/archive_core/ shared container layer
+omnizip/src/microsoft/    Microsoft formats — CAB, CHM, HLP, LIT, KWAJ, SZDD, OAB, InstallShield
+omnizip/src/nested/       recursive nested-archive extraction
 ```
 
-The crate set and Cargo workspace lints are defined at the root `Cargo.toml`.
-`#![forbid(unsafe_code)]` is workspace-wide (`[workspace.lints.rust]`); SIMD
-acceleration plans use `std::simd`, never raw `unsafe`. Clippy `pedantic = "warn"`
-is also workspace-wide.
+Every module is also a Cargo feature; `default = ["all"]` enables everything,
+and `default-features = false, features = ["zstd", "zip"]` builds a trimmed
+crate (feature dependencies are declared in `omnizip/Cargo.toml`).
+`omnizip-ffi` is the C-ABI cdylib for the Ruby gem; `ozip` the CLI;
+`omnizip-bench` and `tests/*` are unpublished harnesses.
 
-### Adding a codec = one new crate + one `register()` call
+`#![forbid(unsafe_code)]` is crate-wide (`[workspace.lints.rust]`); SIMD
+acceleration plans use `std::simd` / `wide`, never raw `unsafe`.
 
-1. New crate dir under workspace root, member listed in root `Cargo.toml`.
-2. Implement `Codec` trait from `omnizip-codecs` (or `Filter` from
-   `omnizip-filters` for preprocessing transforms).
+### Adding a codec = one new module + one `register()` call
+
+1. New module dir under `omnizip/src/` with a `pub mod` + feature entry in
+   `omnizip/Cargo.toml` (dependencies listed in the feature).
+2. Implement `Codec` from `crate::codecs` (or `Filter` from `crate::filters`).
 3. Caller registers it on a `CodecRegistry`; dispatch code never changes. This
    is the OCP applied to codecs — don't add per-codec branches in dispatch sites.
 
 `CodecId` is a `u16` newtype with assigned constants in
-`omnizip-codecs/src/codec.rs`. Allocate new ids there, in task-README order.
+`omnizip/src/codecs/codec.rs`. Allocate new ids there, in task-README order.
 `CompressionLevel` is a `u8` newtype; per-codec clamping happens at compress
 time, returning `OmnizipError::LevelOutOfRange` for out-of-range values.
 

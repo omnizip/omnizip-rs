@@ -18,9 +18,9 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]
 
-use omnizip_brotli::BrotliCodec;
-use omnizip_codecs::{Codec, CompressionLevel};
-use omnizip_deflate::DeflateCodec;
+use omnizip::brotli::BrotliCodec;
+use omnizip::codecs::{Codec, CompressionLevel};
+use omnizip::deflate::DeflateCodec;
 use omnizip_differential::{
     brotli_oracle_decode, bzip2_oracle_decode, lz4_oracle_decode, python_zlib_oracle_decode,
 };
@@ -41,7 +41,7 @@ fn sample_input() -> Vec<u8> {
 fn bzip2_round_trips_through_reference_cli() {
     let input = sample_input();
     // Use standard .bz2 framing (compatible with `bzip2 -d`).
-    let compressed = omnizip_bzip2::compress_framed(&input, 9).expect("bzip2 frame encode");
+    let compressed = omnizip::bzip2::compress_framed(&input, 9).expect("bzip2 frame encode");
     match bzip2_oracle_decode(&compressed) {
         Err(e) => eprintln!("[skip] bzip2 oracle error: {e}"),
         Ok(None) => eprintln!("[skip] bzip2 CLI not installed"),
@@ -66,7 +66,7 @@ fn brotli_round_trips_through_reference_cli() {
 fn lz4_round_trips_through_reference_cli() {
     let input = sample_input();
     // Use LZ4 frame format (compatible with `lz4 -d` CLI).
-    let compressed = omnizip_lz4::compress_frame(&input).expect("lz4 frame encode");
+    let compressed = omnizip::lz4::compress_frame(&input).expect("lz4 frame encode");
     match lz4_oracle_decode(&compressed) {
         Err(e) => eprintln!("[skip] lz4 oracle error: {e}"),
         Ok(None) => eprintln!("[skip] lz4 CLI not installed"),

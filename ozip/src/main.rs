@@ -70,7 +70,7 @@ fn read_stdin() -> Vec<u8> {
 }
 
 fn detect(data: &[u8]) -> Option<&'static str> {
-    use omnizip_archive_core::detect::{detect_format, FormatKind};
+    use omnizip::archive_core::detect::{detect_format, FormatKind};
     match detect_format(data) {
         FormatKind::Xz => Some("xz"),
         FormatKind::Zstd => Some("zstd"),
@@ -405,16 +405,16 @@ fn profile_command(args: &[String]) -> Result<(), String> {
                 "{:<10} {:<8} {:<6} {:<10} {:<6} DESCRIPTION",
                 "NAME", "CODEC", "LEVEL", "FILTER", "SOLID"
             );
-            for p in omnizip_codecs::profile::named_profiles() {
+            for p in omnizip::codecs::profile::named_profiles() {
                 println!(
                     "{:<10} {:<8} {:<6} {:<10} {:<6} {}",
                     p.name,
                     p.codec,
                     p.level,
                     match p.filter {
-                        omnizip_codecs::profile::ProfileFilter::None => "-",
-                        omnizip_codecs::profile::ProfileFilter::BcjX86 => "bcj_x86",
-                        omnizip_codecs::profile::ProfileFilter::Auto => "auto",
+                        omnizip::codecs::profile::ProfileFilter::None => "-",
+                        omnizip::codecs::profile::ProfileFilter::BcjX86 => "bcj_x86",
+                        omnizip::codecs::profile::ProfileFilter::Auto => "auto",
                     },
                     if p.solid { "yes" } else { "no" },
                     p.description
@@ -426,7 +426,7 @@ fn profile_command(args: &[String]) -> Result<(), String> {
             let name = args
                 .get(1)
                 .ok_or_else(|| "ozip profile show: a profile name is required".to_string())?;
-            let p = omnizip_codecs::profile::named_profile(name)
+            let p = omnizip::codecs::profile::named_profile(name)
                 .ok_or_else(|| format!("unknown profile '{name}' (see: ozip profile list)"))?;
             println!("name:        {}", p.name);
             println!("codec:       {}", p.codec);

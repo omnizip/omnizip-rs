@@ -2,11 +2,11 @@
 
 #![no_main]
 
-use omnizip_codecs::{Codec, CompressionLevel};
+use omnizip::codecs::{Codec, CompressionLevel};
 
 #[cfg(fuzzing)]
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-    let codec = omnizip_zstd::ZstdCodec::new();
+    let codec = omnizip::zstd::ZstdCodec::new();
     for &level in &[1u8, 9, 19] {
         let Ok(compressed) = codec.compress(data, CompressionLevel::new(level)) else {
             return;

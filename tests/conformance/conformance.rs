@@ -18,7 +18,7 @@
 //! cargo test --test conformance --release
 //! ```
 
-use omnizip_codecs::Codec;
+use omnizip::codecs::Codec;
 use std::path::PathBuf;
 use walkdir::WalkDir;
 
@@ -57,7 +57,7 @@ fn brotli_accepts_all_official_test_vectors() {
         eprintln!("[conformance] run: tests/fixtures/corpora/setup.sh brotli");
         return;
     }
-    let codec = omnizip_brotli::BrotliCodec::new();
+    let codec = omnizip::brotli::BrotliCodec::new();
     let mut tested = 0u32;
     let mut failed = 0u32;
     let dir: PathBuf = [CONFORMANCE_ROOT, "brotli"].iter().collect();
@@ -82,7 +82,7 @@ fn zstd_accepts_all_official_test_vectors() {
         eprintln!("[conformance] skipping zstd: corpus not downloaded");
         return;
     }
-    let codec = omnizip_zstd::ZstdCodec::new();
+    let codec = omnizip::zstd::ZstdCodec::new();
     let mut tested = 0u32;
     let mut failed = 0u32;
     let dir: PathBuf = [CONFORMANCE_ROOT, "zstd"].iter().collect();
@@ -103,7 +103,7 @@ fn lzma_accepts_all_official_test_vectors() {
         eprintln!("[conformance] skipping lzma: corpus not downloaded");
         return;
     }
-    let codec = omnizip_lzma::LzmaCodec::new();
+    let codec = omnizip::lzma::LzmaCodec::new();
     let mut tested = 0u32;
     let mut failed = 0u32;
     let dir: PathBuf = [CONFORMANCE_ROOT, "xz"].iter().collect();
@@ -124,7 +124,7 @@ fn lz4_accepts_all_official_test_vectors() {
         eprintln!("[conformance] skipping lz4: corpus not downloaded");
         return;
     }
-    let codec = omnizip_lz4::Lz4FastCodec;
+    let codec = omnizip::lz4::Lz4FastCodec;
     let mut tested = 0u32;
     let mut failed = 0u32;
     let dir: PathBuf = [CONFORMANCE_ROOT, "lz4"].iter().collect();

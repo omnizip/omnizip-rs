@@ -1,6 +1,12 @@
 # omnizip-rs Architecture
 
-**Last updated:** 2026-08-03
+> **Note (2026-12-21):** the workspace was consolidated into a single
+> `omnizip` crate with one module per family (ADR-0011). Paths below map
+> `omnizip-foo/` → `omnizip/src/foo/` and `omnizip::foo` modules;
+> cabriolet → `omnizip::microsoft`, excavate-rs → `omnizip::nested`.
+> Per-crate changelogs are archived in `docs/history/crates/`.
+
+**Last updated:** 2026-12-21
 
 This document records the architectural decisions in omnizip-rs and
 flags areas that need future work. It complements `CLAUDE.md` (which
@@ -11,31 +17,31 @@ catalogues the user-facing tunability surface).
 
 ```
 omnizip-rs/
-├── omnizip-codecs/       — shared Codec trait + CodecRegistry + helpers
+├── omnizip/src/codecs/       — shared Codec trait + CodecRegistry + helpers
 │   ├── codec.rs           (CodecId, Codec trait)
 │   ├── registry.rs        (CodecRegistry, dispatch)
 │   ├── error.rs           (OmnizipError)
 │   ├── level.rs           (CompressionLevel u8 newtype)
 │   ├── arith.rs           (binary ArithEncoder/ArithDecoder)
 │   └── hash.rs            (FNV-1a, DJB2, tagged variants)
-├── omnizip-filters/      — BCJ, delta, shuffle (Filter trait)
-├── omnizip-lzma/         — LZMA / LZMA2 / XZ / lzip containers
-├── omnizip-zstd/         — Zstd (frame, FSE, Huffman, sequences, dict)
-├── omnizip-deflate/      — DEFLATE (miniz_oxide wrapper)
-├── omnizip-deflate64/    — DEFLATE64 (true 64KB window)
-├── omnizip-brotli/       — Brotli (brotli crate wrapper)
-├── omnizip-snappy/       — Snappy (snap wrapper)
-├── omnizip-lz4/          — LZ4 + LZ4 HC (lz4_flex wrapper)
-├── omnizip-bzip2/        — BZip2 (BWT + MTF + RLE + Huffman)
-├── omnizip-flac/         — FLAC (verbatim + FIXED + LPC + Rice)
-├── omnizip-fsst/         — FSST (Fast Static Symbol Table)
-├── omnizip-ricepp/       — Rice++ (DwarFS ricepp)
-├── omnizip-blosc/        — BLOSC2 (multi-codec container)
-├── omnizip-glza/         — GLZA (grammar-based LZ)
-├── omnizip-ppmd/         — PPMd7 + PPMd8 (byte-level PPM)
+├── omnizip/src/filters/      — BCJ, delta, shuffle (Filter trait)
+├── omnizip/src/lzma/         — LZMA / LZMA2 / XZ / lzip containers
+├── omnizip/src/zstd/         — Zstd (frame, FSE, Huffman, sequences, dict)
+├── omnizip/src/deflate/      — DEFLATE (miniz_oxide wrapper)
+├── omnizip/src/deflate64/    — DEFLATE64 (true 64KB window)
+├── omnizip/src/brotli/       — Brotli (brotli crate wrapper)
+├── omnizip/src/snappy/       — Snappy (snap wrapper)
+├── omnizip/src/lz4/          — LZ4 + LZ4 HC (lz4_flex wrapper)
+├── omnizip/src/bzip2/        — BZip2 (BWT + MTF + RLE + Huffman)
+├── omnizip/src/flac/         — FLAC (verbatim + FIXED + LPC + Rice)
+├── omnizip/src/fsst/         — FSST (Fast Static Symbol Table)
+├── omnizip/src/ricepp/       — Rice++ (DwarFS ricepp)
+├── omnizip/src/blosc/        — BLOSC2 (multi-codec container)
+├── omnizip/src/glza/         — GLZA (grammar-based LZ)
+├── omnizip/src/ppmd/         — PPMd7 + PPMd8 (byte-level PPM)
 │   ├── ppmd7/             (arena-allocated context trie)
 │   └── ppmd8/             (recursive trie + glue count + RLE)
-├── omnizip-zpaq/         — ZPAQ (context mixing)
+├── omnizip/src/zpaq/         — ZPAQ (context mixing)
 └── tests/differential/   — cross-language parity harness
 ```
 
@@ -43,8 +49,8 @@ omnizip-rs/
 
 Three strict layers, dependencies always downward:
 
-1. **`omnizip-codecs`** — shared trait + utilities. No codec deps.
-2. **Codec crates** — implement `Codec` trait. Depend on `omnizip-codecs`
+1. **`omnizip::codecs`** — shared trait + utilities. No codec deps.
+2. **Codec crates** — implement `Codec` trait. Depend on `omnizip::codecs`
    only. Never reach into each other's internals.
 3. **Consumer (LimniFS, etc.)** — picks codecs via `CodecRegistry`,
    never imports codec-internal modules.
@@ -62,18 +68,18 @@ requires:
 3. Implement `Codec` for a unit struct (e.g. `pub struct FooCodec;`).
 4. Caller registers it: `registry.register(FooCodec::new())`.
 
-No edits to dispatch code, no edits to `omnizip-codecs`. This is the
+No edits to dispatch code, no edits to `omnizip::codecs`. This is the
 open/closed principle applied to codecs.
 
 The single place that DOES require editing when adding a codec is
-`omnizip-codecs/src/codec.rs` — to allocate a new `CodecId` constant.
+`omnizip/src/codecs/src/codec.rs` — to allocate a new `CodecId` constant.
 This is a known minor OCP violation; it's only a few lines per codec
 and centralises ID assignment (preventing collisions). The
 architecture-audit record in git history has the full discussion.
 
 ## Shared utilities (DRY)
 
-These live in `omnizip-codecs` and are used by multiple codec crates:
+These live in `omnizip::codecs` and are used by multiple codec crates:
 
 - **`omnizip_codecs::arith`** — binary arithmetic encoder/decoder.
   Used by PPMd7 and PPMd8 (both previously had their own copy).
@@ -151,7 +157,7 @@ Current status:
   that a `PpmCore` extraction is high-effort/low-payoff.
 - **Adding a codec requires editing `codec.rs` for an ID constant**
   (minor OCP violation). Tracked in TODO 88.
-- ~~No benchmark suite~~ — DONE (TODO 86). `omnizip-bench` runs 13
+- ~~No benchmark suite~~ — DONE (TODO 86). `omnizip::bench` runs 13
   codecs against Silesia/Enwik8/Calgary/Canterbury + 9 synthetic
   corpora (zeros, random, text, mixed, LLM-chat, LLM-code, LLM-JSON,
   LLM-mixed, AIT-mix).
@@ -159,7 +165,7 @@ Current status:
 ## Performance notes
 
 - **ZSTD encoder** now caps `hash_log` against input size
-  (`cap_hash_log_for_input` in `omnizip-zstd/src/encoder/block.rs`).
+  (`cap_hash_log_for_input` in `omnizip/src/zstd/src/encoder/block.rs`).
   Mirrors the C reference's `ZSTD_adjustCParams_internal`. Without
   the cap, a 4 KB input at level 22 allocated a 128 MB hash table
   per call (TODO 101).

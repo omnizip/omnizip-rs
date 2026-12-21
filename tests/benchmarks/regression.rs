@@ -17,7 +17,7 @@
 //! cargo test --test regression --release
 //! ```
 
-use omnizip_codecs::{Codec, CompressionLevel};
+use omnizip::codecs::{Codec, CompressionLevel};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -109,10 +109,10 @@ fn run_one<C: Codec>(codec: &C, name: &str, input: &[u8], level: u8) -> Benchmar
 fn build_baseline() -> BaselineFile {
     let mut results = BTreeMap::new();
 
-    let brotli = omnizip_brotli::BrotliCodec::new();
-    let zstd = omnizip_zstd::ZstdCodec::new();
-    let lzma = omnizip_lzma::LzmaCodec::new();
-    let lz4_hc = omnizip_lz4::Lz4HcCodec;
+    let brotli = omnizip::brotli::BrotliCodec::new();
+    let zstd = omnizip::zstd::ZstdCodec::new();
+    let lzma = omnizip::lzma::LzmaCodec::new();
+    let lz4_hc = omnizip::lz4::Lz4HcCodec;
 
     let csv100 = csv_data(100);
     let text100 = english_text(100);

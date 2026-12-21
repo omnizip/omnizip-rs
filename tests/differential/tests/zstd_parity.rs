@@ -1,4 +1,4 @@
-//! Differential parity for `omnizip_zstd::decompress` against the
+//! Differential parity for `omnizip::zstd::decompress` against the
 //! reference `zstd -d` oracle.
 //!
 //! Walks every `*.zst` fixture under `tests/fixtures/zstd/` and either
@@ -14,7 +14,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use omnizip_zstd::decompress;
+use omnizip::zstd::decompress;
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -85,7 +85,7 @@ fn run_parity(filename: &str) {
         (Ok(_), None, false) => panic!("{filename}: rust accepted but oracle rejected"),
         (Ok(_), Some(_), true) => panic!("{filename}: marked bad but both decoders accepted"),
         (Err(e), Some(_), false) => {
-            if matches!(e, omnizip_zstd::ZstdError::Unsupported { .. }) {
+            if matches!(e, omnizip::zstd::ZstdError::Unsupported { .. }) {
                 eprintln!("skipped (unsupported path): {filename}: {e}");
             } else {
                 panic!("{filename}: decode failed: {e}");

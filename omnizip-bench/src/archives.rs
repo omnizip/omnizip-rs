@@ -4,8 +4,8 @@
 //! assert — the four columns the comparison table needs.
 #![forbid(unsafe_code)]
 
-use omnizip_archive_core::write_options::WriteOptions;
-use omnizip_archive_core::{ArchiveReader, ArchiveWriter, NewEntry};
+use omnizip::archive_core::write_options::WriteOptions;
+use omnizip::archive_core::{ArchiveReader, ArchiveWriter, NewEntry};
 use std::time::Instant;
 
 /// One benchmark result row.
@@ -91,49 +91,51 @@ pub fn run() {
         bench(
             "tar",
             Box::new(|tree, o| {
-                let mut w = omnizip_tar::TarWriter::new();
+                let mut w = omnizip::tar::TarWriter::new();
                 for (name, data) in tree {
                     w.add_file(&NewEntry::file(name, o), data, o).unwrap();
                 }
                 w.finish_bytes().unwrap()
             }),
-            Box::new(|b| read_all(b, |bytes| omnizip_tar::TarReader::from_bytes(bytes).ok())),
+            Box::new(|b| read_all(b, |bytes| omnizip::tar::TarReader::from_bytes(bytes).ok())),
         ),
         bench(
             "tar.gz",
             Box::new(|tree, o| {
-                let mut w = omnizip_tar::TarWriter::new();
+                let mut w = omnizip::tar::TarWriter::new();
                 for (name, data) in tree {
                     w.add_file(&NewEntry::file(name, o), data, o).unwrap();
                 }
                 let tar = w.finish_bytes().unwrap();
-                omnizip_archive_core::formats::gzip::compress(
+                omnizip::archive_core::formats::gzip::compress(
                     &tar,
-                    &omnizip_archive_core::formats::gzip::GzipOptions::default(),
+                    &omnizip::archive_core::formats::gzip::GzipOptions::default(),
                 )
                 .unwrap()
             }),
             Box::new(|b| {
-                let tar = omnizip_archive_core::formats::gzip::decompress(b).unwrap();
-                read_all(&tar, |bytes| omnizip_tar::TarReader::from_bytes(bytes).ok())
+                let tar = omnizip::archive_core::formats::gzip::decompress(b).unwrap();
+                read_all(&tar, |bytes| {
+                    omnizip::tar::TarReader::from_bytes(bytes).ok()
+                })
             }),
         ),
         bench(
             "zip",
             Box::new(|tree, o| {
-                let mut w = omnizip_zip::ZipWriter::new();
+                let mut w = omnizip::zip::ZipWriter::new();
                 for (name, data) in tree {
                     w.add_file(&NewEntry::file(name, o), data, o).unwrap();
                 }
                 w.finish_bytes().unwrap()
             }),
-            Box::new(|b| read_all(b, |bytes| omnizip_zip::ZipReader::from_bytes(bytes).ok())),
+            Box::new(|b| read_all(b, |bytes| omnizip::zip::ZipReader::from_bytes(bytes).ok())),
         ),
         bench(
             "7z",
             Box::new(|tree, o| {
-                let mut w = omnizip_sevenzip::writer::SevenZipWriter::new(
-                    omnizip_sevenzip::writer::SevenZipMethod::Deflate,
+                let mut w = omnizip::sevenzip::writer::SevenZipWriter::new(
+                    omnizip::sevenzip::writer::SevenZipMethod::Deflate,
                 );
                 for (name, data) in tree {
                     w.add_file(&NewEntry::file(name, o), data, o).unwrap();
@@ -142,14 +144,14 @@ pub fn run() {
             }),
             Box::new(|b| {
                 read_all(b, |bytes| {
-                    omnizip_sevenzip::reader::SevenZipReader::from_bytes(bytes).ok()
+                    omnizip::sevenzip::reader::SevenZipReader::from_bytes(bytes).ok()
                 })
             }),
         ),
         bench(
             "xar",
             Box::new(|tree, o| {
-                let mut w = omnizip_xar::writer::XarWriter::new();
+                let mut w = omnizip::xar::writer::XarWriter::new();
                 for (name, data) in tree {
                     w.add_file(&NewEntry::file(name, o), data, o).unwrap();
                 }
@@ -157,25 +159,25 @@ pub fn run() {
             }),
             Box::new(|b| {
                 read_all(b, |bytes| {
-                    omnizip_xar::reader::XarReader::from_bytes(bytes).ok()
+                    omnizip::xar::reader::XarReader::from_bytes(bytes).ok()
                 })
             }),
         ),
         bench(
             "cpio",
             Box::new(|tree, o| {
-                let mut w = omnizip_cpio::CpioWriter::new();
+                let mut w = omnizip::cpio::CpioWriter::new();
                 for (name, data) in tree {
                     w.add_file(&NewEntry::file(name, o), data, o).unwrap();
                 }
                 w.finish_bytes().unwrap()
             }),
-            Box::new(|b| read_all(b, |bytes| omnizip_cpio::CpioReader::from_bytes(bytes).ok())),
+            Box::new(|b| read_all(b, |bytes| omnizip::cpio::CpioReader::from_bytes(bytes).ok())),
         ),
         bench(
             "rpm",
             Box::new(|tree, o| {
-                let mut w = omnizip_rpm::writer::RpmWriter::new("bench", "1.0", "1");
+                let mut w = omnizip::rpm::writer::RpmWriter::new("bench", "1.0", "1");
                 for (name, data) in tree {
                     w.add_file(&NewEntry::file(name, o), data, o).unwrap();
                 }
@@ -183,14 +185,14 @@ pub fn run() {
             }),
             Box::new(|b| {
                 read_all(b, |bytes| {
-                    omnizip_rpm::reader::RpmReader::from_bytes(bytes).ok()
+                    omnizip::rpm::reader::RpmReader::from_bytes(bytes).ok()
                 })
             }),
         ),
         bench(
             "iso",
             Box::new(|tree, o| {
-                let mut w = omnizip_iso::writer::IsoWriter::new("BENCH");
+                let mut w = omnizip::iso::writer::IsoWriter::new("BENCH");
                 for (name, data) in tree {
                     w.add_file(&NewEntry::file(name, o), data, o).unwrap();
                 }
@@ -198,14 +200,14 @@ pub fn run() {
             }),
             Box::new(|b| {
                 read_all(b, |bytes| {
-                    omnizip_iso::reader::IsoReader::from_bytes(bytes).ok()
+                    omnizip::iso::reader::IsoReader::from_bytes(bytes).ok()
                 })
             }),
         ),
         bench(
             "rar5",
             Box::new(|tree, o| {
-                let mut w = omnizip_rar::rar5::Rar5Writer::new();
+                let mut w = omnizip::rar::rar5::Rar5Writer::new();
                 for (name, data) in tree {
                     w.add_file(&NewEntry::file(name, o), data, o).unwrap();
                 }
@@ -213,7 +215,7 @@ pub fn run() {
             }),
             Box::new(|b| {
                 read_all(b, |bytes| {
-                    omnizip_rar::rar5::Rar5Reader::from_bytes(bytes).ok()
+                    omnizip::rar::rar5::Rar5Reader::from_bytes(bytes).ok()
                 })
             }),
         ),

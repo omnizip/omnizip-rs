@@ -1,6 +1,6 @@
 //! Benchmark case + result models. Pure data, no I/O.
 
-use omnizip_codecs::{Codec, CodecId, CompressionLevel};
+use omnizip::codecs::{Codec, CodecId, CompressionLevel};
 use serde::{Deserialize, Serialize};
 
 /// A codec wrapper that knows the levels to benchmark.
@@ -58,7 +58,7 @@ impl BenchCodec {
     pub fn compress(&self, input: &[u8], level: u8) -> Result<Vec<u8>, CodecError> {
         match self.codec.compress(input, CompressionLevel::new(level)) {
             Ok(bytes) => Ok(bytes),
-            Err(omnizip_codecs::OmnizipError::LevelOutOfRange { .. }) => {
+            Err(omnizip::codecs::OmnizipError::LevelOutOfRange { .. }) => {
                 Err(CodecError::LevelSkipped)
             }
             Err(e) => Err(CodecError::Encode(e.to_string())),

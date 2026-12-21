@@ -26,8 +26,8 @@ fn assert_parity(label: &str, wav: &[u8]) {
     // libFLAC-decoded WAV matches the input byte-for-byte.
     let sr = u32::from_le_bytes(wav[24..28].try_into().unwrap());
 
-    use omnizip_flac::encoder::encode_stream;
-    use omnizip_flac::pcm_header::{Endianness, PcmParams};
+    use omnizip::flac::encoder::encode_stream;
+    use omnizip::flac::pcm_header::{Endianness, PcmParams};
     let params = PcmParams {
         sample_rate: sr,
         channels: 1,

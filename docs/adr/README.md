@@ -73,7 +73,7 @@ and reference the prior ADR's number in the status line.
 ## Index
 
 - [ADR-0001: Pure-Rust only (`#![forbid(unsafe_code)]`)](0001-pure-rust-only.md)
-- [ADR-0002: One crate per algorithm family](0002-one-crate-per-family.md)
+- [ADR-0002: One crate per algorithm family](0002-one-crate-per-family.md) *(superseded by ADR-0011)*
 - [ADR-0003: Codec trait + CodecRegistry (OCP)](0003-codec-trait-registry.md)
 - [ADR-0004: Determinism as a hard requirement](0004-determinism-hard-requirement.md)
 - [ADR-0005: Differential parity vs C/Ruby references](0005-differential-parity.md)
@@ -82,3 +82,4 @@ and reference the prior ADR's number in the status line.
 - [ADR-0008: HashChainMatchFinder in omnizip-codecs](0008-shared-match-finder.md)
 - [ADR-0009: Workspace lints (clippy, forbid unsafe)](0009-workspace-lints.md)
 - [ADR-0010: Two-source-of-truth docs](0010-two-source-of-truth-docs.md)
+- [ADR-0011: Single omnizip crate with per-module features](0011-single-crate-modules.md)

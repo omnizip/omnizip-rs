@@ -1,12 +1,13 @@
 [package]
 name = "omnizip"
-version = "0.21.136"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Umbrella crate for omnizip — re-exports every codec, container, and format crate in the workspace"
+authors = ["Ribose Inc."]
+description = "Pure-Rust compression engine — codecs, archive containers, Microsoft formats (CAB/CHM/HLP/LIT/KWAJ/SZDD/OAB/InstallShield), and nested-archive extraction"
 keywords = ["compression", "archive", "zip", "zstd", "cab"]
 categories = ["compression"]
 
@@ -14,46 +15,73 @@ categories = ["compression"]
 name = "omnizip"
 path = "src/lib.rs"
 
+[features]
+default = ["all"]
+# Every module. `default-features = false` + the modules you need instead.
+all = ["archive_core", "blosc", "brotli", "bzip2", "checksum", "codecs", "cpio", "crypto", "deflate", "deflate64", "filters", "flac", "fsst", "glza", "iso", "libdeflate", "lz4", "lzma", "microsoft", "nested", "ole", "par2", "ppmd", "rar", "ricepp", "rpm", "sevenzip", "snappy", "tar", "xar", "zip", "zpaq", "zstd"]
+
+archive_core = ["bzip2", "libdeflate", "lzma"]
+blosc = ["codecs", "lz4"]
+brotli = ["codecs"]
+bzip2 = ["codecs"]
+checksum = ["codecs"]
+codecs = []
+cpio = ["archive_core"]
+crypto = []
+deflate = ["codecs", "libdeflate"]
+deflate64 = ["codecs"]
+filters = ["codecs", "lz4"]
+flac = ["codecs"]
+fsst = ["codecs"]
+glza = ["codecs"]
+iso = ["archive_core"]
+libdeflate = ["codecs"]
+lz4 = ["codecs"]
+lzma = ["checksum", "codecs", "crypto", "filters"]
+microsoft = []
+nested = ["archive_core", "cpio", "lzma", "microsoft", "ole", "rpm", "sevenzip", "tar", "xar", "zip"]
+ole = ["archive_core", "microsoft"]
+par2 = ["archive_core", "crypto"]
+ppmd = ["codecs"]
+rar = ["archive_core", "crypto"]
+ricepp = ["codecs"]
+rpm = ["archive_core", "cpio", "crypto", "lzma", "zstd"]
+sevenzip = ["archive_core", "bzip2", "crypto", "filters", "libdeflate", "lzma"]
+snappy = ["codecs"]
+tar = ["archive_core"]
+xar = ["archive_core", "bzip2", "crypto", "libdeflate", "lzma"]
+zip = ["archive_core", "bzip2", "codecs", "crypto", "deflate64", "libdeflate", "lzma", "zstd"]
+zpaq = ["codecs"]
+zstd = ["codecs"]
+
+# Optional SIMD/LPC accelerators (off by default; each implies its module).
+simd-lpc = ["dep:wide", "flac"]
+fft-acf = ["flac"]
+simd-delta = ["dep:wide", "ricepp"]
+simd-huffman = ["dep:wide", "zstd"]
+
 [dependencies]
-omnizip-archive-core = { path = "../omnizip-archive-core", version = "0.21.136" }
-omnizip-blosc = { path = "../omnizip-blosc", version = "0.21.136" }
-omnizip-brotli = { path = "../omnizip-brotli", version = "0.21.136" }
-omnizip-bzip2 = { path = "../omnizip-bzip2", version = "0.21.136" }
-omnizip-checksum = { path = "../omnizip-checksum", version = "0.21.136" }
-omnizip-codecs = { path = "../omnizip-codecs", version = "0.21.136" }
-omnizip-cpio = { path = "../omnizip-cpio", version = "0.21.136" }
-omnizip-crypto = { path = "../omnizip-crypto", version = "0.21.136" }
-omnizip-deflate = { path = "../omnizip-deflate", version = "0.21.136" }
-omnizip-deflate64 = { path = "../omnizip-deflate64", version = "0.21.136" }
-omnizip-ffi = { path = "../omnizip-ffi", version = "0.21.136" }
-omnizip-filters = { path = "../omnizip-filters", version = "0.21.136" }
-omnizip-flac = { path = "../omnizip-flac", version = "0.21.136" }
-omnizip-fsst = { path = "../omnizip-fsst", version = "0.21.136" }
-omnizip-glza = { path = "../omnizip-glza", version = "0.21.136" }
-omnizip-iso = { path = "../omnizip-iso", version = "0.21.136" }
-omnizip-libdeflate = { path = "../omnizip-libdeflate", version = "0.21.136" }
-omnizip-lz4 = { path = "../omnizip-lz4", version = "0.21.136" }
-omnizip-lzma = { path = "../omnizip-lzma", version = "0.21.136" }
-omnizip-ole = { path = "../omnizip-ole", version = "0.21.136" }
-omnizip-par2 = { path = "../omnizip-par2", version = "0.21.136" }
-omnizip-ppmd = { path = "../omnizip-ppmd", version = "0.21.136" }
-omnizip-rar = { path = "../omnizip-rar", version = "0.21.136" }
-omnizip-ricepp = { path = "../omnizip-ricepp", version = "0.21.136" }
-omnizip-rpm = { path = "../omnizip-rpm", version = "0.21.136" }
-omnizip-sevenzip = { path = "../omnizip-sevenzip", version = "0.21.136" }
-omnizip-snappy = { path = "../omnizip-snappy", version = "0.21.136" }
-omnizip-tar = { path = "../omnizip-tar", version = "0.21.136" }
-omnizip-xar = { path = "../omnizip-xar", version = "0.21.136" }
-omnizip-zip = { path = "../omnizip-zip", version = "0.21.136" }
-omnizip-zpaq = { path = "../omnizip-zpaq", version = "0.21.136" }
-omnizip-zstd = { path = "../omnizip-zstd", version = "0.21.136" }
-cabriolet = { path = "../cabriolet", version = "0.21.136" }
-excavate-rs = { path = "../excavate", version = "0.21.136" }
+thiserror = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+# RustCrypto primitives for container formats (WinZip AES, RPM digests,
+# PAR2). Same floors as the former omnizip-crypto crate.
+digest = "0.10"
+md5 = { package = "md-5", version = "0.10" }
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+aes = "0.8"
+ctr = "0.9"
+
+
+wide = { version = "1.5", optional = true }
+
+[dev-dependencies]
+base64 = "0.22"
+serde_yaml = "0.9"
+snap = "1.1"
 
 [lints]
 workspace = true
-
-[package.metadata.cargo-machete]
-# The crate's library name is `excavate` (package `excavate-rs`), so its
-# `pub use excavate;` re-export is not matched to the package name.
-ignored = ["excavate-rs"]
