@@ -47,9 +47,9 @@ use std::cell::RefCell;
 use std::ffi::c_char;
 use std::ffi::CString;
 
-use omnizip_archive_core::ArchiveWriter;
-use omnizip_codecs::level::CompressionLevel;
-use omnizip_codecs::{Codec, OmnizipError};
+use omnizip::archive_core::ArchiveWriter;
+use omnizip::codecs::level::CompressionLevel;
+use omnizip::codecs::{Codec, OmnizipError};
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("no error").expect("static"));
@@ -69,16 +69,16 @@ fn codec_by_name(name: &str) -> Result<Box<dyn Codec>, String> {
         None => (name, ""),
     };
     match base {
-        "zstd" => Ok(Box::new(omnizip_zstd::ZstdCodec)),
-        "bzip2" => Ok(Box::new(omnizip_bzip2::Bzip2Codec)),
-        "lzma" | "xz" => Ok(Box::new(omnizip_lzma::LzmaCodec)),
+        "zstd" => Ok(Box::new(omnizip::zstd::ZstdCodec)),
+        "bzip2" => Ok(Box::new(omnizip::bzip2::Bzip2Codec)),
+        "lzma" | "xz" => Ok(Box::new(omnizip::lzma::LzmaCodec)),
         "deflate" => Ok(Box::new(RawDeflateAdapter)),
-        "deflate64" => Ok(Box::new(omnizip_deflate64::Deflate64Codec)),
+        "deflate64" => Ok(Box::new(omnizip::deflate64::Deflate64Codec)),
         "lzma-alone" => Ok(Box::new(LzmaAloneAdapter::parse(rest)?)),
         "lzma1" => Ok(Box::new(Lzma1Adapter::parse(rest)?)),
         "lzma2" => Ok(Box::new(Lzma2Adapter::parse(rest)?)),
         "lzip" => Ok(Box::new(LzipAdapter)),
-        "zlib" => Ok(Box::new(omnizip_libdeflate::LibdeflateCodec)),
+        "zlib" => Ok(Box::new(omnizip::libdeflate::LibdeflateCodec)),
         "gzip" => Ok(Box::new(GzipAdapter)),
         "ppmd7" | "ppmd8" => {
             let (variant, order, mem) = parse_ppmd_name(name)?;
@@ -248,23 +248,23 @@ unsafe fn try_decompress(
                 None => (name.as_str(), ""),
             };
             match base {
-            "zstd" => omnizip_zstd::decompress(data, u32::MAX).map_err(|e| e.to_string()),
-            "bzip2" => omnizip_bzip2::decompress_framed(data).map_err(|e| e.to_string()),
-            "lzma" | "xz" => omnizip_lzma::xz_decompress(data).map_err(|e| e.to_string()),
-            "deflate" => omnizip_libdeflate::decompress_raw_unknown_len(data)
+            "zstd" => omnizip::zstd::decompress(data, u32::MAX).map_err(|e| e.to_string()),
+            "bzip2" => omnizip::bzip2::decompress_framed(data).map_err(|e| e.to_string()),
+            "lzma" | "xz" => omnizip::lzma::xz_decompress(data).map_err(|e| e.to_string()),
+            "deflate" => omnizip::libdeflate::decompress_raw_unknown_len(data)
                 .map_err(|e| e.to_string()),
-            "deflate64" => omnizip_deflate64::Deflate64Codec
+            "deflate64" => omnizip::deflate64::Deflate64Codec
                 .decompress(data, u32::MAX)
                 .map_err(|e| e.to_string()),
-            "lzma-alone" => omnizip_lzma::lzma_alone_decompress(data).map_err(|e| e.to_string()),
+            "lzma-alone" => omnizip::lzma::lzma_alone_decompress(data).map_err(|e| e.to_string()),
             "lzma1" => Lzma1Adapter::parse(rest)
                 .and_then(|a| a.decompress_unknown(data).map_err(|e| e.to_string())),
             "lzma2" => Lzma2Adapter::parse(rest)
                 .and_then(|a| a.decompress_unknown(data).map_err(|e| e.to_string())),
-            "lzip" => omnizip_lzma::lzip_decompress(data).map_err(|e| e.to_string()),
-            "zlib" => omnizip_libdeflate::decompress_zlib_unknown_len(data)
+            "lzip" => omnizip::lzma::lzip_decompress(data).map_err(|e| e.to_string()),
+            "zlib" => omnizip::libdeflate::decompress_zlib_unknown_len(data)
                 .map_err(|e| e.to_string()),
-            "gzip" => omnizip_archive_core::formats::gzip::decompress(data).map_err(|e| e.to_string()),
+            "gzip" => omnizip::archive_core::formats::gzip::decompress(data).map_err(|e| e.to_string()),
             "ppmd7" | "ppmd8" => {
                 let (variant, _order, mem) = parse_ppmd_name(&name)
                     .map_err(|e| e.to_string())?;
@@ -277,11 +277,11 @@ unsafe fn try_decompress(
                 let expected =
                     u32::from_le_bytes([data[6], data[7], data[8], data[9]]) as usize;
                 match variant {
-                    7 => omnizip_ppmd::ppmd7::codec::decompress_with_budget(
+                    7 => omnizip::ppmd::ppmd7::codec::decompress_with_budget(
                         data, expected, mem,
                     )
                     .map_err(|e| e.to_string()),
-                    _ => omnizip_ppmd::ppmd8::codec::decompress_with_budget(
+                    _ => omnizip::ppmd::ppmd8::codec::decompress_with_budget(
                         data, expected, mem,
                     )
                     .map_err(|e| e.to_string()),
@@ -344,8 +344,8 @@ fn ozip_take(mut v: Vec<u8>) -> *mut u8 {
 /// operations (list entries, read entry) ride this instead of
 /// decoding entry-by-entry through codec names.
 pub struct ArchHandle {
-    reader: Box<dyn omnizip_archive_core::ArchiveReader>,
-    entries: Vec<omnizip_archive_core::ArchiveEntry>,
+    reader: Box<dyn omnizip::archive_core::ArchiveReader>,
+    entries: Vec<omnizip::archive_core::ArchiveEntry>,
     last_name: CString,
     last_link: CString,
 }
@@ -353,37 +353,37 @@ pub struct ArchHandle {
 fn open_archive_reader(
     data: &[u8],
     password: Option<&str>,
-) -> Result<Box<dyn omnizip_archive_core::ArchiveReader>, String> {
-    use omnizip_archive_core::detect::{detect_format, FormatKind};
+) -> Result<Box<dyn omnizip::archive_core::ArchiveReader>, String> {
+    use omnizip::archive_core::detect::{detect_format, FormatKind};
     let pw = password;
     match detect_format(data) {
         FormatKind::Zip => Ok(Box::new(
-            omnizip_zip::ZipReader::from_bytes(data).map_err(|e| e.to_string())?,
+            omnizip::zip::ZipReader::from_bytes(data).map_err(|e| e.to_string())?,
         )),
         FormatKind::Tar => Ok(Box::new(
-            omnizip_tar::TarReader::from_bytes(data).map_err(|e| e.to_string())?,
+            omnizip::tar::TarReader::from_bytes(data).map_err(|e| e.to_string())?,
         )),
         FormatKind::Cpio => Ok(Box::new(
-            omnizip_cpio::CpioReader::from_bytes(data).map_err(|e| e.to_string())?,
+            omnizip::cpio::CpioReader::from_bytes(data).map_err(|e| e.to_string())?,
         )),
         FormatKind::SevenZip => Ok(Box::new(
-            omnizip_sevenzip::reader::SevenZipReader::from_bytes_with_password(data, pw)
+            omnizip::sevenzip::reader::SevenZipReader::from_bytes_with_password(data, pw)
                 .map_err(|e| e.to_string())?,
         )),
         FormatKind::Rar5 => match pw {
-            Some(p) => omnizip_rar::rar5::Rar5Reader::from_bytes_with_password(data, p)
-                .map(|r| Box::new(r) as Box<dyn omnizip_archive_core::ArchiveReader>)
+            Some(p) => omnizip::rar::rar5::Rar5Reader::from_bytes_with_password(data, p)
+                .map(|r| Box::new(r) as Box<dyn omnizip::archive_core::ArchiveReader>)
                 .map_err(|e| e.to_string()),
-            None => omnizip_rar::rar5::Rar5Reader::from_bytes(data)
-                .map(|r| Box::new(r) as Box<dyn omnizip_archive_core::ArchiveReader>)
+            None => omnizip::rar::rar5::Rar5Reader::from_bytes(data)
+                .map(|r| Box::new(r) as Box<dyn omnizip::archive_core::ArchiveReader>)
                 .map_err(|e| e.to_string()),
         },
         FormatKind::Rar4 => match pw {
-            Some(p) => omnizip_rar::rar3::Rar4Reader::from_bytes_with_password(data, p)
-                .map(|r| Box::new(r) as Box<dyn omnizip_archive_core::ArchiveReader>)
+            Some(p) => omnizip::rar::rar3::Rar4Reader::from_bytes_with_password(data, p)
+                .map(|r| Box::new(r) as Box<dyn omnizip::archive_core::ArchiveReader>)
                 .map_err(|e| e.to_string()),
-            None => omnizip_rar::rar3::Rar4Reader::from_bytes(data)
-                .map(|r| Box::new(r) as Box<dyn omnizip_archive_core::ArchiveReader>)
+            None => omnizip::rar::rar3::Rar4Reader::from_bytes(data)
+                .map(|r| Box::new(r) as Box<dyn omnizip::archive_core::ArchiveReader>)
                 .map_err(|e| e.to_string()),
         },
         // ISO/RPM/XAR/OLE have magic sniffing in their own crates'
@@ -391,18 +391,18 @@ fn open_archive_reader(
         // fixed order for kinds the enum cannot express.
         _ => {
             for probe in [
-                omnizip_iso::reader::IsoReader::from_bytes(data)
+                omnizip::iso::reader::IsoReader::from_bytes(data)
                     .ok()
-                    .map(|r| Box::new(r) as Box<dyn omnizip_archive_core::ArchiveReader>),
-                omnizip_rpm::reader::RpmReader::from_bytes(data)
+                    .map(|r| Box::new(r) as Box<dyn omnizip::archive_core::ArchiveReader>),
+                omnizip::rpm::reader::RpmReader::from_bytes(data)
                     .ok()
-                    .map(|r| Box::new(r) as Box<dyn omnizip_archive_core::ArchiveReader>),
-                omnizip_xar::reader::XarReader::from_bytes(data)
+                    .map(|r| Box::new(r) as Box<dyn omnizip::archive_core::ArchiveReader>),
+                omnizip::xar::reader::XarReader::from_bytes(data)
                     .ok()
-                    .map(|r| Box::new(r) as Box<dyn omnizip_archive_core::ArchiveReader>),
-                omnizip_ole::reader::OleReader::from_bytes(data)
+                    .map(|r| Box::new(r) as Box<dyn omnizip::archive_core::ArchiveReader>),
+                omnizip::ole::reader::OleReader::from_bytes(data)
                     .ok()
-                    .map(|r| Box::new(r) as Box<dyn omnizip_archive_core::ArchiveReader>),
+                    .map(|r| Box::new(r) as Box<dyn omnizip::archive_core::ArchiveReader>),
             ] {
                 if let Some(reader) = probe {
                     return Ok(reader);
@@ -650,11 +650,11 @@ pub unsafe extern "C" fn ozip_arch_entry_kind(handle: *const ArchHandle, index: 
     match (unsafe { &*handle }).entries.get(index) {
         None => -1,
         Some(e) => match &e.kind {
-            omnizip_archive_core::EntryKind::Regular => 0,
-            omnizip_archive_core::EntryKind::Directory => 1,
-            omnizip_archive_core::EntryKind::Symlink(_) => 2,
-            omnizip_archive_core::EntryKind::HardLink(_) => 3,
-            omnizip_archive_core::EntryKind::Other(_) => 4,
+            omnizip::archive_core::EntryKind::Regular => 0,
+            omnizip::archive_core::EntryKind::Directory => 1,
+            omnizip::archive_core::EntryKind::Symlink(_) => 2,
+            omnizip::archive_core::EntryKind::HardLink(_) => 3,
+            omnizip::archive_core::EntryKind::Other(_) => 4,
         },
     }
 }
@@ -675,8 +675,8 @@ pub unsafe extern "C" fn ozip_arch_entry_link_target(
     let h = unsafe { &mut *handle };
     match h.entries.get(index) {
         Some(e) => match &e.kind {
-            omnizip_archive_core::EntryKind::Symlink(t)
-            | omnizip_archive_core::EntryKind::HardLink(t)
+            omnizip::archive_core::EntryKind::Symlink(t)
+            | omnizip::archive_core::EntryKind::HardLink(t)
                 if !t.is_empty() =>
             {
                 h.last_link = CString::new(t.clone())
@@ -838,7 +838,7 @@ unsafe fn try_arch_extract_to(
         let path = std::path::Path::new(dir);
         std::fs::create_dir_all(path)
             .map_err(|e| format!("arch extract: create dir {}: {e}", path.display()))?;
-        let policy = omnizip_archive_core::security::SecurityPolicy::default();
+        let policy = omnizip::archive_core::security::SecurityPolicy::default();
         h.reader
             .extract_to(path, &policy)
             .map_err(|e| e.to_string())
@@ -999,14 +999,14 @@ pub unsafe extern "C" fn ozip_par2_writer_finish_files(
         if h.block_size == 0 || h.block_size % 4 != 0 {
             return Err("par2: block size must be positive and a multiple of 4".to_string());
         }
-        let options = omnizip_par2::verify::CreateOptions {
+        let options = omnizip::par2::verify::CreateOptions {
             block_size: usize::try_from(h.block_size)
                 .map_err(|_| "par2: block size too large".to_string())?,
             recovery_count: h.recovery_count,
             set_id: [0; 16],
         };
         let paths =
-            omnizip_par2::verify::create_files(std::path::Path::new(&base), &h.files, &options)
+            omnizip::par2::verify::create_files(std::path::Path::new(&base), &h.files, &options)
                 .map_err(|e| e.to_string())?;
         let mut joined = Vec::new();
         for (i, p) in paths.iter().enumerate() {
@@ -1051,7 +1051,7 @@ pub unsafe extern "C" fn ozip_par2_writer_close(handle: *mut Par2WriteHandle) {
 
 /// An opened PAR2 verification report.
 pub struct Par2VerifyHandle {
-    report: omnizip_par2::verify::VerifyReport,
+    report: omnizip::par2::verify::VerifyReport,
     last_name: CString,
 }
 
@@ -1069,7 +1069,7 @@ pub unsafe extern "C" fn ozip_par2_verify_open(par2_path: *const c_char) -> *mut
         return std::ptr::null_mut();
     };
     let result = std::panic::catch_unwind(|| {
-        omnizip_par2::verify::verify_path(std::path::Path::new(path)).map_err(|e| e.to_string())
+        omnizip::par2::verify::verify_path(std::path::Path::new(path)).map_err(|e| e.to_string())
     });
     match result {
         Ok(Ok(report)) => Box::into_raw(Box::new(Par2VerifyHandle {
@@ -1161,9 +1161,9 @@ pub unsafe extern "C" fn ozip_par2_verify_file_status(
     // SAFETY: live handle.
     let h = unsafe { &*handle };
     match h.report.files.get(index).map(|f| &f.status) {
-        Some(omnizip_par2::verify::FileStatus::Ok) => 0,
-        Some(omnizip_par2::verify::FileStatus::Missing) => 1,
-        Some(omnizip_par2::verify::FileStatus::Damaged(_)) => 2,
+        Some(omnizip::par2::verify::FileStatus::Ok) => 0,
+        Some(omnizip::par2::verify::FileStatus::Missing) => 1,
+        Some(omnizip::par2::verify::FileStatus::Damaged(_)) => 2,
         None => -1,
     }
 }
@@ -1185,11 +1185,11 @@ pub unsafe extern "C" fn ozip_par2_verify_file_damaged_count(
     // SAFETY: live handle.
     let h = unsafe { &*handle };
     match h.report.files.get(index).map(|f| &f.status) {
-        Some(omnizip_par2::verify::FileStatus::Ok) => 0,
-        Some(omnizip_par2::verify::FileStatus::Missing) => {
+        Some(omnizip::par2::verify::FileStatus::Ok) => 0,
+        Some(omnizip::par2::verify::FileStatus::Missing) => {
             h.report.set.files.get(index).map_or(0, |f| f.slices.len())
         }
-        Some(omnizip_par2::verify::FileStatus::Damaged(s)) => s.len(),
+        Some(omnizip::par2::verify::FileStatus::Damaged(s)) => s.len(),
         None => 0,
     }
 }
@@ -1439,7 +1439,7 @@ pub unsafe extern "C" fn ozip_par2_repair_run(
     let result = std::panic::catch_unwind(|| {
         let p = std::path::Path::new(path);
         let out = out_dir.as_deref().map(std::path::Path::new);
-        match omnizip_par2::verify::repair_path(p, out) {
+        match omnizip::par2::verify::repair_path(p, out) {
             Ok(report) => Par2RepairHandle {
                 success: true,
                 recovered: report.recovered_files,
@@ -1459,11 +1459,11 @@ pub unsafe extern "C" fn ozip_par2_repair_run(
                 } else {
                     raw
                 };
-                let unrecoverable = omnizip_par2::verify::verify_path(p)
+                let unrecoverable = omnizip::par2::verify::verify_path(p)
                     .map(|r| {
                         r.files
                             .into_iter()
-                            .filter(|f| !matches!(f.status, omnizip_par2::verify::FileStatus::Ok))
+                            .filter(|f| !matches!(f.status, omnizip::par2::verify::FileStatus::Ok))
                             .map(|f| f.name)
                             .collect::<Vec<_>>()
                     })
@@ -1648,8 +1648,8 @@ unsafe fn par2_cstr<'a>(ptr: *const c_char, what: &str) -> Option<&'a str> {
 
 /// An in-progress RAR4 STORE archive.
 pub struct Rar4WriteHandle {
-    writer: omnizip_rar::rar3_writer::Rar4Writer,
-    options: omnizip_archive_core::WriteOptions,
+    writer: omnizip::rar::rar3_writer::Rar4Writer,
+    options: omnizip::archive_core::WriteOptions,
 }
 
 /// Create a RAR4 STORE writer handle. Returns NULL only on panic.
@@ -1661,8 +1661,8 @@ pub struct Rar4WriteHandle {
 #[no_mangle]
 pub unsafe extern "C" fn ozip_rar4_writer_new() -> *mut Rar4WriteHandle {
     let handle = std::panic::catch_unwind(|| Rar4WriteHandle {
-        writer: omnizip_rar::rar3_writer::Rar4Writer::new(),
-        options: omnizip_archive_core::WriteOptions::deterministic(),
+        writer: omnizip::rar::rar3_writer::Rar4Writer::new(),
+        options: omnizip::archive_core::WriteOptions::deterministic(),
     });
     match handle {
         Ok(h) => Box::into_raw(Box::new(h)),
@@ -1752,9 +1752,9 @@ unsafe fn try_rar4_writer_add(
     // SAFETY: live handle from ozip_rar4_writer_new.
     let h = unsafe { &mut *handle };
     let mut entry = if is_dir {
-        omnizip_archive_core::NewEntry::directory(name, &h.options)
+        omnizip::archive_core::NewEntry::directory(name, &h.options)
     } else {
-        omnizip_archive_core::NewEntry::file(name, &h.options)
+        omnizip::archive_core::NewEntry::file(name, &h.options)
     };
     entry.mtime = mtime;
     entry.mode = mode & 0o7777;
@@ -1837,8 +1837,8 @@ pub unsafe extern "C" fn ozip_rar4_writer_close(handle: *mut Rar4WriteHandle) {
 /// An in-progress RAR5 archive: the Rust writer plus deterministic
 /// write options.
 pub struct Rar5WriteHandle {
-    writer: omnizip_rar::rar5::Rar5Writer,
-    options: omnizip_archive_core::WriteOptions,
+    writer: omnizip::rar::rar5::Rar5Writer,
+    options: omnizip::archive_core::WriteOptions,
 }
 
 /// Create a RAR5 writer handle. `include_mtime`/`include_crc32` are
@@ -1877,7 +1877,7 @@ pub unsafe extern "C" fn ozip_rar5_writer_new(
         return std::ptr::null_mut();
     }
     let result = std::panic::catch_unwind(|| {
-        let mut writer = omnizip_rar::rar5::Rar5Writer::new()
+        let mut writer = omnizip::rar::rar5::Rar5Writer::new()
             .with_include_mtime(include_mtime != 0)
             .with_include_crc32(include_crc32 != 0);
         if let Some(pw) = password {
@@ -1885,7 +1885,7 @@ pub unsafe extern "C" fn ozip_rar5_writer_new(
         }
         Rar5WriteHandle {
             writer,
-            options: omnizip_archive_core::WriteOptions::deterministic(),
+            options: omnizip::archive_core::WriteOptions::deterministic(),
         }
     });
     match result {
@@ -1976,9 +1976,9 @@ unsafe fn try_rar5_writer_add(
     // SAFETY: live handle from ozip_rar5_writer_new.
     let h = unsafe { &mut *handle };
     let mut entry = if is_dir {
-        omnizip_archive_core::NewEntry::directory(name, &h.options)
+        omnizip::archive_core::NewEntry::directory(name, &h.options)
     } else {
-        omnizip_archive_core::NewEntry::file(name, &h.options)
+        omnizip::archive_core::NewEntry::file(name, &h.options)
     };
     entry.mtime = mtime;
     entry.mode = mode & 0o7777;
@@ -2147,8 +2147,8 @@ pub unsafe extern "C" fn ozip_rar5_writer_close(handle: *mut Rar5WriteHandle) {
 /// An opened MSI: the parsed database plus its resolved install
 /// entries.
 pub struct MsiHandle {
-    reader: omnizip_ole::msi::MsiReader,
-    entries: Vec<omnizip_ole::msi::MsiFileEntry>,
+    reader: omnizip::ole::msi::MsiReader,
+    entries: Vec<omnizip::ole::msi::MsiFileEntry>,
     last_path: CString,
 }
 
@@ -2164,8 +2164,8 @@ pub unsafe extern "C" fn ozip_msi_open(data: *const u8, len: usize) -> *mut MsiH
     // SAFETY: caller guarantees readability for `len` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
     let result = std::panic::catch_unwind(|| {
-        let reader =
-            omnizip_ole::msi::MsiReader::from_bytes(bytes).map_err(|e| format!("msi open: {e}"))?;
+        let reader = omnizip::ole::msi::MsiReader::from_bytes(bytes)
+            .map_err(|e| format!("msi open: {e}"))?;
         let entries = reader.install_entries();
         Ok::<_, String>(MsiHandle {
             reader,
@@ -2303,8 +2303,8 @@ pub unsafe extern "C" fn ozip_msi_close(handle: *mut MsiHandle) {
 /// An in-progress XAR archive: staged entries plus the deterministic
 /// write options shared by every entry.
 pub struct XarWriteHandle {
-    writer: omnizip_xar::writer::XarWriter,
-    options: omnizip_archive_core::WriteOptions,
+    writer: omnizip::xar::writer::XarWriter,
+    options: omnizip::archive_core::WriteOptions,
 }
 
 /// Create a XAR writer. `store_only != 0` stores every entry verbatim
@@ -2316,8 +2316,8 @@ pub struct XarWriteHandle {
 #[no_mangle]
 pub unsafe extern "C" fn ozip_xar_writer_new(store_only: u32) -> *mut XarWriteHandle {
     let handle = std::panic::catch_unwind(|| XarWriteHandle {
-        writer: omnizip_xar::writer::XarWriter::new().with_store_only(store_only != 0),
-        options: omnizip_archive_core::WriteOptions::deterministic(),
+        writer: omnizip::xar::writer::XarWriter::new().with_store_only(store_only != 0),
+        options: omnizip::archive_core::WriteOptions::deterministic(),
     });
     match handle {
         Ok(h) => Box::into_raw(Box::new(h)),
@@ -2379,7 +2379,7 @@ unsafe fn try_xar_writer_add_file(
     };
     // SAFETY: handle came from ozip_xar_writer_new and is not finished.
     let h = unsafe { &mut *handle };
-    let entry = omnizip_archive_core::NewEntry::file(name, &h.options);
+    let entry = omnizip::archive_core::NewEntry::file(name, &h.options);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         h.writer.add_file(&entry, body, &h.options)
     }));
@@ -2428,7 +2428,7 @@ unsafe fn try_xar_writer_add_directory(
     };
     // SAFETY: handle came from ozip_xar_writer_new and is not finished.
     let h = unsafe { &mut *handle };
-    let entry = omnizip_archive_core::NewEntry::directory(name, &h.options);
+    let entry = omnizip::archive_core::NewEntry::directory(name, &h.options);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         h.writer.add_directory(&entry, &h.options)
     }));
@@ -2484,7 +2484,7 @@ unsafe fn try_xar_writer_add_symlink(
     };
     // SAFETY: handle came from ozip_xar_writer_new and is not finished.
     let h = unsafe { &mut *handle };
-    let entry = omnizip_archive_core::NewEntry::symlink(name, target, &h.options);
+    let entry = omnizip::archive_core::NewEntry::symlink(name, target, &h.options);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         h.writer.add_symlink(&entry, &h.options)
     }));
@@ -2611,8 +2611,8 @@ struct PpmdAdapter7 {
 }
 
 impl Codec for PpmdAdapter7 {
-    fn id(&self) -> omnizip_codecs::CodecId {
-        omnizip_codecs::CodecId::PPMD7
+    fn id(&self) -> omnizip::codecs::CodecId {
+        omnizip::codecs::CodecId::PPMD7
     }
     fn name(&self) -> &'static str {
         "ppmd7"
@@ -2622,11 +2622,11 @@ impl Codec for PpmdAdapter7 {
         plaintext: &[u8],
         _level: CompressionLevel,
     ) -> Result<Vec<u8>, OmnizipError> {
-        omnizip_ppmd::ppmd7::codec::compress_with_budget(plaintext, self.order, self.mem)
+        omnizip::ppmd::ppmd7::codec::compress_with_budget(plaintext, self.order, self.mem)
             .map_err(map_ppmd_err)
     }
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
-        omnizip_ppmd::ppmd7::codec::decompress_with_budget(
+        omnizip::ppmd::ppmd7::codec::decompress_with_budget(
             compressed,
             expected_len as usize,
             self.mem,
@@ -2641,8 +2641,8 @@ struct PpmdAdapter8 {
 }
 
 impl Codec for PpmdAdapter8 {
-    fn id(&self) -> omnizip_codecs::CodecId {
-        omnizip_codecs::CodecId::PPMD8
+    fn id(&self) -> omnizip::codecs::CodecId {
+        omnizip::codecs::CodecId::PPMD8
     }
     fn name(&self) -> &'static str {
         "ppmd8"
@@ -2652,11 +2652,11 @@ impl Codec for PpmdAdapter8 {
         plaintext: &[u8],
         _level: CompressionLevel,
     ) -> Result<Vec<u8>, OmnizipError> {
-        omnizip_ppmd::ppmd8::codec::compress_with_budget(plaintext, self.order, self.mem)
+        omnizip::ppmd::ppmd8::codec::compress_with_budget(plaintext, self.order, self.mem)
             .map_err(map_ppmd_err)
     }
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
-        omnizip_ppmd::ppmd8::codec::decompress_with_budget(
+        omnizip::ppmd::ppmd8::codec::decompress_with_budget(
             compressed,
             expected_len as usize,
             self.mem,
@@ -2667,7 +2667,7 @@ impl Codec for PpmdAdapter8 {
 
 fn map_ppmd_err(e: impl std::fmt::Display) -> OmnizipError {
     OmnizipError::DecodeFailed {
-        codec: omnizip_codecs::CodecId::PPMD8,
+        codec: omnizip::codecs::CodecId::PPMD8,
         reason: e.to_string(),
     }
 }
@@ -2678,26 +2678,26 @@ fn map_ppmd_err(e: impl std::fmt::Display) -> OmnizipError {
 struct GzipAdapter;
 
 impl Codec for GzipAdapter {
-    fn id(&self) -> omnizip_codecs::CodecId {
-        omnizip_codecs::CodecId::DEFLATE
+    fn id(&self) -> omnizip::codecs::CodecId {
+        omnizip::codecs::CodecId::DEFLATE
     }
     fn name(&self) -> &'static str {
         "gzip"
     }
     fn compress(&self, plaintext: &[u8], level: CompressionLevel) -> Result<Vec<u8>, OmnizipError> {
-        let opts = omnizip_archive_core::formats::gzip::GzipOptions {
+        let opts = omnizip::archive_core::formats::gzip::GzipOptions {
             level: level.as_u8().min(9),
             ..Default::default()
         };
-        omnizip_archive_core::formats::gzip::compress(plaintext, &opts).map_err(map_gzip_err)
+        omnizip::archive_core::formats::gzip::compress(plaintext, &opts).map_err(map_gzip_err)
     }
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
         let out =
-            omnizip_archive_core::formats::gzip::decompress(compressed).map_err(map_gzip_err)?;
+            omnizip::archive_core::formats::gzip::decompress(compressed).map_err(map_gzip_err)?;
         let want = usize::try_from(expected_len).unwrap_or(usize::MAX);
         if out.len() != want {
             return Err(OmnizipError::LengthMismatch {
-                codec: omnizip_codecs::CodecId::DEFLATE,
+                codec: omnizip::codecs::CodecId::DEFLATE,
                 expected: expected_len,
                 actual: out.len(),
             });
@@ -2706,9 +2706,9 @@ impl Codec for GzipAdapter {
     }
 }
 
-fn map_gzip_err(e: omnizip_archive_core::ArchiveError) -> OmnizipError {
+fn map_gzip_err(e: omnizip::archive_core::ArchiveError) -> OmnizipError {
     OmnizipError::DecodeFailed {
-        codec: omnizip_codecs::CodecId::DEFLATE,
+        codec: omnizip::codecs::CodecId::DEFLATE,
         reason: e.to_string(),
     }
 }
@@ -2719,21 +2719,21 @@ fn map_gzip_err(e: omnizip_archive_core::ArchiveError) -> OmnizipError {
 struct RawDeflateAdapter;
 
 impl Codec for RawDeflateAdapter {
-    fn id(&self) -> omnizip_codecs::CodecId {
-        omnizip_codecs::CodecId::DEFLATE
+    fn id(&self) -> omnizip::codecs::CodecId {
+        omnizip::codecs::CodecId::DEFLATE
     }
     fn name(&self) -> &'static str {
         "deflate"
     }
     fn compress(&self, plaintext: &[u8], level: CompressionLevel) -> Result<Vec<u8>, OmnizipError> {
-        omnizip_libdeflate::compress_raw(plaintext, level.as_u8())
+        omnizip::libdeflate::compress_raw(plaintext, level.as_u8())
     }
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
-        let out = omnizip_libdeflate::decompress_raw_unknown_len(compressed)?;
+        let out = omnizip::libdeflate::decompress_raw_unknown_len(compressed)?;
         let want = usize::try_from(expected_len).unwrap_or(usize::MAX);
         if out.len() != want {
             return Err(OmnizipError::LengthMismatch {
-                codec: omnizip_codecs::CodecId::DEFLATE,
+                codec: omnizip::codecs::CodecId::DEFLATE,
                 expected: expected_len,
                 actual: out.len(),
             });
@@ -2807,13 +2807,13 @@ fn param_bool(params: &[(&str, &str)], key: &str, default: bool) -> Result<bool,
 fn validate_lzma_params(lc: u32, lp: u32, pb: u32, dict_size: u32) -> Result<(), OmnizipError> {
     if lc > 8 || lp > 4 || pb > 4 || lc + lp > 4 {
         return Err(OmnizipError::Corrupt {
-            codec: omnizip_codecs::CodecId::LZMA,
+            codec: omnizip::codecs::CodecId::LZMA,
             reason: format!("invalid LZMA parameters lc={lc} lp={lp} pb={pb}"),
         });
     }
     if dict_size < 4096 {
         return Err(OmnizipError::Corrupt {
-            codec: omnizip_codecs::CodecId::LZMA,
+            codec: omnizip::codecs::CodecId::LZMA,
             reason: format!("dictionary size {dict_size} below minimum 4096"),
         });
     }
@@ -2878,20 +2878,20 @@ impl Lzma1Adapter {
             None if self.eopm => None,
             None => {
                 return Err(OmnizipError::Corrupt {
-                    codec: omnizip_codecs::CodecId::LZMA,
+                    codec: omnizip::codecs::CodecId::LZMA,
                     reason: "raw LZMA1 decode needs size= or eopm=1".into(),
                 })
             }
         };
         let mut decoder =
-            omnizip_lzma::Lzma1Decoder::new(self.lc, self.lp, self.pb, self.dict_size);
+            omnizip::lzma::Lzma1Decoder::new(self.lc, self.lp, self.pb, self.dict_size);
         decoder.decode(compressed, size, true).map_err(map_lzma_err)
     }
 }
 
 impl Codec for Lzma1Adapter {
-    fn id(&self) -> omnizip_codecs::CodecId {
-        omnizip_codecs::CodecId::LZMA
+    fn id(&self) -> omnizip::codecs::CodecId {
+        omnizip::codecs::CodecId::LZMA
     }
     fn name(&self) -> &'static str {
         "lzma1"
@@ -2903,7 +2903,7 @@ impl Codec for Lzma1Adapter {
     ) -> Result<Vec<u8>, OmnizipError> {
         validate_lzma_params(self.lc, self.lp, self.pb, self.dict_size)?;
         let mut encoder =
-            omnizip_lzma::Lzma1Encoder::with_dict_size(self.lc, self.lp, self.pb, self.dict_size);
+            omnizip::lzma::Lzma1Encoder::with_dict_size(self.lc, self.lp, self.pb, self.dict_size);
         if !self.eopm {
             encoder = encoder.without_eopm();
         }
@@ -2964,12 +2964,12 @@ fn decode_lzma2_with_consumed(
     let (body, offset, actual_dict) = if standalone {
         let Some((&prop, rest)) = compressed.split_first() else {
             return Err(OmnizipError::Corrupt {
-                codec: omnizip_codecs::CodecId::LZMA,
+                codec: omnizip::codecs::CodecId::LZMA,
                 reason: "LZMA2 stream is empty (missing property byte)".into(),
             });
         };
         let decoded = lzma2_prop_decode(prop).map_err(|reason| OmnizipError::Corrupt {
-            codec: omnizip_codecs::CodecId::LZMA,
+            codec: omnizip::codecs::CodecId::LZMA,
             reason,
         })?;
         (rest, 1, decoded)
@@ -2978,13 +2978,13 @@ fn decode_lzma2_with_consumed(
         (compressed, 0, d)
     };
     let (out, consumed) =
-        omnizip_lzma::decode_lzma2_stream_with_dict(body, actual_dict).map_err(map_lzma_err)?;
+        omnizip::lzma::decode_lzma2_stream_with_dict(body, actual_dict).map_err(map_lzma_err)?;
     Ok((out, offset + consumed))
 }
 
 impl Codec for Lzma2Adapter {
-    fn id(&self) -> omnizip_codecs::CodecId {
-        omnizip_codecs::CodecId::LZMA
+    fn id(&self) -> omnizip::codecs::CodecId {
+        omnizip::codecs::CodecId::LZMA
     }
     fn name(&self) -> &'static str {
         "lzma2"
@@ -2995,7 +2995,7 @@ impl Codec for Lzma2Adapter {
         _level: CompressionLevel,
     ) -> Result<Vec<u8>, OmnizipError> {
         validate_lzma_params(self.lc, self.lp, self.pb, self.dict_size)?;
-        let opts = omnizip_lzma::LzmaOptions {
+        let opts = omnizip::lzma::LzmaOptions {
             lc: self.lc,
             lp: self.lp,
             pb: self.pb,
@@ -3003,7 +3003,7 @@ impl Codec for Lzma2Adapter {
             use_optimal_parser: self.optimal,
             ..Default::default()
         };
-        let body = omnizip_lzma::encode_lzma2_stream_with_options(plaintext, &opts)
+        let body = omnizip::lzma::encode_lzma2_stream_with_options(plaintext, &opts)
             .map_err(map_lzma_err)?;
         if self.standalone {
             let mut out = Vec::with_capacity(body.len() + 1);
@@ -3061,8 +3061,8 @@ impl LzmaAloneAdapter {
 }
 
 impl Codec for LzmaAloneAdapter {
-    fn id(&self) -> omnizip_codecs::CodecId {
-        omnizip_codecs::CodecId::LZMA
+    fn id(&self) -> omnizip::codecs::CodecId {
+        omnizip::codecs::CodecId::LZMA
     }
     fn name(&self) -> &'static str {
         "lzma-alone"
@@ -3092,7 +3092,7 @@ impl Codec for LzmaAloneAdapter {
             Some(n) => n,
             None => plaintext.len() as u64,
         };
-        let encoder = omnizip_lzma::Lzma1Encoder::with_dict_size(lc, lp, pb, dict_size);
+        let encoder = omnizip::lzma::Lzma1Encoder::with_dict_size(lc, lp, pb, dict_size);
         let stream = if self.optimal {
             encoder.encode_optimal(plaintext)
         } else {
@@ -3106,7 +3106,7 @@ impl Codec for LzmaAloneAdapter {
         Ok(out)
     }
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
-        let out = omnizip_lzma::lzma_alone_decompress(compressed).map_err(map_lzma_err)?;
+        let out = omnizip::lzma::lzma_alone_decompress(compressed).map_err(map_lzma_err)?;
         check_expected(out.len(), expected_len, "lzma-alone")?;
         Ok(out)
     }
@@ -3116,8 +3116,8 @@ impl Codec for LzmaAloneAdapter {
 struct LzipAdapter;
 
 impl Codec for LzipAdapter {
-    fn id(&self) -> omnizip_codecs::CodecId {
-        omnizip_codecs::CodecId::LZMA
+    fn id(&self) -> omnizip::codecs::CodecId {
+        omnizip::codecs::CodecId::LZMA
     }
     fn name(&self) -> &'static str {
         "lzip"
@@ -3127,18 +3127,18 @@ impl Codec for LzipAdapter {
         plaintext: &[u8],
         _level: CompressionLevel,
     ) -> Result<Vec<u8>, OmnizipError> {
-        omnizip_lzma::lzip_compress(plaintext).map_err(map_lzma_err)
+        omnizip::lzma::lzip_compress(plaintext).map_err(map_lzma_err)
     }
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
-        let out = omnizip_lzma::lzip_decompress(compressed).map_err(map_lzma_err)?;
+        let out = omnizip::lzma::lzip_decompress(compressed).map_err(map_lzma_err)?;
         check_expected(out.len(), expected_len, "lzip")?;
         Ok(out)
     }
 }
 
-fn map_lzma_err(e: omnizip_lzma::LzmaError) -> OmnizipError {
+fn map_lzma_err(e: omnizip::lzma::LzmaError) -> OmnizipError {
     OmnizipError::DecodeFailed {
-        codec: omnizip_codecs::CodecId::LZMA,
+        codec: omnizip::codecs::CodecId::LZMA,
         reason: e.to_string(),
     }
 }
@@ -3147,7 +3147,7 @@ fn check_expected(got: usize, expected: u32, codec: &str) -> Result<(), OmnizipE
     let want = usize::try_from(expected).unwrap_or(usize::MAX);
     if got != want {
         return Err(OmnizipError::Corrupt {
-            codec: omnizip_codecs::CodecId::LZMA,
+            codec: omnizip::codecs::CodecId::LZMA,
             reason: format!("{codec}: expected {want} bytes, decoded {got}"),
         });
     }
@@ -3171,18 +3171,18 @@ fn apply_filter_name(
         None => (name, ""),
     };
     match base {
-        "bcj-x86" => Ok(omnizip_filters::ruby_compat::ruby_bcj_x86(data, position, encode)),
-        "bcj-arm" => Ok(omnizip_filters::ruby_compat::ruby_bcj_arm(data, position, encode)),
-        "bcj-arm64" => Ok(omnizip_filters::ruby_compat::ruby_bcj_arm64(data, position, encode)),
-        "bcj-ppc" => Ok(omnizip_filters::ruby_compat::ruby_bcj_ppc(data, position, encode)),
-        "bcj-sparc" => Ok(omnizip_filters::ruby_compat::ruby_bcj_sparc(data, position, encode)),
-        "bcj-ia64" => Ok(omnizip_filters::ruby_compat::ruby_bcj_ia64(data, position, encode)),
+        "bcj-x86" => Ok(omnizip::filters::ruby_compat::ruby_bcj_x86(data, position, encode)),
+        "bcj-arm" => Ok(omnizip::filters::ruby_compat::ruby_bcj_arm(data, position, encode)),
+        "bcj-arm64" => Ok(omnizip::filters::ruby_compat::ruby_bcj_arm64(data, position, encode)),
+        "bcj-ppc" => Ok(omnizip::filters::ruby_compat::ruby_bcj_ppc(data, position, encode)),
+        "bcj-sparc" => Ok(omnizip::filters::ruby_compat::ruby_bcj_sparc(data, position, encode)),
+        "bcj-ia64" => Ok(omnizip::filters::ruby_compat::ruby_bcj_ia64(data, position, encode)),
         "bcj" => {
             let params = parse_codec_params(rest)?;
             reject_unknown_params(&params, &["arch"])?;
             let arch = filter_param(&params, "arch")
                 .ok_or_else(|| "bcj filter requires arch=<architecture>".to_string())?;
-            omnizip_filters::ruby_compat::ruby_bcj_generic(arch, data, position, encode)
+            omnizip::filters::ruby_compat::ruby_bcj_generic(arch, data, position, encode)
         }
         "delta" => {
             let params = parse_codec_params(rest)?;
@@ -3196,8 +3196,8 @@ fn apply_filter_name(
             if !(1..=256).contains(&dist) {
                 return Err(format!("distance must be between 1 and 256, got {dist}"));
             }
-            use omnizip_filters::Filter as _;
-            let filter = omnizip_filters::DeltaFilter::new(dist);
+            use omnizip::filters::Filter as _;
+            let filter = omnizip::filters::DeltaFilter::new(dist);
             Ok(if encode { filter.encode(data) } else { filter.decode(data) })
         }
         other => Err(format!(
@@ -3301,13 +3301,13 @@ pub unsafe extern "C" fn ozip_bcj2_decode(
             // SAFETY: caller guarantees readability for len.
             Ok(unsafe { std::slice::from_raw_parts(p, len) }.to_vec())
         };
-        let streams = omnizip_filters::Bcj2StreamData {
+        let streams = omnizip::filters::Bcj2StreamData {
             main: copy(main, main_len, "main")?,
             call: copy(call, call_len, "call")?,
             jump: copy(jump, jump_len, "jump")?,
             rc: copy(rc, rc_len, "rc")?,
         };
-        Ok(omnizip_filters::Bcj2Decoder::new_at(streams, position as u32).decode(expected_size))
+        Ok(omnizip::filters::Bcj2Decoder::new_at(streams, position as u32).decode(expected_size))
     });
     match result {
         Ok(Ok(out)) => {
@@ -3327,7 +3327,7 @@ pub unsafe extern "C" fn ozip_bcj2_decode(
 
 /// Opaque handle for the stateful XZ delta filter.
 pub struct XzDeltaHandle {
-    filter: omnizip_filters::XzDeltaFilter,
+    filter: omnizip::filters::XzDeltaFilter,
 }
 
 /// Create a stateful XZ delta filter for `distance` 1..=256.
@@ -3339,7 +3339,7 @@ pub struct XzDeltaHandle {
 #[no_mangle]
 pub unsafe extern "C" fn ozip_xz_delta_new(distance: u32) -> *mut XzDeltaHandle {
     let result = std::panic::catch_unwind(|| {
-        omnizip_filters::XzDeltaFilter::new(distance as usize)
+        omnizip::filters::XzDeltaFilter::new(distance as usize)
             .map(|filter| Box::into_raw(Box::new(XzDeltaHandle { filter })))
     });
     match result {
@@ -3545,8 +3545,8 @@ pub unsafe extern "C" fn ozip_checksum_update(
                 .map_err(|_| "bad state".to_string())?,
         );
         let next = match name {
-            "crc32" => u64::from(omnizip_checksum::crc32_update_raw(raw as u32, data)),
-            "crc64" | "crc64-xz" => omnizip_checksum::crc64::crc64_xz_update_raw(raw, data),
+            "crc32" => u64::from(omnizip::checksum::crc32_update_raw(raw as u32, data)),
+            "crc64" | "crc64-xz" => omnizip::checksum::crc64::crc64_xz_update_raw(raw, data),
             other => {
                 return Err(format!(
                     "unknown checksum '{other}' (available: crc32, crc64)"
@@ -3654,7 +3654,7 @@ mod tests {
             "/../tests/fixtures/lzma/good-1-v1.lz"
         ))
         .unwrap();
-        let expected = omnizip_lzma::lzip_decompress(&lzip_stream).unwrap();
+        let expected = omnizip::lzma::lzip_decompress(&lzip_stream).unwrap();
         assert!(!expected.is_empty());
         let name = CString::new("lzip").unwrap();
         let mut dec_len = 0_usize;
@@ -3681,31 +3681,31 @@ mod tests {
         for (name, encoded) in [
             (
                 "deflate",
-                omnizip_libdeflate::compress_raw(&sample(20_000), 6).unwrap(),
+                omnizip::libdeflate::compress_raw(&sample(20_000), 6).unwrap(),
             ),
             (
                 "deflate64",
-                omnizip_deflate64::Deflate64Codec
+                omnizip::deflate64::Deflate64Codec
                     .compress(&sample(20_000), CompressionLevel::new(6))
                     .unwrap(),
             ),
             (
                 "lzma-alone",
-                omnizip_lzma::lzma_alone_compress_with_options(
+                omnizip::lzma::lzma_alone_compress_with_options(
                     &sample(20_000),
-                    &omnizip_lzma::LzmaOptions::default(),
+                    &omnizip::lzma::LzmaOptions::default(),
                 )
                 .unwrap(),
             ),
             (
                 "zlib",
-                omnizip_libdeflate::LibdeflateCodec
+                omnizip::libdeflate::LibdeflateCodec
                     .compress(&sample(20_000), CompressionLevel::new(6))
                     .unwrap(),
             ),
             ("gzip", {
-                let opts = omnizip_archive_core::formats::gzip::GzipOptions::default();
-                omnizip_archive_core::formats::gzip::compress(&sample(20_000), &opts).unwrap()
+                let opts = omnizip::archive_core::formats::gzip::GzipOptions::default();
+                omnizip::archive_core::formats::gzip::compress(&sample(20_000), &opts).unwrap()
             }),
         ] {
             let cname = CString::new(name).unwrap();
@@ -3737,8 +3737,8 @@ mod tests {
     }
 
     fn zip_archive() -> Vec<u8> {
-        use omnizip_archive_core::{NewEntry, WriteOptions};
-        use omnizip_zip::{ZipMethod, ZipWriter};
+        use omnizip::archive_core::{NewEntry, WriteOptions};
+        use omnizip::zip::{ZipMethod, ZipWriter};
         let mut w = ZipWriter::new();
         let opts = WriteOptions::default();
         let body: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
@@ -3790,7 +3790,7 @@ mod tests {
         assert!(csize > 0 && csize < 30_000, "compressed size {csize}");
         assert_eq!(
             unsafe { ozip_arch_entry_crc32(h, 0) },
-            i64::from(omnizip_archive_core::crc32(&body))
+            i64::from(omnizip::archive_core::crc32(&body))
         );
         assert_eq!(unsafe { ozip_arch_entry_method(h, 0) }, i32::from(8u16));
         assert_eq!(unsafe { ozip_arch_entry_kind(h, 0) }, 0);
@@ -3810,8 +3810,8 @@ mod tests {
 
     #[test]
     fn sevenzip_entry_metadata_accessors() {
-        use omnizip_archive_core::{NewEntry, WriteOptions};
-        use omnizip_sevenzip::writer::{SevenZipMethod, SevenZipWriter};
+        use omnizip::archive_core::{NewEntry, WriteOptions};
+        use omnizip::sevenzip::writer::{SevenZipMethod, SevenZipWriter};
         let opts = WriteOptions::deterministic().with_mtime(1_700_000_000);
         let data = b"sevenzip metadata tier payload ".repeat(40);
         let mut w = SevenZipWriter::new(SevenZipMethod::Lzma2);
@@ -3850,11 +3850,11 @@ mod tests {
         assert_eq!(unsafe { ozip_arch_entry_compressed_size(h, 1) }, 0);
         assert_eq!(
             unsafe { ozip_arch_entry_crc32(h, 0) },
-            i64::from(omnizip_archive_core::crc32(b"alpha "))
+            i64::from(omnizip::archive_core::crc32(b"alpha "))
         );
         assert_eq!(
             unsafe { ozip_arch_entry_crc32(h, 1) },
-            i64::from(omnizip_archive_core::crc32(b"beta "))
+            i64::from(omnizip::archive_core::crc32(b"beta "))
         );
         unsafe { ozip_arch_close(h) };
 
@@ -3958,7 +3958,7 @@ mod tests {
         let bytes = unsafe { std::slice::from_raw_parts(ptr, out_len) };
 
         // Every data-bearing entry is stored, never compressed.
-        let parsed = omnizip_xar::reader::XarReader::from_bytes(bytes).unwrap();
+        let parsed = omnizip::xar::reader::XarReader::from_bytes(bytes).unwrap();
         let mut files = 0;
         for entry in &parsed.toc.entries {
             let Some(data) = entry.data.as_ref() else {
@@ -3967,7 +3967,7 @@ mod tests {
             files += 1;
             assert_eq!(
                 data.encoding,
-                omnizip_xar::ENCODING_NONE,
+                omnizip::xar::ENCODING_NONE,
                 "{} must be stored",
                 entry.name
             );
@@ -4009,7 +4009,7 @@ mod tests {
         let ptr = unsafe { ozip_xar_writer_finish(h, &mut out_len) };
         assert!(!ptr.is_null());
         let bytes = unsafe { std::slice::from_raw_parts(ptr, out_len) };
-        let parsed = omnizip_xar::reader::XarReader::from_bytes(bytes).unwrap();
+        let parsed = omnizip::xar::reader::XarReader::from_bytes(bytes).unwrap();
         let file = parsed
             .toc
             .entries
@@ -4017,7 +4017,7 @@ mod tests {
             .find(|e| e.name == "Payload")
             .unwrap();
         let data = file.data.as_ref().unwrap();
-        assert_eq!(data.encoding, omnizip_xar::ENCODING_GZIP);
+        assert_eq!(data.encoding, omnizip::xar::ENCODING_GZIP);
         assert!(data.length < data.size, "default path compresses");
         unsafe { ozip_free(ptr, out_len) };
     }
@@ -4224,11 +4224,11 @@ mod tests {
     #[test]
     fn lzma2_decode_reports_consumed_bytes() {
         let data = sample(5000);
-        let opts = omnizip_lzma::LzmaOptions {
+        let opts = omnizip::lzma::LzmaOptions {
             dict_size: 1 << 16,
             ..Default::default()
         };
-        let stream = omnizip_lzma::encode_lzma2_stream_with_options(&data, &opts).unwrap();
+        let stream = omnizip::lzma::encode_lzma2_stream_with_options(&data, &opts).unwrap();
         let mut with_trailing = stream.clone();
         with_trailing.extend_from_slice(b"TRAILING-PADDING-CHECK");
         let mut consumed = 0_usize;

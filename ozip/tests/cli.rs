@@ -192,11 +192,11 @@ fn extraction_rejects_traversal() {
     std::fs::create_dir_all(&dir).unwrap();
 
     // Hand-craft a tar with a ../-escaping member.
-    let mut tar = omnizip_tar::TarWriter::new();
-    let options = omnizip_archive_core::WriteOptions::deterministic();
-    let mut entry = omnizip_archive_core::NewEntry::file("x", &options);
+    let mut tar = omnizip::tar::TarWriter::new();
+    let options = omnizip::archive_core::WriteOptions::deterministic();
+    let mut entry = omnizip::archive_core::NewEntry::file("x", &options);
     entry.name = "../escape.txt".into();
-    use omnizip_archive_core::ArchiveWriter as _;
+    use omnizip::archive_core::ArchiveWriter as _;
     tar.add_file(&entry, b"stolen", &options).unwrap();
     let bytes = tar.finish_bytes().unwrap();
     let evil = dir.join("evil.tar");
@@ -554,11 +554,11 @@ fn threads_flag_is_byte_identical() {
 fn gzip_fname_is_the_entry_name_when_present() {
     // A .gz whose FNAME differs from the archive's own file name.
     let mut member = Vec::new();
-    let opts = omnizip_archive_core::formats::gzip::GzipOptions {
+    let opts = omnizip::archive_core::formats::gzip::GzipOptions {
         original_name: Some("ORIGINAL-NAME.txt".into()),
         ..Default::default()
     };
-    let gz = omnizip_archive_core::formats::gzip::compress(b"content\n", &opts).unwrap();
+    let gz = omnizip::archive_core::formats::gzip::compress(b"content\n", &opts).unwrap();
     member.extend_from_slice(&gz);
 
     let dir = std::env::temp_dir().join(format!("ozip-fname-{}", std::process::id()));
@@ -573,7 +573,8 @@ fn gzip_fname_is_the_entry_name_when_present() {
     assert!(out.contains("ORIGINAL-NAME.txt"), "t listed {out:?}");
 
     // Without FNAME the stripped filename wins.
-    let plain = omnizip_archive_core::formats::gzip::compress(b"x\n", &Default::default()).unwrap();
+    let plain =
+        omnizip::archive_core::formats::gzip::compress(b"x\n", &Default::default()).unwrap();
     let arc2 = dir.join("plain.txt.gz");
     std::fs::write(&arc2, &plain).unwrap();
     let (ok, out, err) = run(&[os("t"), arc2.as_os_str()]);

@@ -10,14 +10,14 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use omnizip_codecs::{Codec, CompressionLevel};
-use omnizip_deflate::DeflateCodec;
-use omnizip_flac::encoder::encode_stream as flac_encode_stream;
-use omnizip_flac::pcm_header::{Endianness, PcmParams};
-use omnizip_lz4::{Lz4FastCodec, Lz4HcCodec};
-use omnizip_lzma::LzmaCodec;
-use omnizip_zpaq::ZpaqCodec;
-use omnizip_zstd::ZstdCodec;
+use omnizip::codecs::{Codec, CompressionLevel};
+use omnizip::deflate::DeflateCodec;
+use omnizip::flac::encoder::encode_stream as flac_encode_stream;
+use omnizip::flac::pcm_header::{Endianness, PcmParams};
+use omnizip::lz4::{Lz4FastCodec, Lz4HcCodec};
+use omnizip::lzma::LzmaCodec;
+use omnizip::zpaq::ZpaqCodec;
+use omnizip::zstd::ZstdCodec;
 
 fn main() {
     // 64 KiB — small enough to keep a single LZMA2 chunk's compressed

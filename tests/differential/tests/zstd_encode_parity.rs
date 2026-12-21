@@ -6,7 +6,7 @@
 use std::process::Command;
 use tempfile::tempdir;
 
-use omnizip_zstd::{compress, ZstdError, ZstdLevel};
+use omnizip::zstd::{compress, ZstdError, ZstdLevel};
 
 fn zstd_decode_oracle(compressed: &[u8]) -> Result<Vec<u8>, String> {
     let dir = tempdir().map_err(|e| format!("tempdir: {e}"))?;

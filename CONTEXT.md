@@ -12,9 +12,10 @@ Codified decisions that constrain these concepts live in
 ## The two product layers
 
 **Codec** — a compression algorithm that maps `plaintext -> compressed`
-and back. One crate per algorithm family (ADR-0002), implemented in
-pure safe Rust (ADR-0001), reached only through the `Codec` trait and
-`CodecRegistry` (ADR-0003). Wire-format output must interop with the
+and back. One module per algorithm family inside the single `omnizip`
+crate (ADR-0011, superseding ADR-0002), implemented in pure safe Rust
+(ADR-0001), reached only through the `Codec` trait and `CodecRegistry`
+(ADR-0003). Wire-format output must interop with the
 reference tool (e.g. `bzip2 -d`, `lz4 -d`, `xz -d`).
 
 **Container** — an archive format (zip, 7z, tar, …) that *packages*
@@ -28,18 +29,18 @@ Single-member file wrappers (`gzip`, `bzip2_file`, `lzip`,
 
 ## Codec families and their wire formats
 
-| Family | Crate | Wire format |
+| Family | Module | Wire format |
 |---|---|---|
-| Deflate | `omnizip-deflate`, `omnizip-deflate64`, `omnizip-libdeflate` | RFC 1951 stream; 64 KB window for deflate64 |
-| Brotli | `omnizip-brotli` | RFC 7932 stream (from-spec encoder, ADR-0007) |
-| BZip2 | `omnizip-bzip2` | `.bz2` (`BZh`): RLE1 → BWT → MTF → RLE2 → Huffman |
-| LZMA | `omnizip-lzma` | LZMA1 / LZMA2 in `.xz`, `.lzma`, `.lz` |
-| Zstandard | `omnizip-zstd` | Zstandard frame (block + FSE/Huffman) |
-| LZ4 | `omnizip-lz4` | LZ4 block format + frame format (`lz4 -d` compatible) |
-| Snappy | `omnizip-snappy` | Snappy raw + framed |
-| PPMd | `omnizip-ppmd` | PPMd variant H/I |
-| Filters | `omnizip-filters` | BCJ x86, delta (pre/post transforms, not codecs) |
-| Research codecs | `omnizip-flac`, `omnizip-fsst`, `omnizip-blosc`, `omnizip-glza`, `omnizip-ricepp`, `omnizip-zpaq` | not in the Ruby omnizip; Rust-original |
+| Deflate | `omnizip::deflate`, `omnizip::deflate64`, `omnizip::libdeflate` | RFC 1951 stream; 64 KB window for deflate64 |
+| Brotli | `omnizip::brotli` | RFC 7932 stream (from-spec encoder, ADR-0007) |
+| BZip2 | `omnizip::bzip2` | `.bz2` (`BZh`): RLE1 → BWT → MTF → RLE2 → Huffman |
+| LZMA | `omnizip::lzma` | LZMA1 / LZMA2 in `.xz`, `.lzma`, `.lz` |
+| Zstandard | `omnizip::zstd` | Zstandard frame (block + FSE/Huffman) |
+| LZ4 | `omnizip::lz4` | LZ4 block format + frame format (`lz4 -d` compatible) |
+| Snappy | `omnizip::snappy` | Snappy raw + framed |
+| PPMd | `omnizip::ppmd` | PPMd variant H/I |
+| Filters | `omnizip::filters` | BCJ x86, delta (pre/post transforms, not codecs) |
+| Research codecs | `omnizip::flac`, `omnizip::fsst`, `omnizip::blosc`, `omnizip::glza`, `omnizip::ricepp`, `omnizip::zpaq` | not in the Ruby omnizip; Rust-original |
 
 ## Core domain concepts
 
@@ -68,12 +69,12 @@ lazy). `capabilities()` and `default_{fast,balanced,max_ratio}_level`
 define each codec's tiers.
 
 **Match finder / hasher** — the engine locating backward references.
-`HashChainMatchFinder` is shared in `omnizip-codecs` (ADR-0008);
+`HashChainMatchFinder` is shared in `omnizip::codecs` (ADR-0008);
 codecs with reference-shaped loops keep private ones (lz4 hash5
 table, brotli *banks*) when sharing would perturb parity.
 
 **Bank** — Brotli's match-finder storage: `BankMatchFinder` in
-`omnizip-codecs`, mirroring C brotli's H5/H6 hash banks — candidate
+`omnizip::codecs`, mirroring C brotli's H5/H6 hash banks — candidate
 matches binned by length class into fixed-slot banks, newest-first.
 The greedy tier (q4–9) runs a single shared bank; higher tiers split
 banks per metablock. See ADR-0007.

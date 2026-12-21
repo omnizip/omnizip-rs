@@ -4,8 +4,8 @@
 //! cross-tool oracle tier verifies the same archives extract
 //! byte-exactly with the system tools where installed.
 
-use omnizip_archive_core::write_options::WriteOptions;
-use omnizip_archive_core::{ArchiveReader, ArchiveWriter, NewEntry};
+use omnizip::archive_core::write_options::WriteOptions;
+use omnizip::archive_core::{ArchiveReader, ArchiveWriter, NewEntry};
 use std::path::PathBuf;
 
 fn opts() -> WriteOptions {
@@ -73,7 +73,7 @@ fn expected_manifest() -> String {
 #[test]
 fn tar_manifest_round_trip() {
     let o = opts();
-    let mut w = omnizip_tar::TarWriter::new();
+    let mut w = omnizip::tar::TarWriter::new();
     for name in ["docs", "docs/deep"] {
         w.add_directory(&NewEntry::directory(name, &o), &o).unwrap();
     }
@@ -82,14 +82,14 @@ fn tar_manifest_round_trip() {
             .unwrap();
     }
     let bytes = w.finish_bytes().unwrap();
-    let mut r = omnizip_tar::TarReader::from_bytes(&bytes).unwrap();
+    let mut r = omnizip::tar::TarReader::from_bytes(&bytes).unwrap();
     assert_eq!(collect_manifest(&mut r), expected_manifest());
 }
 
 #[test]
 fn zip_manifest_round_trip() {
     let o = opts();
-    let mut w = omnizip_zip::ZipWriter::new();
+    let mut w = omnizip::zip::ZipWriter::new();
     for name in ["docs", "docs/deep"] {
         w.add_directory(&NewEntry::directory(name, &o), &o).unwrap();
     }
@@ -98,7 +98,7 @@ fn zip_manifest_round_trip() {
             .unwrap();
     }
     let bytes = w.finish_bytes().unwrap();
-    let mut r = omnizip_zip::ZipReader::from_bytes(&bytes).unwrap();
+    let mut r = omnizip::zip::ZipReader::from_bytes(&bytes).unwrap();
     // Zip lists dirs with trailing slash and arrives name-sorted;
     // compare the file subset.
     let got = collect_manifest(&mut r);
@@ -111,15 +111,15 @@ fn zip_manifest_round_trip() {
 #[test]
 fn sevenzip_manifest_round_trip() {
     let o = opts();
-    let mut w = omnizip_sevenzip::writer::SevenZipWriter::new(
-        omnizip_sevenzip::writer::SevenZipMethod::Bzip2,
+    let mut w = omnizip::sevenzip::writer::SevenZipWriter::new(
+        omnizip::sevenzip::writer::SevenZipMethod::Bzip2,
     );
     for (name, data) in tree() {
         w.add_file(&NewEntry::file(name.clone(), &o), &data, &o)
             .unwrap();
     }
     let bytes = w.finish_bytes(&o).unwrap();
-    let mut r = omnizip_sevenzip::reader::SevenZipReader::from_bytes(&bytes).unwrap();
+    let mut r = omnizip::sevenzip::reader::SevenZipReader::from_bytes(&bytes).unwrap();
     // 7z listing order is files-info order; directories are not
     // synthesized as entries.
     let mut rows = Vec::new();
@@ -139,13 +139,13 @@ fn sevenzip_manifest_round_trip() {
 fn cpio_xar_rpm_rar5_manifest_round_trips() {
     let o = opts();
 
-    let mut w = omnizip_cpio::CpioWriter::new();
+    let mut w = omnizip::cpio::CpioWriter::new();
     for (name, data) in tree() {
         w.add_file(&NewEntry::file(name.clone(), &o), &data, &o)
             .unwrap();
     }
     let bytes = w.finish_bytes().unwrap();
-    let mut r = omnizip_cpio::CpioReader::from_bytes(&bytes).unwrap();
+    let mut r = omnizip::cpio::CpioReader::from_bytes(&bytes).unwrap();
     let mut rows = Vec::new();
     let entries = r.entries().unwrap();
     for (i, e) in entries.iter().enumerate() {
@@ -157,13 +157,13 @@ fn cpio_xar_rpm_rar5_manifest_round_trips() {
         assert!(got.contains(&format!("{name} {} {}", data.len(), sha1_hex(&data))));
     }
 
-    let mut w = omnizip_xar::writer::XarWriter::new();
+    let mut w = omnizip::xar::writer::XarWriter::new();
     for (name, data) in tree() {
         w.add_file(&NewEntry::file(name.clone(), &o), &data, &o)
             .unwrap();
     }
     let bytes = w.finish_bytes(&o).unwrap();
-    let mut r = omnizip_xar::reader::XarReader::from_bytes(&bytes).unwrap();
+    let mut r = omnizip::xar::reader::XarReader::from_bytes(&bytes).unwrap();
     let mut rows = Vec::new();
     let entries = r.entries().unwrap();
     for (i, e) in entries.iter().enumerate() {
@@ -175,13 +175,13 @@ fn cpio_xar_rpm_rar5_manifest_round_trips() {
         assert!(got.contains(&format!("{name} {} {}", data.len(), sha1_hex(&data))));
     }
 
-    let mut w = omnizip_rpm::writer::RpmWriter::new("diff", "1.0", "1");
+    let mut w = omnizip::rpm::writer::RpmWriter::new("diff", "1.0", "1");
     for (name, data) in tree() {
         w.add_file(&NewEntry::file(name.clone(), &o), &data, &o)
             .unwrap();
     }
     let bytes = w.finish_bytes(&o).unwrap();
-    let mut r = omnizip_rpm::reader::RpmReader::from_bytes(&bytes).unwrap();
+    let mut r = omnizip::rpm::reader::RpmReader::from_bytes(&bytes).unwrap();
     let mut rows = Vec::new();
     let entries = r.entries().unwrap();
     for (i, e) in entries.iter().enumerate() {
@@ -193,13 +193,13 @@ fn cpio_xar_rpm_rar5_manifest_round_trips() {
         assert!(got.contains(&format!("{name} {} {}", data.len(), sha1_hex(&data))));
     }
 
-    let mut w = omnizip_rar::rar5::Rar5Writer::new();
+    let mut w = omnizip::rar::rar5::Rar5Writer::new();
     for (name, data) in tree() {
         w.add_file(&NewEntry::file(name.clone(), &o), &data, &o)
             .unwrap();
     }
     let bytes = w.finish_bytes(&o).unwrap();
-    let mut r = omnizip_rar::rar5::Rar5Reader::from_bytes(&bytes).unwrap();
+    let mut r = omnizip::rar::rar5::Rar5Reader::from_bytes(&bytes).unwrap();
     let mut rows = Vec::new();
     let entries = r.entries().unwrap();
     for (i, e) in entries.iter().enumerate() {
@@ -240,7 +240,7 @@ fn oracle_tools_extract_byte_exactly() {
     };
 
     // tar
-    let mut w = omnizip_tar::TarWriter::new();
+    let mut w = omnizip::tar::TarWriter::new();
     for (name, data) in tree() {
         w.add_file(&NewEntry::file(name.clone(), &o), &data, &o)
             .unwrap();
@@ -258,7 +258,7 @@ fn oracle_tools_extract_byte_exactly() {
     }
 
     // zip
-    let mut w = omnizip_zip::ZipWriter::new();
+    let mut w = omnizip::zip::ZipWriter::new();
     for (name, data) in tree() {
         w.add_file(&NewEntry::file(name.clone(), &o), &data, &o)
             .unwrap();

@@ -40,22 +40,22 @@ const REGENERATE: bool = false;
 
 #[test]
 fn encoder_outputs_match_recording() {
-    use omnizip_codecs::{Codec, CompressionLevel};
+    use omnizip::codecs::{Codec, CompressionLevel};
 
     let codecs: Vec<(&str, Box<dyn Codec>)> = vec![
-        ("lzma", Box::new(omnizip_lzma::LzmaCodec::new())),
-        ("zstd", Box::new(omnizip_zstd::ZstdCodec::new())),
-        ("flac", Box::new(omnizip_flac::FlacCodec::new())),
-        ("bzip2", Box::new(omnizip_bzip2::Bzip2Codec::new())),
-        ("deflate", Box::new(omnizip_deflate::DeflateCodec::new())),
+        ("lzma", Box::new(omnizip::lzma::LzmaCodec::new())),
+        ("zstd", Box::new(omnizip::zstd::ZstdCodec::new())),
+        ("flac", Box::new(omnizip::flac::FlacCodec::new())),
+        ("bzip2", Box::new(omnizip::bzip2::Bzip2Codec::new())),
+        ("deflate", Box::new(omnizip::deflate::DeflateCodec::new())),
         (
             "libdeflate",
-            Box::new(omnizip_libdeflate::LibdeflateCodec::new()),
+            Box::new(omnizip::libdeflate::LibdeflateCodec::new()),
         ),
-        ("ppmd", Box::new(omnizip_ppmd::Ppmd7Codec::new())),
-        ("lz4", Box::new(omnizip_lz4::Lz4FastCodec)),
-        ("snappy", Box::new(omnizip_snappy::SnappyCodec)),
-        ("ricepp", Box::new(omnizip_ricepp::RiceppCodec::new())),
+        ("ppmd", Box::new(omnizip::ppmd::Ppmd7Codec::new())),
+        ("lz4", Box::new(omnizip::lz4::Lz4FastCodec)),
+        ("snappy", Box::new(omnizip::snappy::SnappyCodec)),
+        ("ricepp", Box::new(omnizip::ricepp::RiceppCodec::new())),
     ];
 
     // Compute hashes for this run.

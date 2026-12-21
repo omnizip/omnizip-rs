@@ -3,7 +3,7 @@
 # release-plz's publish order only follows REGULAR dependencies; cargo
 # publish still verifies dev-dependencies against the registry, so a
 # crate with a dev-dep on a not-yet-published workspace member fails
-# its packaging step (omnizip-filters dev-depends on omnizip-lz4).
+# its packaging step.
 # Publishing the dev-dep target first via this workflow, then re-run
 # the Release workflow, completes the wave idempotently.
 #

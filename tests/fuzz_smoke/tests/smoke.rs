@@ -11,7 +11,7 @@
 //! (cargo-fuzz/libFuzzer, nightly CI): the smoke gate catches the
 //! panic class on every PR; the libFuzzer targets add depth.
 
-use omnizip_codecs::{Codec, CompressionLevel};
+use omnizip::codecs::{Codec, CompressionLevel};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// Deterministic PCG-style generator — no external deps, identical
@@ -108,7 +108,7 @@ fn mutate(data: &mut Vec<u8>, rng: &mut Rng) {
 fn run_batch(
     codec_name: &str,
     valid: &[u8],
-    decode: impl Fn(&[u8]) -> Result<Vec<u8>, omnizip_codecs::OmnizipError>,
+    decode: impl Fn(&[u8]) -> Result<Vec<u8>, omnizip::codecs::OmnizipError>,
     seed_base: u64,
     cases: usize,
 ) -> Vec<String> {
@@ -128,7 +128,7 @@ fn run_batch(
 
 fn random_batch(
     codec_name: &str,
-    decode: impl Fn(&[u8]) -> Result<Vec<u8>, omnizip_codecs::OmnizipError>,
+    decode: impl Fn(&[u8]) -> Result<Vec<u8>, omnizip::codecs::OmnizipError>,
     seed_base: u64,
 ) -> Vec<String> {
     let mut failures = Vec::new();
@@ -177,33 +177,43 @@ fn no_decoder_panics_on_malformed_input() {
     let mut all = Vec::new();
     all.extend(gate(
         "brotli",
-        &omnizip_brotli::BrotliCodec::new(),
+        &omnizip::brotli::BrotliCodec::new(),
         &[1, 5],
         16,
     ));
-    all.extend(gate("zstd", &omnizip_zstd::ZstdCodec::new(), &[1, 6], 16));
-    all.extend(gate("xz", &omnizip_lzma::LzmaCodec::new(), &[1], 16));
-    all.extend(gate("deflate", &omnizip_deflate::DeflateCodec, &[1, 6], 24));
-    all.extend(gate("bzip2", &omnizip_bzip2::Bzip2Codec, &[1, 9], 16));
-    all.extend(gate("lz4", &omnizip_lz4::Lz4FastCodec, &[1, 9], 16));
-    all.extend(gate("snappy", &omnizip_snappy::SnappyCodec, &[1], 24));
+    all.extend(gate("zstd", &omnizip::zstd::ZstdCodec::new(), &[1, 6], 16));
+    all.extend(gate("xz", &omnizip::lzma::LzmaCodec::new(), &[1], 16));
+    all.extend(gate(
+        "deflate",
+        &omnizip::deflate::DeflateCodec,
+        &[1, 6],
+        24,
+    ));
+    all.extend(gate("bzip2", &omnizip::bzip2::Bzip2Codec, &[1, 9], 16));
+    all.extend(gate("lz4", &omnizip::lz4::Lz4FastCodec, &[1, 9], 16));
+    all.extend(gate("snappy", &omnizip::snappy::SnappyCodec, &[1], 24));
     // Container-reachable and remaining decoders (task 22). The
     // statistical/slow codecs (zpaq, glza, ppmd) get fewer cases —
     // their encoders dominate the gate's runtime.
-    all.extend(gate("ppmd7", &omnizip_ppmd::Ppmd7Codec, &[1], 8));
-    all.extend(gate("ppmd8", &omnizip_ppmd::Ppmd8Codec, &[1], 8));
+    all.extend(gate("ppmd7", &omnizip::ppmd::Ppmd7Codec, &[1], 8));
+    all.extend(gate("ppmd8", &omnizip::ppmd::Ppmd8Codec, &[1], 8));
     all.extend(gate(
         "deflate64",
-        &omnizip_deflate64::Deflate64Codec,
+        &omnizip::deflate64::Deflate64Codec,
         &[1, 6],
         16,
     ));
-    all.extend(gate("flac", &omnizip_flac::FlacCodec, &[1], 8));
-    all.extend(gate("fsst", &omnizip_fsst::FsstCodec, &[1], 16));
-    all.extend(gate("glza", &omnizip_glza::GlzaCodec, &[1], 8));
-    all.extend(gate("zpaq", &omnizip_zpaq::ZpaqCodec, &[1], 4));
-    all.extend(gate("ricepp", &omnizip_ricepp::RiceppCodec::new(), &[1], 8));
-    all.extend(gate("blosc", &omnizip_blosc::BloscCodec, &[1], 16));
+    all.extend(gate("flac", &omnizip::flac::FlacCodec, &[1], 8));
+    all.extend(gate("fsst", &omnizip::fsst::FsstCodec, &[1], 16));
+    all.extend(gate("glza", &omnizip::glza::GlzaCodec, &[1], 8));
+    all.extend(gate("zpaq", &omnizip::zpaq::ZpaqCodec, &[1], 4));
+    all.extend(gate(
+        "ricepp",
+        &omnizip::ricepp::RiceppCodec::new(),
+        &[1],
+        8,
+    ));
+    all.extend(gate("blosc", &omnizip::blosc::BloscCodec, &[1], 16));
     assert!(
         all.is_empty(),
         "decoders panicked on {} malformed inputs:\n{}",

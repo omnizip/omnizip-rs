@@ -20,25 +20,6 @@ categories = ["compression", "external-ffi-bindings"]
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-omnizip-codecs.workspace = true
-omnizip-zstd.workspace = true
-omnizip-bzip2.workspace = true
-omnizip-libdeflate.workspace = true
-omnizip-archive-core.workspace = true
-omnizip-zip.workspace = true
-omnizip-deflate64.workspace = true
-omnizip-lzma.workspace = true
-omnizip-ppmd.workspace = true
-omnizip-tar.workspace = true
-omnizip-cpio.workspace = true
-omnizip-sevenzip.workspace = true
-omnizip-rar.workspace = true
-omnizip-par2.workspace = true
-omnizip-iso.workspace = true
-omnizip-rpm.workspace = true
-omnizip-xar.workspace = true
-omnizip-ole.workspace = true
-omnizip-filters.workspace = true
-omnizip-checksum.workspace = true
+omnizip = { path = "../omnizip", version = "0.21.136" }
 
 [dev-dependencies]

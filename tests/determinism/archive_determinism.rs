@@ -4,8 +4,8 @@
 //! covers the ctime-variation rule: touching files between writes
 //! must not change a single byte.
 
-use omnizip_archive_core::write_options::WriteOptions;
-use omnizip_archive_core::{ArchiveWriter, NewEntry};
+use omnizip::archive_core::write_options::WriteOptions;
+use omnizip::archive_core::{ArchiveWriter, NewEntry};
 
 fn opts() -> WriteOptions {
     WriteOptions::deterministic().with_mtime(1_700_000_000)
@@ -31,7 +31,7 @@ fn canonicalizing_writers_ignore_insertion_order() {
     let fs = files();
 
     let build_xar = |order: &[usize]| {
-        let mut w = omnizip_xar::writer::XarWriter::new();
+        let mut w = omnizip::xar::writer::XarWriter::new();
         for &i in order {
             let (name, data) = &fs[i];
             w.add_file(&NewEntry::file(name.clone(), &o), data, &o)
@@ -42,7 +42,7 @@ fn canonicalizing_writers_ignore_insertion_order() {
     assert_eq!(build_xar(&[0, 1, 2, 3]), build_xar(&[3, 2, 1, 0]));
 
     let build_ole = |order: &[usize]| {
-        let mut w = omnizip_ole::writer::OleWriter::new();
+        let mut w = omnizip::ole::writer::OleWriter::new();
         for &i in order {
             let (name, data) = &fs[i];
             w.add_file(&NewEntry::file(name.clone(), &o), data, &o)
@@ -72,7 +72,7 @@ fn double_create_is_byte_identical_all_writers() {
     let fs = files();
 
     let build_tar = || {
-        let mut w = omnizip_tar::TarWriter::new();
+        let mut w = omnizip::tar::TarWriter::new();
         for (name, data) in &fs {
             w.add_file(&NewEntry::file(name.clone(), &o), data, &o)
                 .unwrap();
@@ -82,7 +82,7 @@ fn double_create_is_byte_identical_all_writers() {
     assert_eq!(build_tar(), build_tar());
 
     let build_zip = || {
-        let mut w = omnizip_zip::ZipWriter::new();
+        let mut w = omnizip::zip::ZipWriter::new();
         for (name, data) in &fs {
             w.add_file(&NewEntry::file(name.clone(), &o), data, &o)
                 .unwrap();
@@ -92,8 +92,8 @@ fn double_create_is_byte_identical_all_writers() {
     assert_eq!(build_zip(), build_zip());
 
     let build_7z = || {
-        let mut w = omnizip_sevenzip::writer::SevenZipWriter::new(
-            omnizip_sevenzip::writer::SevenZipMethod::Deflate,
+        let mut w = omnizip::sevenzip::writer::SevenZipWriter::new(
+            omnizip::sevenzip::writer::SevenZipMethod::Deflate,
         );
         for (name, data) in &fs {
             w.add_file(&NewEntry::file(name.clone(), &o), data, &o)
@@ -104,8 +104,8 @@ fn double_create_is_byte_identical_all_writers() {
     assert_eq!(build_7z(), build_7z());
 
     let build_7z_solid_enc = || {
-        let mut w = omnizip_sevenzip::writer::SevenZipWriter::new(
-            omnizip_sevenzip::writer::SevenZipMethod::Lzma2,
+        let mut w = omnizip::sevenzip::writer::SevenZipWriter::new(
+            omnizip::sevenzip::writer::SevenZipMethod::Lzma2,
         )
         .with_solid(true)
         .with_password("det");
@@ -118,7 +118,7 @@ fn double_create_is_byte_identical_all_writers() {
     assert_eq!(build_7z_solid_enc(), build_7z_solid_enc());
 
     let build_iso = || {
-        let mut w = omnizip_iso::writer::IsoWriter::new("DET");
+        let mut w = omnizip::iso::writer::IsoWriter::new("DET");
         for (name, data) in &fs {
             w.add_file(&NewEntry::file(name.clone(), &o), data, &o)
                 .unwrap();
@@ -128,7 +128,7 @@ fn double_create_is_byte_identical_all_writers() {
     assert_eq!(build_iso(), build_iso());
 
     let build_xar = || {
-        let mut w = omnizip_xar::writer::XarWriter::new();
+        let mut w = omnizip::xar::writer::XarWriter::new();
         for (name, data) in &fs {
             w.add_file(&NewEntry::file(name.clone(), &o), data, &o)
                 .unwrap();
@@ -138,7 +138,7 @@ fn double_create_is_byte_identical_all_writers() {
     assert_eq!(build_xar(), build_xar());
 
     let build_rar5 = || {
-        let mut w = omnizip_rar::rar5::Rar5Writer::new();
+        let mut w = omnizip::rar::rar5::Rar5Writer::new();
         for (name, data) in &fs {
             w.add_file(&NewEntry::file(name.clone(), &o), data, &o)
                 .unwrap();

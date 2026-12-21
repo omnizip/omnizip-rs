@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use omnizip_zstd::{compress, ZstdLevel};
+use omnizip::zstd::{compress, ZstdLevel};
 use std::process::Command;
 
 fn zstd_oracle_available() -> bool {

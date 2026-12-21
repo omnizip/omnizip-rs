@@ -44,11 +44,10 @@ Three layers, each closing a distinct hole:
 1. Clones `limnifs/limnifs` at the commit pinned in
    [`limnifs-ref.txt`](limnifs-ref.txt) (same convention as the Ruby
    differential harness's `ruby-ref.txt`).
-2. Writes `[patch.crates-io]` entries into the clone's
-   `.cargo/config.toml` mapping every `omnizip-*` crate to this
-   workspace — the clone's own version pins are caret-style, so the
-   evergreen workspace satisfies them without editing downstream
-   files.
+2. Rewrites the disposable clone's manifests to depend on this
+   workspace's single `omnizip` crate (replacing the old `omnizip-*`
+   per-module dependencies) and maps its `omnizip_<module>::` imports
+   to `omnizip::<module>::`. Nothing is pushed back downstream.
 3. Runs `cargo test --release --workspace` in the clone.
 
 The GitHub job lives in
@@ -69,6 +68,6 @@ red canary.
 Codec-level fixtures for the known pathological classes live in the
 crates themselves (fast, always run):
 
-- `omnizip-brotli` — `match_len_cap_default_is_bounded`,
+- `omnizip::brotli` — `match_len_cap_default_is_bounded`,
   `repetitive_structured_text_q11_completes_and_round_trips` (the
   #388/#408 content class)

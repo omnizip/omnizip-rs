@@ -6,9 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Unified single-file compressor/decompressor CLI for the omnizip pure-Rust codecs (xz, zstd, gzip, bzip2, lzip, lzma-alone)"
-# The CLI is distributed from the repository, not crates.io: it
-# path-depends on the unpublished container crates (archive-core etc.),
-# which cannot appear in a published manifest.
+# The CLI is distributed from the repository, not crates.io.
 publish = false
 
 [[bin]]
@@ -16,22 +14,8 @@ name = "ozip"
 path = "src/main.rs"
 
 [dependencies]
-omnizip-par2.workspace = true
-omnizip-codecs.workspace = true
-omnizip-archive-core = { path = "../omnizip-archive-core" }
-omnizip-lzma = { path = "../omnizip-lzma" }
-omnizip-zstd = { path = "../omnizip-zstd" }
-omnizip-tar = { path = "../omnizip-tar" }
-omnizip-zip = { path = "../omnizip-zip" }
-omnizip-cpio = { path = "../omnizip-cpio" }
-omnizip-sevenzip = { path = "../omnizip-sevenzip" }
-omnizip-rpm = { path = "../omnizip-rpm" }
-omnizip-iso = { path = "../omnizip-iso" }
-omnizip-rar = { path = "../omnizip-rar" }
+omnizip = { path = "../omnizip", version = "0.21.136" }
 
 [lints]
 workspace = true
 
-[dev-dependencies]
-omnizip-archive-core = { path = "../omnizip-archive-core" }
-omnizip-tar = { path = "../omnizip-tar" }

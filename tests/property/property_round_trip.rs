@@ -14,7 +14,7 @@
 //! See TODO 250 for the full plan including `proptest` migration,
 //! cross-decoder fuzzing, and monotonic-ratio checks.
 
-use omnizip_codecs::{Codec, CompressionLevel};
+use omnizip::codecs::{Codec, CompressionLevel};
 
 /// Fixed-seed pseudo-random generator (deterministic).
 struct Rng {
@@ -151,7 +151,7 @@ fn check_codec<C: Codec>(codec: &C, name: &str, level: u8) {
 
 #[test]
 fn brotli_round_trip_and_determinism() {
-    let codec = omnizip_brotli::BrotliCodec::new();
+    let codec = omnizip::brotli::BrotliCodec::new();
     for &level in &[1u8, 5, 11] {
         check_codec(&codec, "brotli", level);
     }
@@ -159,7 +159,7 @@ fn brotli_round_trip_and_determinism() {
 
 #[test]
 fn zstd_round_trip_and_determinism() {
-    let codec = omnizip_zstd::ZstdCodec::new();
+    let codec = omnizip::zstd::ZstdCodec::new();
     for &level in &[1u8, 9, 19] {
         check_codec(&codec, "zstd", level);
     }
@@ -167,7 +167,7 @@ fn zstd_round_trip_and_determinism() {
 
 #[test]
 fn lzma_round_trip_and_determinism() {
-    let codec = omnizip_lzma::LzmaCodec::new();
+    let codec = omnizip::lzma::LzmaCodec::new();
     for &level in &[1u8, 5, 9] {
         check_codec(&codec, "lzma", level);
     }
@@ -175,12 +175,12 @@ fn lzma_round_trip_and_determinism() {
 
 #[test]
 fn lz4_round_trip_and_determinism() {
-    let codec = omnizip_lz4::Lz4FastCodec;
+    let codec = omnizip::lz4::Lz4FastCodec;
     check_codec(&codec, "lz4", 1);
 }
 
 #[test]
 fn deflate_round_trip_and_determinism() {
-    let codec = omnizip_deflate::DeflateCodec::new();
+    let codec = omnizip::deflate::DeflateCodec::new();
     check_codec(&codec, "deflate", 6);
 }

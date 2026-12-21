@@ -9,7 +9,7 @@
 //!
 //! See ADR-0004 for the determinism requirement.
 
-use omnizip_codecs::{Codec, CompressionLevel};
+use omnizip::codecs::{Codec, CompressionLevel};
 
 fn text_input() -> Vec<u8> {
     b"the quick brown fox jumps over the lazy dog. ".repeat(100)
@@ -33,7 +33,7 @@ fn binary_input() -> Vec<u8> {
 
 #[test]
 fn brotli_deterministic_across_runs() {
-    let codec = omnizip_brotli::BrotliCodec::new();
+    let codec = omnizip::brotli::BrotliCodec::new();
     let level = CompressionLevel::new(5);
     for input in [text_input(), csv_input(), binary_input()] {
         let mut outputs = Vec::new();
@@ -48,7 +48,7 @@ fn brotli_deterministic_across_runs() {
 
 #[test]
 fn zstd_deterministic_across_runs() {
-    let codec = omnizip_zstd::ZstdCodec::new();
+    let codec = omnizip::zstd::ZstdCodec::new();
     let level = CompressionLevel::new(9);
     for input in [text_input(), csv_input(), binary_input()] {
         let mut outputs = Vec::new();
@@ -63,7 +63,7 @@ fn zstd_deterministic_across_runs() {
 
 #[test]
 fn lzma_deterministic_across_runs() {
-    let codec = omnizip_lzma::LzmaCodec::new();
+    let codec = omnizip::lzma::LzmaCodec::new();
     let level = CompressionLevel::new(5);
     for input in [text_input(), csv_input(), binary_input()] {
         let mut outputs = Vec::new();

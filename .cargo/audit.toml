@@ -1,7 +1,7 @@
 # cargo-audit configuration
 #
 # RUSTSEC-2024-0449: unsafe-libyaml (via serde_yaml) is unmaintained.
-# serde_yaml is a test-only dev-dependency of the cabriolet / excavate-rs
-# conformance tests (testsuite YAML parsing); no runtime code path.
+# serde_yaml is a test-only dev-dependency of the omnizip conformance
+# tests (testsuite YAML parsing); no runtime code path.
 [advisories]
 ignore = ["RUSTSEC-2024-0449"]

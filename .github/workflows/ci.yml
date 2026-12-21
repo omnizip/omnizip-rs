@@ -172,7 +172,7 @@ jobs:
           cache-on-failure: true
 
       - name: Publish check
-        run: cargo publish --dry-run -p omnizip-codecs
+        run: cargo publish --dry-run -p omnizip
 
   # ============================================================================
   # Rust Tests (Multi-platform)
@@ -205,27 +205,41 @@ jobs:
           ]
         group:
           - name: codecs-parity-a
-            crates: omnizip-codecs omnizip-brotli
+            unit: "--lib -- codecs:: brotli:: facade_roundtrip_zstd"
           - name: codecs-parity-b
-            crates: omnizip-zstd omnizip-lzma
+            unit: "--lib -- zstd:: lzma::"
           - name: codecs-parity-c
-            crates: omnizip-flac omnizip-libdeflate omnizip-deflate omnizip-deflate64
+            unit: "--lib -- flac:: libdeflate:: deflate:: deflate64::"
           - name: codecs-rest
-            crates: >-
-              omnizip-bzip2 omnizip-lz4 omnizip-snappy omnizip-ppmd omnizip-glza
-              omnizip-zpaq omnizip-fsst omnizip-ricepp omnizip-blosc
-              omnizip-checksum omnizip-ffi omnizip-filters omnizip-crypto
+            unit: "--lib -- bzip2:: lz4:: snappy:: ppmd:: glza:: zpaq:: fsst:: ricepp:: blosc:: checksum:: filters:: crypto::"
           - name: containers-a
-            crates: omnizip-archive-core omnizip-tar omnizip-zip omnizip-cpio omnizip-sevenzip omnizip-rpm
+            unit: "--lib -- archive_core:: tar:: zip:: cpio:: sevenzip:: rpm::"
           - name: containers-b
-            crates: omnizip-iso omnizip-xar omnizip-ole omnizip-par2 omnizip-rar
+            unit: "--lib -- iso:: xar:: ole:: par2:: rar::"
           - name: formats
-            crates: cabriolet excavate-rs
+            unit: "--lib -- microsoft:: nested::"
+          - name: integration-formats
+            tests: >-
+              microsoft_cab_lzx microsoft_cab_mszip microsoft_cab_quantum
+              microsoft_cab_stored microsoft_cab_writer microsoft_chm
+              microsoft_chm_writer microsoft_fuzz_smoke microsoft_hlp
+              microsoft_hlp_writer microsoft_installshield microsoft_lit
+              microsoft_lit_writer microsoft_lzx_compress microsoft_mszip_compress
+              microsoft_quantum_compress microsoft_salvage microsoft_search
+              microsoft_small_formats microsoft_testsuite microsoft_tools
+              nested_archive nested_recursive nested_testsuite
+              bzip2_round_trip codecs_tree_mf zstd_seq_exec_match_copy
+              zstd_seq_split_env zstd_warm zstd_z315_regression
+          - name: integration-containers
+            tests: >-
+              ole_msi_extract par2_par2cmdline_interop rar_corpus rar_interop
+              sevenzip_corpus sevenzip_oracle zip_method_interop zip_zip64
+              zip_zipcrypto_interop
           - name: harness
             crates: >-
-              ozip omnizip-bench omnizip-differential omnizip-determinism
-              omnizip-property omnizip-conformance omnizip-security-tests
-              omnizip-benchmarks fuzz-smoke
+              ozip omnizip-ffi omnizip-bench omnizip-differential
+              omnizip-determinism omnizip-property omnizip-conformance
+              omnizip-security-tests omnizip-benchmarks fuzz-smoke
     steps:
       - uses: actions/checkout@v7
 
@@ -259,16 +273,29 @@ jobs:
       - name: Run tests
         shell: bash
         env:
-          CABRIOLET_TESTSUITE_DIR: ${{ github.workspace }}/../cabriolet-testsuite
-          EXCAVATE_TESTSUITE_DIR: ${{ github.workspace }}/../excavate-testsuite
+          MICROSOFT_TESTSUITE_DIR: ${{ github.workspace }}/../microsoft-testsuite
+          NESTED_TESTSUITE_DIR: ${{ github.workspace }}/../nested-testsuite
         run: |
           # Corpus fixtures for container-format conformance tests; the
           # tests skip when the clone fails, so a corpus outage must not
-          # block codec CI.
-          git -c core.autocrlf=false clone --depth 1 https://github.com/omnizip/excavate-testsuite ../excavate-testsuite \
+          # block codec CI. The upstream fixture repos are still named
+          # cabriolet-testsuite / excavate-testsuite.
+          git -c core.autocrlf=false clone --depth 1 https://github.com/omnizip/excavate-testsuite ../nested-testsuite \
             || echo "corpus clone failed; corpus tests will skip"
-          git -c core.autocrlf=false clone --depth 1 https://github.com/omnizip/cabriolet-testsuite ../cabriolet-testsuite \
+          git -c core.autocrlf=false clone --depth 1 https://github.com/omnizip/cabriolet-testsuite ../microsoft-testsuite \
             || echo "corpus clone failed; corpus tests will skip"
+          if [ -n "${{ matrix.group.unit }}" ]; then
+            echo "::group::cargo test -p omnizip ${{ matrix.group.unit }}"
+            cargo test -p omnizip ${{ matrix.group.unit }} --verbose
+            echo "::endgroup::"
+          fi
+          if [ -n "${{ matrix.group.tests }}" ]; then
+            for t in ${{ matrix.group.tests }}; do
+              echo "::group::cargo test -p omnizip --test $t"
+              cargo test -p omnizip --test "$t" --verbose
+              echo "::endgroup::"
+            done
+          fi
           for crate in ${{ matrix.group.crates }}; do
             echo "::group::cargo test -p $crate"
             cargo test -p "$crate" --verbose
@@ -323,11 +350,11 @@ jobs:
   # downstream MSRV-CI failure. Issue #715: an x86_64-only leg is blind
   # to target-gated deps — aes 0.9's aarch64-gated cpubits
   # (edition2024) shipped silently and broke every 1.75 consumer on
-  # aarch64 hosts. The codec + crypto + AES-container set is now
-  # checked at the declared floor on BOTH the host target and
-  # aarch64-unknown-linux-gnu (cross-resolve catches cfg-gated
-  # edition2024 edges). The bench/harness crates remain out of scope:
-  # their closures (ureq→idna_adapter, clap_lex) carry edition2024.
+  # aarch64 hosts. The single omnizip crate is checked at the declared
+  # floor on BOTH the host target and aarch64-unknown-linux-gnu
+  # (cross-resolve catches cfg-gated edition2024 edges). The
+  # bench/harness crates remain out of scope: their closures
+  # (ureq→idna_adapter, clap_lex) carry edition2024.
   # ============================================================================
   msrv:
     name: MSRV (1.75)
@@ -357,22 +384,11 @@ jobs:
       - name: Generate an MSRV-compatible lockfile
         run: cargo +stable generate-lockfile --config 'resolver.incompatible-rust-versions="fallback"'
 
-      - name: Check codec + crypto crates at the declared floor (host)
-        run: >
-          cargo +1.75.0 check --locked --lib --tests
-          -p omnizip-codecs -p omnizip-brotli -p omnizip-zstd -p omnizip-lzma
-          -p omnizip-bzip2 -p omnizip-deflate -p omnizip-deflate64 -p omnizip-lz4
-          -p omnizip-snappy -p omnizip-ppmd -p omnizip-glza -p omnizip-zpaq
-          -p omnizip-fsst -p omnizip-ricepp -p omnizip-flac -p omnizip-filters
-          -p omnizip-libdeflate -p omnizip-blosc
-          -p omnizip-crypto -p omnizip-zip -p omnizip-rar
-          -p omnizip-sevenzip -p omnizip-par2
+      - name: Check the omnizip crate at the declared floor (host)
+        run: cargo +1.75.0 check --locked --lib --tests -p omnizip
 
-      - name: Check the same set cross-target aarch64 (cfg-gated dep edges)
-        run: >
-          cargo +1.75.0 check --locked --lib --tests --target aarch64-unknown-linux-gnu
-          -p omnizip-codecs -p omnizip-lzma -p omnizip-crypto -p omnizip-zip
-          -p omnizip-rar -p omnizip-sevenzip -p omnizip-par2
+      - name: Check the omnizip crate cross-target aarch64 (cfg-gated dep edges)
+        run: cargo +1.75.0 check --locked --lib --tests --target aarch64-unknown-linux-gnu -p omnizip
 
   # ============================================================================
   # Semver Compatibility Check

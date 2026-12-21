@@ -17,17 +17,17 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]
 
-use omnizip_brotli::BrotliCodec;
-use omnizip_bzip2::Bzip2Codec;
-use omnizip_codecs::{Codec, CompressionLevel};
-use omnizip_deflate::DeflateCodec;
-use omnizip_flac::FlacCodec;
-use omnizip_libdeflate::LibdeflateCodec;
-use omnizip_lz4::{Lz4FastCodec, Lz4HcCodec};
-use omnizip_lzma::LzmaCodec;
-use omnizip_ricepp::RiceppCodec;
-use omnizip_snappy::SnappyCodec;
-use omnizip_zstd::ZstdCodec;
+use omnizip::brotli::BrotliCodec;
+use omnizip::bzip2::Bzip2Codec;
+use omnizip::codecs::{Codec, CompressionLevel};
+use omnizip::deflate::DeflateCodec;
+use omnizip::flac::FlacCodec;
+use omnizip::libdeflate::LibdeflateCodec;
+use omnizip::lz4::{Lz4FastCodec, Lz4HcCodec};
+use omnizip::lzma::LzmaCodec;
+use omnizip::ricepp::RiceppCodec;
+use omnizip::snappy::SnappyCodec;
+use omnizip::zstd::ZstdCodec;
 
 /// Deterministic xorshift64 PRNG. Same seed → same sequence.
 struct XorShift64 {

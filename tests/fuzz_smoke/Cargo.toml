@@ -8,22 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-omnizip-codecs = { path = "../../omnizip-codecs" }
-omnizip-brotli = { path = "../../omnizip-brotli" }
-omnizip-zstd = { path = "../../omnizip-zstd" }
-omnizip-lzma = { path = "../../omnizip-lzma" }
-omnizip-deflate = { path = "../../omnizip-deflate" }
-omnizip-bzip2 = { path = "../../omnizip-bzip2" }
-omnizip-lz4 = { path = "../../omnizip-lz4" }
-omnizip-snappy = { path = "../../omnizip-snappy" }
-omnizip-ppmd = { path = "../../omnizip-ppmd" }
-omnizip-deflate64 = { path = "../../omnizip-deflate64" }
-omnizip-flac = { path = "../../omnizip-flac" }
-omnizip-fsst = { path = "../../omnizip-fsst" }
-omnizip-glza = { path = "../../omnizip-glza" }
-omnizip-zpaq = { path = "../../omnizip-zpaq" }
-omnizip-ricepp = { path = "../../omnizip-ricepp" }
-omnizip-blosc = { path = "../../omnizip-blosc" }
+omnizip = { path = "../../omnizip", version = "0.21.136" }
 
 [lints]
 workspace = true

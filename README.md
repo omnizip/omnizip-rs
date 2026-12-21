@@ -1,18 +1,62 @@
-# omnizip-rs — pure-Rust compression codecs and containers
+# omnizip-rs — pure-Rust compression engine
 
-A 44-crate workspace of pure-Rust compression codecs and archive containers,
-ported line-by-line from the [omnizip](https://github.com/omnizip/omnizip)
-Ruby reference implementations (the C references — xz, zstd — were consulted
-for performance tuning only, never as the porting basis). MIT OR Apache-2.0.
-Microsoft's container formats (`cabriolet`) and recursive nested-archive
-extraction (`excavate-rs`) live in this workspace too.
+The omnizip engine in pure Rust: compression codecs, archive containers,
+Microsoft container formats (CAB/CHM/HLP/LIT/KWAJ/SZDD/OAB/InstallShield),
+and nested-archive extraction — all in **one crate**, `omnizip`, with one
+module per family. Ported line-by-line from the
+[omnizip](https://github.com/omnizip/omnizip) Ruby reference
+implementations (the C references — xz, zstd — were consulted for
+performance tuning only, never as the porting basis). MIT OR Apache-2.0.
 
 Every encoder is **byte-deterministic**: the same input + level produces
 byte-identical output across runs, machines, and Rust versions. The
-workspace is `#![forbid(unsafe_code)]` (sole exception: the raw-pointer shim
+crate is `#![forbid(unsafe_code)]` (sole exception: the raw-pointer shim
 inside `omnizip-ffi`).
 
 ## Usage
+
+### From Rust
+
+```toml
+[dependencies]
+omnizip = "0.21"
+```
+
+The default feature set includes every module. Tailor the build with
+`default-features = false` and the module features you need:
+
+```toml
+[dependencies]
+omnizip = { version = "0.21", default-features = false, features = ["zstd", "zip"] }
+```
+
+Modules (each is a Cargo feature; cross-module needs are pulled in
+automatically):
+
+- **codecs** — `lzma`, `zstd`, `brotli`, `deflate`, `deflate64`,
+  `libdeflate`, `bzip2`, `lz4`, `snappy`, `ppmd`, `zpaq`, `glza`, `fsst`,
+  `ricepp`, `flac`, `blosc`
+- **containers** — `zip`, `tar`, `sevenzip`, `rar`, `cpio`, `iso`, `xar`,
+  `rpm`, `ole`, `par2`, `archive_core`
+- **formats & extraction** — `microsoft` (CAB none/MSZIP/LZX/Quantum/LZSS,
+  CHM, HLP, LIT, KWAJ, SZDD, OAB, InstallShield), `nested` (recursive
+  nested-archive extraction over zip/tar/gzip/xz/cpio/rpm/xar/OLE/CAB/7z)
+- **infrastructure** — `codecs` (trait + registry), `filters` (BCJ, delta,
+  shuffle), `checksum`, `crypto`
+- **optional accelerators** — `simd-lpc`, `fft-acf`, `simd-delta`,
+  `simd-huffman` (off by default; each implies its module)
+
+Codecs implement the `Codec` trait and register on a `CodecRegistry`;
+dispatch never branches per codec:
+
+```rust
+use omnizip::codecs::{Codec, CodecRegistry, CompressionLevel};
+use omnizip::zstd::ZstdCodec;
+
+let codec = ZstdCodec::default();
+let compressed = codec.compress(data, CompressionLevel::new(3))?;
+assert_eq!(codec.decompress(&compressed, data.len() as u32)?, data);
+```
 
 ### The `ozip` CLI
 
@@ -23,41 +67,27 @@ ozip t archive.zip                   # list
 ozip l file.xz                       # single-file codecs: xz zstd gzip bzip2 lzip lzma-alone
 ```
 
-### From Ruby
+### From Ruby / Python / TypeScript
 
-The Ruby gem rides this workspace through prebuilt platform gems — `gem
-install omnizip` picks a cdylib for your OS/arch with zero compilation
-(`omnizip-ffi` exports a C ABI over the codecs and containers). See the
-[omnizip gem](https://github.com/omnizip/omnizip).
+The language runtimes build on the same engine: the Ruby gem rides the
+`omnizip-ffi` cdylib via prebuilt platform gems, Python wraps it through
+PyO3, and the TypeScript package compiles it to WebAssembly. Releases go
+to crates.io via OIDC trusted publishing.
 
-### From Rust
+## Workspace layout
 
-Codecs implement the `Codec` trait from `omnizip-codecs` and register on a
-`CodecRegistry`; dispatch never branches per codec:
-
-```rust
-use omnizip_codecs::{Codec, CodecRegistry, CompressionLevel};
-
-let registry = CodecRegistry::new(); // codecs self-register
-let zstd = registry.get("zstd")?;
-let compressed = zstd.compress(data, CompressionLevel::new(6))?;
-assert_eq!(zstd.decompress(&compressed, data.len())?, data);
-```
-
-## Crates
-
-| Group | Crates |
+| Path | What it is |
 |---|---|
-| Codecs | `omnizip-lzma` (LZMA/LZMA2/XZ) · `omnizip-zstd` · `omnizip-brotli` · `omnizip-deflate` · `omnizip-deflate64` · `omnizip-libdeflate` · `omnizip-bzip2` · `omnizip-ppmd` (PPMd7/8) · `omnizip-lz4` · `omnizip-snappy` · `omnizip-glza` · `omnizip-zpaq` · `omnizip-flac` · `omnizip-fsst` · `omnizip-ricepp` · `omnizip-blosc` |
-| Shared | `omnizip-codecs` (trait + registry + streaming/chunked/profiles/checksums) · `omnizip-filters` (BCJ x86/ARM/ARM64/IA64/PPC/SPARC, delta, shuffle) · `omnizip-checksum` · `omnizip-crypto` |
-| Containers | `omnizip-tar` · `omnizip-zip` (incl. AES, zip64) · `omnizip-sevenzip` · `omnizip-rar` (RAR3/4/5 read, RAR4 LZ/PPMd/AES, RAR5 LZ/AES) · `omnizip-cpio` · `omnizip-iso` · `omnizip-xar` · `omnizip-rpm` · `omnizip-ole` · `omnizip-par2` · `omnizip-archive-core` |
-| Formats | `cabriolet` (Microsoft formats — CAB none/MSZIP/LZX/Quantum/LZSS, CHM, HLP, LIT, KWAJ, SZDD, OAB, InstallShield) · `excavate-rs` (recursive nested-archive extraction over zip/tar/gzip/xz/cpio/rpm/xar/OLE/CAB/7z) |
-| Facade | `omnizip` (umbrella crate re-exporting every codec, container, format, and extraction crate) |
-| App / FFI | `ozip` (CLI) · `omnizip-ffi` (C-ABI cdylib for the Ruby gem) · `omnizip-bench` |
-| Test crates | `tests/differential` · `tests/determinism` · `tests/property` · `tests/benchmarks` · `tests/conformance` · `tests/security` · `tests/fuzz_smoke` |
+| `omnizip/` | The single published library crate (all modules above) |
+| `omnizip-ffi/` | C-ABI cdylib (`libomnizip_ffi`) for the Ruby gem's Fiddle layer |
+| `ozip/` | CLI (not published) |
+| `omnizip-bench/` | Benchmark suite (not published) |
+| `tests/` | Differential, determinism, property, conformance, security, fuzz-smoke harnesses |
 
 Bit-level format specifications live in [`docs/specs/`](docs/specs/);
 architecture notes in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Per-crate changelogs from before the single-crate consolidation live in
+[`docs/history/crates/`](docs/history/crates/).
 
 ## Conformance
 

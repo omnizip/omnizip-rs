@@ -5,11 +5,11 @@
 
 #![no_main]
 
-use omnizip_codecs::{Codec, CompressionLevel};
+use omnizip::codecs::{Codec, CompressionLevel};
 
 #[cfg(fuzzing)]
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-    let codec = omnizip_brotli::BrotliCodec::new();
+    let codec = omnizip::brotli::BrotliCodec::new();
     for &level in &[1u8, 5, 11] {
         let Ok(compressed) = codec.compress(data, CompressionLevel::new(level)) else {
             return;
