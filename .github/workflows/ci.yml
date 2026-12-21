@@ -286,7 +286,7 @@ jobs:
             || echo "corpus clone failed; corpus tests will skip"
           if [ -n "${{ matrix.group.unit }}" ]; then
             echo "::group::cargo test -p omnizip ${{ matrix.group.unit }}"
-            cargo test -p omnizip ${{ matrix.group.unit }} --verbose
+            cargo test -p omnizip ${{ matrix.group.unit }}
             echo "::endgroup::"
           fi
           if [ -n "${{ matrix.group.tests }}" ]; then
