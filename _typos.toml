@@ -19,7 +19,7 @@ indx = "indx"
 # Exclude binary dictionary files and generated tables
 [files]
 extend-exclude = [
-  "omnizip-brotli/data/*",
+  "omnizip/data/*",
   "omnizip-zstd/src/predef_tables.rs",
   "target/",
   "docs/RFC-7932-brotli.txt",
