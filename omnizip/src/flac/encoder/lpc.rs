@@ -49,6 +49,8 @@ pub struct LpcSolution {
     pub warmup: Vec<i32>,
     /// Estimated cost in bits of encoding this solution's residual.
     pub estimated_residual_bits: u32,
+    /// Partition order chosen for this solution's residual coding.
+    pub partition_order: u8,
 }
 
 /// Find the best LPC solution for `samples`, trying multiple orders
@@ -102,17 +104,23 @@ pub fn best_lpc_candidate(samples: &[i32], bps: u8) -> Option<LpcSolution> {
     }
 
     let mut candidates: Vec<Candidate> = Vec::new();
-    let mut prev_error = f64::INFINITY;
-    for &order in &ORDER_SHORTLIST {
-        if order > max_order {
-            continue;
-        }
+    // Candidate orders: take each order whose Levinson error drops at
+    // least 1.5% below the last accepted order (ascending sweep), plus
+    // order 1. This captures the error knee without evaluating every
+    // order/precision/shift combination.
+    let mut accepted_orders: Vec<usize> = Vec::new();
+    let mut best_error = f64::INFINITY;
+    for order in 1..=max_order {
         let err = error_per_order[order];
-        if order < max_order && err >= prev_error * 0.95 {
-            continue;
+        if err < best_error * 0.985 {
+            best_error = err;
+            accepted_orders.push(order);
         }
-        prev_error = err;
-
+    }
+    if accepted_orders.is_empty() {
+        accepted_orders.push(max_order);
+    }
+    for &order in &accepted_orders {
         let lpc = &lpc_per_order[order];
         if lpc.iter().all(|&c| c.abs() < 1e-12) {
             continue;
@@ -176,7 +184,9 @@ pub fn best_lpc_candidate(samples: &[i32], bps: u8) -> Option<LpcSolution> {
     let mut best: Option<LpcSolution> = None;
     let mut best_total_cost = u64::MAX;
     for c in candidates.into_iter().take(top_k) {
-        let est = estimate_residual_bits(&c.residuals, samples.len(), c.order as u32);
+        let (partition_order, est) =
+            rice::best_partition_order(&c.residuals, samples.len(), c.order as u32);
+        let est = est.min(u64::from(u32::MAX)) as u32;
         let order_u64 = c.order as u64;
         let header_bits: u64 =
             8 + 4 + 5 + order_u64 * u64::from(bps) + order_u64 * u64::from(c.precision_bits);
@@ -191,6 +201,7 @@ pub fn best_lpc_candidate(samples: &[i32], bps: u8) -> Option<LpcSolution> {
                 residuals: c.residuals,
                 warmup: c.warmup,
                 estimated_residual_bits: est,
+                partition_order,
             });
         }
     }
@@ -206,11 +217,6 @@ const TOP_K_REFINE: usize = 5;
 /// Precision values tried. Pruned from libFLAC's full sweep to the
 /// values that win most often on real audio.
 const PRECISION_SHORTLIST: [u8; 5] = [7, 9, 11, 13, 15];
-
-/// Orders worth trying. We always evaluate the max order, plus a spread
-/// of lower orders for cases where the signal is simple (low-order
-/// models are cheaper to encode when they fit well).
-const ORDER_SHORTLIST: [usize; 6] = [16, 12, 8, 6, 4, 2];
 
 /// Fast proxy for the encoded residual bit cost.
 ///
@@ -355,8 +361,14 @@ pub fn encode_from_solution(
     }
 
     // Residual.
-    let _order_used =
-        rice::encode_residuals_best(writer, &sol.residuals, samples_len, sol.order as u32, bps)?;
+    rice::encode_residuals(
+        writer,
+        &sol.residuals,
+        samples_len,
+        sol.order as u32,
+        sol.partition_order,
+        bps,
+    )?;
 
     Ok(())
 }
@@ -471,7 +483,9 @@ fn levinson_durbin_quantise(lpc: &[f64], order: usize, samples: &[i32]) -> Optio
             if let Some((coeffs, residuals, warmup)) =
                 quantise_and_predict(lpc, order, precision_bits, shift, samples)
             {
-                let est = estimate_residual_bits(&residuals, samples.len(), order as u32);
+                let (partition_order, bits) =
+                    rice::best_partition_order(&residuals, samples.len(), order as u32);
+                let est = bits.min(u64::from(u32::MAX)) as u32;
                 if (est as u64) < best_cost {
                     best_cost = est as u64;
                     best = Some(LpcSolution {
@@ -482,6 +496,7 @@ fn levinson_durbin_quantise(lpc: &[f64], order: usize, samples: &[i32]) -> Optio
                         residuals,
                         warmup,
                         estimated_residual_bits: est,
+                        partition_order,
                     });
                 }
             }
@@ -498,6 +513,7 @@ fn levinson_durbin_quantise(lpc: &[f64], order: usize, samples: &[i32]) -> Optio
 /// DP to pick the actually-cheapest solution. The `predictor_order`
 /// here is the LPC order itself (each LPC subframe's warm-up equals
 /// the order).
+#[cfg(test)]
 fn estimate_residual_bits(residuals: &[i32], block_size: usize, predictor_order: u32) -> u32 {
     if residuals.is_empty() {
         return 10;

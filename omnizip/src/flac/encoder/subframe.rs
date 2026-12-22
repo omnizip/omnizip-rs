@@ -47,13 +47,24 @@ pub fn encode_subframe(
                 writer.write_signed(i64::from(s), bps);
             }
         }
-        SubframeType::Fixed { order, residuals } => {
+        SubframeType::Fixed {
+            order,
+            residuals,
+            partition_order,
+        } => {
             write_header(writer, TYPE_FIXED_BASE + order);
             // Warm-up samples: first `order` samples stored raw.
             for &s in &samples[..order as usize] {
                 writer.write_signed(i64::from(s), bps);
             }
-            rice::encode_residuals_best(writer, &residuals, samples.len(), u32::from(order), bps)?;
+            rice::encode_residuals(
+                writer,
+                &residuals,
+                samples.len(),
+                u32::from(order),
+                partition_order,
+                bps,
+            )?;
         }
         SubframeType::Lpc { solution } => {
             crate::flac::encoder::lpc::encode_from_solution(writer, &solution, samples.len(), bps)?;
@@ -71,6 +82,7 @@ enum SubframeType {
     Fixed {
         order: u8,
         residuals: Vec<i32>,
+        partition_order: u8,
     },
     Lpc {
         solution: crate::flac::encoder::lpc::LpcSolution,
@@ -103,13 +115,14 @@ fn choose_type(samples: &[i32], bps: u8) -> SubframeType {
 
     // Compare costs. LPC and FIXED both have warmup + header + residual.
     let fixed_cost = match &fixed {
-        Some((order, residuals, cost)) => {
+        Some((order, residuals, cost, partition_order)) => {
             let header = 8 + u32::from(*order) * u32::from(bps);
             Some((
                 header + cost,
                 SubframeType::Fixed {
                     order: *order,
                     residuals: residuals.clone(),
+                    partition_order: *partition_order,
                 },
             ))
         }
@@ -142,19 +155,22 @@ fn choose_type(samples: &[i32], bps: u8) -> SubframeType {
     }
 }
 
-/// Compute the best FIXED candidate (order + residuals + bit cost).
-fn best_fixed(samples: &[i32], _bps: u8) -> Option<(u8, Vec<i32>, u32)> {
-    let mut best: Option<(u8, Vec<i32>, u32)> = None;
+/// Compute the best FIXED candidate (order + residuals + bit cost +
+/// the partition order that cost used).
+fn best_fixed(samples: &[i32], _bps: u8) -> Option<(u8, Vec<i32>, u32, u8)> {
+    let mut best: Option<(u8, Vec<i32>, u32, u8)> = None;
     for order in 0..=4u8 {
         if samples.len() < order as usize {
             break;
         }
         let residuals = compute_fixed_residuals(samples, order);
-        let cost = fixed_cost(samples.len(), _bps, order, &residuals);
+        let (partition_order, bits) =
+            rice::best_partition_order(&residuals, samples.len(), u32::from(order));
+        let cost = bits.min(u64::from(u32::MAX)) as u32;
         match &best {
-            None => best = Some((order, residuals, cost)),
-            Some((_, _, prev)) if cost < *prev => {
-                best = Some((order, residuals, cost));
+            None => best = Some((order, residuals, cost, partition_order)),
+            Some((_, _, prev, _)) if cost < *prev => {
+                best = Some((order, residuals, cost, partition_order));
             }
             _ => {}
         }
@@ -203,17 +219,6 @@ fn compute_fixed_residuals(samples: &[i32], order: u8) -> Vec<i32> {
         out.push(samples[i] - pred);
     }
     out
-}
-
-/// Estimate the bit cost of encoding `residuals` via partitioned Rice
-/// coding. Uses the actual best-partition-order search so the estimate
-/// matches what the encoder actually writes.
-fn fixed_cost(len: usize, _bps: u8, order: u8, residuals: &[i32]) -> u32 {
-    if residuals.is_empty() {
-        return 10;
-    }
-    let (_, bits) = rice::best_partition_order(residuals, len, u32::from(order));
-    bits.min(u32::MAX as u64) as u32
 }
 
 /// Write the 8-bit subframe header: 1 bit (0) + 6 bits (type) + 1 bit

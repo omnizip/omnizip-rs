@@ -88,7 +88,7 @@ impl BitModel {
 /// `glue_count` — how many times this context has been used as a
 /// prediction source. High-glue nodes are valuable and should be
 /// preserved during CUT_OFF restoration; low-glue nodes are prunable.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Ppmd8Context {
     /// Number of times this node was visited as a prediction context.
     pub glue_count: u32,
@@ -100,6 +100,25 @@ pub struct Ppmd8Context {
     /// Child contexts keyed by the extending byte (first-occurrence order).
     children: Vec<(u8, Ppmd8Context)>,
 }
+
+impl Default for Ppmd8Context {
+    fn default() -> Self {
+        Self {
+            glue_count: 0,
+            freqs: Vec::new(),
+            total: 0,
+            children: Vec::new(),
+        }
+    }
+}
+
+/// Frequency total at which a node's table is halved.
+const RESCALE_THRESHOLD: u32 = 1 << 14;
+
+/// A child context node is created only once its parent (the shorter
+/// suffix) has been observed beyond this total. Prunes singleton deep
+/// contexts that cannot pay for their memory.
+const CREATE_MIN_PARENT_OBS: u32 = 4;
 
 impl Ppmd8Context {
     fn child(&self, byte: u8) -> Option<&Ppmd8Context> {
@@ -119,7 +138,8 @@ impl Ppmd8Context {
     }
 
     /// Record that `symbol` followed this context. Updates the byte-level
-    /// frequency table used by the PPM coding path.
+    /// frequency table used by the PPM coding path and rescales once the
+    /// table's total reaches the adaptation limit.
     fn add_observation(&mut self, symbol: u8) {
         if let Some((_, f)) = self.freqs.iter_mut().find(|(s, _)| *s == symbol) {
             if *f < u16::MAX {
@@ -129,11 +149,13 @@ impl Ppmd8Context {
             self.freqs.push((symbol, 1));
         }
         self.total = self.total.saturating_add(1);
+        if self.total >= RESCALE_THRESHOLD {
+            self.rescale_freqs();
+        }
     }
 
     /// Halve all frequencies (floor at 1) and recompute total. Used
     /// during rescale to free statistical weight when counts saturate.
-    #[allow(dead_code)]
     fn rescale_freqs(&mut self) {
         let mut new_total: u32 = 0;
         for (_, f) in self.freqs.iter_mut() {
@@ -269,10 +291,22 @@ impl Ppmd8Model {
         self.max_nodes
     }
 
+    /// Push a byte onto the bounded history window (keeps the most
+    /// recent `max_order` bytes).
+    fn push_history(&mut self, byte: u8) {
+        self.history.push(byte);
+        if self.history.len() > self.max_order {
+            let excess = self.history.len() - self.max_order;
+            self.history.drain(..excess);
+        }
+    }
+
     // ── Context hash (for the probability table) ───────────────────
 
-    /// Copy the last `max_order` bytes of history into a stack buffer.
-    /// Returns `(buffer, valid_len)`. Bounded to 16 bytes, so no heap
+    /// Copy the last `max_order` bytes of history into a stack buffer,
+    /// newest byte first (the trie path convention: walking the buffer
+    /// from the root visits every suffix context). Returns
+    /// `(buffer, valid_len)`. Bounded to 16 bytes, so no heap
     /// allocation. Used to decouple reading the context from mutating
     /// the trie (borrow checker).
     fn context_window(&self) -> ([u8; 16], usize) {
@@ -281,8 +315,10 @@ impl Ppmd8Model {
         if len == 0 {
             return (buf, 0);
         }
-        let start = self.history.len() - len;
-        buf[..len].copy_from_slice(&self.history[start..]);
+        let end = self.history.len();
+        for i in 0..len {
+            buf[i] = self.history[end - 1 - i];
+        }
         (buf, len)
     }
 
@@ -312,6 +348,9 @@ impl Ppmd8Model {
             return;
         }
         for &b in &ctx[ctx.len() - depth..] {
+            if node.child(b).is_none() && node.total <= CREATE_MIN_PARENT_OBS {
+                return;
+            }
             let is_new = node.child(b).is_none();
             node = node.child_mut(b);
             node.glue_count = node.glue_count.saturating_add(1);
@@ -376,10 +415,10 @@ impl Ppmd8Model {
         snapshots
     }
 
-    /// PPM*C escape count: `D + 1` where D is the number of distinct
-    /// symbols at this context.
+    /// PPM Method D escape count: half the number of distinct
+    /// (non-excluded) symbols, at least 1.
     fn escape_count(d: usize) -> u32 {
-        u32::try_from(d).unwrap_or(0) + 1
+        (u32::try_from(d).unwrap_or(0) / 2).max(1)
     }
 
     /// 16-bit probability for "is the byte s_i?" given remaining weight.
@@ -401,17 +440,31 @@ impl Ppmd8Model {
 
         let snapshots = self.collect_freq_snapshots(ctx);
         let mut resolved = false;
+        let mut excluded = [false; 256];
         for snap in &snapshots {
-            if snap.is_empty() {
+            let mut d = 0usize;
+            let mut weight = 0u32;
+            let mut pos: Option<usize> = None;
+            for (i, (s, f)) in snap.iter().enumerate() {
+                if excluded[usize::from(*s)] {
+                    continue;
+                }
+                d += 1;
+                weight += u32::from(*f);
+                if *s == byte {
+                    pos = Some(i);
+                }
+            }
+            if d == 0 {
                 continue;
             }
-            let total: u32 = snap.iter().map(|(_, f)| u32::from(*f)).sum::<u32>()
-                + Self::escape_count(snap.len());
-            let mut remaining = total;
-            let pos = snap.iter().position(|(s, _)| *s == byte);
+            let mut remaining = weight + Self::escape_count(d);
             match pos {
                 Some(k) => {
-                    for (i, (_s, f)) in snap.iter().enumerate() {
+                    for (i, (s, f)) in snap.iter().enumerate() {
+                        if excluded[usize::from(*s)] {
+                            continue;
+                        }
                         let c_i = u32::from(*f);
                         let p = Self::prob16(c_i, remaining);
                         if i == k {
@@ -425,11 +478,17 @@ impl Ppmd8Model {
                     break;
                 }
                 None => {
-                    for (_s, f) in snap.iter() {
+                    for (s, f) in snap.iter() {
+                        if excluded[usize::from(*s)] {
+                            continue;
+                        }
                         let c_i = u32::from(*f);
                         let p = Self::prob16(c_i, remaining);
                         enc.encode_bit(p, false);
                         remaining = remaining.saturating_sub(c_i);
+                    }
+                    for (s, _) in snap.iter() {
+                        excluded[usize::from(*s)] = true;
                     }
                 }
             }
@@ -453,15 +512,26 @@ impl Ppmd8Model {
         let snapshots = self.collect_freq_snapshots(ctx);
 
         let mut resolved: Option<u8> = None;
+        let mut excluded = [false; 256];
         for snap in &snapshots {
-            if snap.is_empty() {
+            let mut d = 0usize;
+            let mut weight = 0u32;
+            for (s, f) in snap.iter() {
+                if excluded[usize::from(*s)] {
+                    continue;
+                }
+                d += 1;
+                weight += u32::from(*f);
+            }
+            if d == 0 {
                 continue;
             }
-            let total: u32 = snap.iter().map(|(_, f)| u32::from(*f)).sum::<u32>()
-                + Self::escape_count(snap.len());
-            let mut remaining = total;
+            let mut remaining = weight + Self::escape_count(d);
             let mut found: Option<u8> = None;
             for (s, f) in snap.iter() {
+                if excluded[usize::from(*s)] {
+                    continue;
+                }
                 let c_i = u32::from(*f);
                 let p = Self::prob16(c_i, remaining);
                 if dec.decode_bit(p) {
@@ -473,6 +543,9 @@ impl Ppmd8Model {
             if let Some(s) = found {
                 resolved = Some(s);
                 break;
+            }
+            for (s, _) in snap.iter() {
+                excluded[usize::from(*s)] = true;
             }
         }
 
@@ -617,7 +690,7 @@ impl Ppmd8Model {
             // while mutating the trie.
             let (ctx, ctx_len) = self.context_window();
             self.descend_and_glue(&ctx[..ctx_len], byte);
-            self.history.push(byte);
+            self.push_history(byte);
             self.check_memory();
 
             // After coding, see if RLE should fire. `maybe_emit_rle`
@@ -628,7 +701,7 @@ impl Ppmd8Model {
             // model state stays in sync with the decoder, which will
             // replay them without trie updates.
             for _ in 0..absorbed {
-                self.history.push(byte);
+                self.push_history(byte);
             }
             i += 1 + absorbed;
         }
@@ -642,7 +715,7 @@ impl Ppmd8Model {
             self.update_run_state(byte);
             let (ctx, ctx_len) = self.context_window();
             self.descend_and_glue(&ctx[..ctx_len], byte);
-            self.history.push(byte);
+            self.push_history(byte);
             self.check_memory();
             out.push(byte);
 
@@ -653,7 +726,7 @@ impl Ppmd8Model {
                     break;
                 }
                 out.push(byte);
-                self.history.push(byte);
+                self.push_history(byte);
             }
         }
         out

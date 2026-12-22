@@ -1,9 +1,11 @@
 //! Bounded PPM context trie with arena allocation.
 //!
 //! Each node represents one byte of context history. The path from
-//! root to a node is a context string (most-recent byte deepest). At
-//! each node we keep a frequency table of symbols observed AFTER
-//! that context.
+//! root to a node is a context string stored most-recent byte first
+//! (the newest byte is the first edge). Every node along a path is a
+//! suffix context, so the node's `suffix` chain visits the same
+//! history at orders K-1, K-2, ..., 0. At each node we keep a
+//! frequency table of symbols observed AFTER that context.
 //!
 //! ## Memory bounds
 //!
@@ -58,6 +60,15 @@ pub struct FreqEntry {
     pub freq: u16,
 }
 
+/// Frequency total at which a node's table is halved. Keeps counts
+/// adaptive and well inside `u16` range on long inputs.
+const RESCALE_THRESHOLD: u32 = 1 << 14;
+
+/// A child context node is created only once its parent (the shorter
+/// suffix) has been observed at least this many times. Prunes
+/// singleton deep contexts that cannot pay for their memory.
+const CREATE_MIN_PARENT_OBS: u32 = 4;
+
 /// A node in the context trie.
 #[derive(Clone, Debug)]
 pub struct ContextNode {
@@ -65,13 +76,17 @@ pub struct ContextNode {
     pub freqs: Vec<FreqEntry>,
     /// Sum of all frequencies (cached for speed).
     pub total: u32,
+    /// Adaptive escape weight: incremented each time prediction at
+    /// this context escapes to a shorter order.
+    pub escape_freq: u32,
     /// Sparse child list: `(byte, child_id)` pairs, first-occurrence
     /// order. Stored as a Vec rather than `[NodeId; 256]` to keep
     /// empty nodes small (24 B vs 1 KB). Lookup is linear; fanout
     /// is bounded by 256 and typical is much smaller.
     pub children: Vec<(u8, NodeId)>,
-    /// Suffix link: the node for this node's context minus its oldest
-    /// byte. Used for O(1) order-(K-1) lookup after an order-K escape.
+    /// Suffix link: the parent node — this node's context with its
+    /// oldest byte dropped (order K-1). The root's suffix is NULL.
+    /// Used for O(1) order-(K-1) lookup after an order-K escape.
     pub suffix: NodeId,
     /// Last input position at which this node was used as a prediction
     /// source. Used for LRU-style pruning (Phase 2).
@@ -83,6 +98,7 @@ impl Default for ContextNode {
         Self {
             freqs: Vec::new(),
             total: 0,
+            escape_freq: 1,
             children: Vec::new(),
             suffix: NodeId::NULL,
             last_used: 0,
@@ -117,6 +133,7 @@ impl ContextNode {
 
     /// Add `symbol` to this node's frequency table (first occurrence)
     /// or increment its frequency. Idempotent on the symbol count.
+    /// Rescales the table once its total reaches the adaptation limit.
     pub fn add_observation(&mut self, symbol: u8) {
         if let Some(e) = self.freqs.iter_mut().find(|e| e.symbol == symbol) {
             if e.freq < u16::MAX {
@@ -126,6 +143,9 @@ impl ContextNode {
             self.freqs.push(FreqEntry { symbol, freq: 1 });
         }
         self.total = self.total.saturating_add(1);
+        if self.total >= RESCALE_THRESHOLD {
+            self.rescale();
+        }
     }
 
     /// Number of distinct symbols observed at this context.
@@ -144,6 +164,7 @@ impl ContextNode {
             new_total += u32::from(new_f);
         }
         self.total = new_total;
+        self.escape_freq = (self.escape_freq / 2).max(1);
     }
 }
 
@@ -236,39 +257,18 @@ impl ContextTree {
         if new_id.is_null() {
             return NodeId::NULL;
         }
-        // Set suffix link: child's suffix is parent's suffix + byte
-        // (or ROOT if parent is ROOT). For simplicity, we point all
-        // children's suffix to ROOT — proper suffix links require a
-        // more complex construction (Aho-Corasick style) which is
-        // future work. ROOT fallback gives correct order-(-1) escape.
-        let mut new_suffix = if parent == NodeId::ROOT {
-            NodeId::ROOT
-        } else {
-            // Walk parent's suffix chain looking for a child on `byte`.
-            let mut cur = self.node(parent).suffix;
-            let mut found = NodeId::ROOT;
-            while !cur.is_null() && cur != NodeId::ROOT {
-                let candidate = self.node(cur).child(byte);
-                if !candidate.is_null() {
-                    found = candidate;
-                    break;
-                }
-                cur = self.node(cur).suffix;
-            }
-            found
-        };
-        if new_suffix.is_null() {
-            new_suffix = NodeId::ROOT;
-        }
-        self.node_mut(new_id).suffix = new_suffix;
+        // Path bytes are stored most-recent first, so the parent of a
+        // context node is exactly that context with its oldest byte
+        // dropped: the suffix link is the parent node.
+        self.node_mut(new_id).suffix = parent;
         // Append to parent's children list (sparse).
         self.node_mut(parent).children.push((byte, new_id));
         new_id
     }
 
-    /// Walk down the context path `ctx` (oldest first), returning the
-    /// deepest existing node along that path. Used to find the
-    /// starting context for a prediction lookup.
+    /// Walk down the context path `ctx` (most-recent byte first),
+    /// returning the deepest existing node along that path. Used to
+    /// find the starting context for a prediction lookup.
     ///
     /// Returns `(node_id, effective_depth)` where effective_depth is
     /// how deep we actually got (may be less than ctx.len() if the
@@ -295,7 +295,8 @@ impl ContextTree {
     /// arena is full, silently drops the observation (the existing
     /// probability distribution is still used for prediction).
     ///
-    /// `ctx` is the context bytes (oldest first, most-recent last).
+    /// `ctx` is the context bytes, most-recent first. Walking the
+    /// path visits every suffix context of the history.
     pub fn add_observation(&mut self, ctx: &[u8], symbol: u8, position: u64) {
         let depth = ctx.len().min(self.max_order);
         if depth == 0 {
@@ -320,9 +321,10 @@ impl ContextTree {
         }
     }
 
-    /// Walk down `ctx` (creating nodes as needed), recording `symbol`
-    /// at every prefix of the path (root + each non-empty prefix).
-    /// This is the "add to all suffix contexts" PPM update rule.
+    /// Walk down `ctx` (most-recent byte first, creating nodes as
+    /// needed), recording `symbol` at root and at every suffix
+    /// context along the path. This is the "add to all suffix
+    /// contexts" PPM update rule.
     pub fn add_to_all_suffixes(&mut self, ctx: &[u8], symbol: u8, position: u64) {
         let depth = ctx.len().min(self.max_order);
 
@@ -341,6 +343,10 @@ impl ContextTree {
         let start = ctx.len().saturating_sub(depth);
         let mut node: NodeId = NodeId::ROOT;
         for &b in &ctx[start..] {
+            if self.node(node).child(b).is_null() && self.node(node).total <= CREATE_MIN_PARENT_OBS
+            {
+                return;
+            }
             node = self.child_mut(node, b);
             if node.is_null() {
                 return;
@@ -468,5 +474,25 @@ mod tests {
         tree.rescale_all();
         let after = tree.node(node).find_symbol(b'X').unwrap().1;
         assert_eq!(after, 5);
+    }
+
+    #[test]
+    fn suffix_chain_visits_shorter_contexts() {
+        let mut tree = ContextTree::new(4, 100);
+        // Context bytes are most-recent first: [c, b, a] is history "abc".
+        tree.add_to_all_suffixes(&[b'c', b'b', b'a'], b'X', 0);
+        let (abc, _) = tree.walk(&[b'c', b'b', b'a']);
+        let (bc, _) = tree.walk(&[b'c', b'b']);
+        let (c, _) = tree.walk(&[b'c']);
+        assert_eq!(tree.node(abc).suffix, bc);
+        assert_eq!(tree.node(bc).suffix, c);
+        assert_eq!(tree.node(c).suffix, NodeId::ROOT);
+        assert_eq!(tree.node(NodeId::ROOT).suffix, NodeId::NULL);
+        for node in [abc, bc, c, NodeId::ROOT] {
+            assert!(
+                tree.node(node).find_symbol(b'X').is_some(),
+                "suffix context missing the observation"
+            );
+        }
     }
 }

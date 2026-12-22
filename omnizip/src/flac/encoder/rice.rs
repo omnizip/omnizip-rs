@@ -115,18 +115,14 @@ fn encoded_bits_for_order(
         if part.is_empty() {
             continue;
         }
-        let k = best_rice_parameter(part);
+        let (k, cost) = best_rice(part);
         total += 4; // k parameter field
         if k >= 15 {
             // Escape: 5-bit bps field + bps bits per residual.
             total += 5;
             total += 32 * part.len() as u64;
         } else {
-            for &r in part {
-                let mapped = map_to_unsigned(r);
-                let q = mapped >> k;
-                total += u64::from(q) + 1 + u64::from(k);
-            }
+            total += cost;
         }
     }
     total
@@ -258,62 +254,41 @@ pub fn encode_residuals_best(
 /// `T[k] = sum_b>k popcount_at_bit_b` lets us compute all 15 `T[k]`
 /// values in one pass over the bit-histogram — a strict generalisation
 /// of the brute-force algorithm that produces identical results.
-fn best_rice_parameter(partition: &[i32]) -> u8 {
+/// Return the optimal Rice parameter `k` and the residual bit cost
+/// (excluding the 4-bit k field) in one pass.
+///
+/// For each mapped value `m`, `cost(k) = (m >> k) + 1 + k`. Summing
+/// over the partition gives `T[k] + N × (1 + k)` where
+/// `T[k] = Σ(m >> k)`. One shifted accumulation pass fills every
+/// `T[k]` (`T[k+1] = T[k] >> 1` term-wise), then the best `k` is a
+/// 15-entry scan. Empty partitions return `(15, 0)` (escape).
+fn best_rice(partition: &[i32]) -> (u8, u64) {
     if partition.is_empty() {
-        return 15;
+        return (15, 0);
     }
     let n = partition.len() as u64;
-
-    // bit_count[b] = number of mapped values with bit `b` set, for b in 0..=31.
-    // (u32 has 32 bits; the sign-mapped values from map_to_unsigned fit in 32.)
-    let mut bit_count = [0u64; 32];
+    let mut t = [0u64; 15];
     for &r in partition {
-        let m = map_to_unsigned(r);
-        let mut bits = m;
-        while bits != 0 {
-            let b = bits.trailing_zeros() as usize;
-            if b < 32 {
-                bit_count[b] += 1;
-            }
-            bits &= bits - 1; // clear lowest set bit
+        let mut q = u64::from(map_to_unsigned(r));
+        for slot in &mut t {
+            *slot += q;
+            q >>= 1;
         }
     }
-
-    // T[k] = sum over mapped values of (m >> k)
-    //      = sum_{b >= k} bit_count[b] * 2^(b - k)
-    //
-    // We compute T[k] from k=31 down to k=0 using:
-    //   T[k] = T[k+1] * 2 + bit_count[k]
-    // because (m >> k) = 2 * (m >> (k+1)) + bit_k(m).
-    //
-    // Only T[0..=14] is needed for the cost minimisation, but the
-    // recurrence must seed `acc` with T[15] (= contributions from
-    // bits 15..=31) first — otherwise large residuals (with high
-    // bits set) are ignored.
-    let mut t = [0u64; 16]; // t[15] always 0
-    let mut acc = 0u64;
-    // Seed acc with T[15] = sum over b>=15 of bit_count[b] * 2^(b-15).
-    // Walk from k=31 down to k=15, applying the recurrence.
-    for k in (15..=31usize).rev() {
-        acc = acc.saturating_mul(2).saturating_add(bit_count[k]);
-    }
-    // Now acc == T[15]. Iterate k=14..=0 to fill in t[k].
-    for k in (0..=14usize).rev() {
-        acc = acc.saturating_mul(2).saturating_add(bit_count[k]);
-        t[k] = acc;
-    }
-
-    // cost(k) = T[k] + N * (1 + k). Pick the minimum over k=0..=14.
     let mut best_k = 0u8;
     let mut best_cost = u64::MAX;
-    for k in 0..=14usize {
-        let cost = t[k].saturating_add(n.saturating_mul(1 + k as u64));
+    for (k, &tk) in t.iter().enumerate() {
+        let cost = tk.saturating_add(n.saturating_mul(1 + k as u64));
         if cost < best_cost {
             best_cost = cost;
             best_k = k as u8;
         }
     }
-    best_k
+    (best_k, best_cost)
+}
+
+fn best_rice_parameter(partition: &[i32]) -> u8 {
+    best_rice(partition).0
 }
 
 /// FLAC's signed-to-unsigned mapping:
