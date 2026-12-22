@@ -1,26 +1,30 @@
 //! PPM byte-level prediction model using a bounded context trie.
 //!
-//! True byte-level PPM (Prediction by Partial Matching) with the
-//! PPM*C escape mechanism (Witten-Bell / Shkarin 2002). Each byte
-//! is encoded as a sequence of binary "is it s_i?" decisions
-//! against the symbol list of the longest matching context. On
-//! total miss, an escape drops to a shorter context. The order-(-1)
-//! fallback emits 8 equiprobable bits.
+//! True byte-level PPM (Prediction by Partial Matching) with context
+//! exclusion (symbols ruled out at a higher order are not re-coded at
+//! lower orders) and an adaptive per-context escape weight. Each byte
+//! is encoded as a sequence of binary "is it s_i?" decisions against
+//! the symbol list of the longest matching context. On total miss, an
+//! escape drops to a shorter context; the node's escape weight grows
+//! each time that happens. The order-(-1) fallback emits 8
+//! equiprobable bits.
 //!
 //! ## Algorithm
 //!
-//! For an order-K context with observed distinct symbols
+//! For an order-K context with observed symbols
 //! `[s_0, s_1, ..., s_{D-1}]` with counts `[c_0, ..., c_{D-1}]`:
 //!
-//! - Coding total is `T + E` where `T = sum(c_i)` and
-//!   `E = D + 1` (PPM*C escape count).
+//! - Symbols already excluded by a higher-order escape are skipped.
+//! - Coding total is `T + E` where `T = sum(c_i)` over the remaining
+//!   symbols and `E` is the node's adaptive escape weight.
 //! - Walk the symbol list. At step `i`, encode "is the byte s_i?"
 //!   with probability `c_i / remaining`, where `remaining` is the
 //!   current cumulative weight of unvisited slots plus escape.
 //! - "No" decrements `remaining` by `c_i` and continues.
 //! - "Yes" terminates with the byte being `s_i`.
-//! - If all `D` decisions are "no", the byte is the escape — drop
-//!   to order K-1 and try again.
+//! - If all decisions are "no", the byte is the escape: increment the
+//!   node's escape weight, exclude its symbols, and drop to order
+//!   K-1 (the trie parent) and try again.
 //!
 //! ## Update rule
 //!
@@ -38,9 +42,12 @@
 //!
 //! ## Rescale policy
 //!
-//! When the arena is full, novel contexts are silently dropped;
-//! existing nodes still receive updates. The escape mechanism
-//! handles novel contexts gracefully.
+//! A node's frequency table is halved once its total reaches the
+//! adaptation limit, keeping counts adaptive and inside `u16`. New
+//! context nodes are created only once their parent context has been
+//! observed several times (pruning singleton deep contexts); when the
+//! arena is full, novel contexts are silently dropped while existing
+//! nodes still receive updates.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -174,8 +181,11 @@ impl PpmModel {
         }
     }
 
-    /// Copy the last `order` bytes of history into `out`, oldest
-    /// first. Allocation-free: caller reuses `out`.
+    /// Copy the last `order` bytes of history into `out`, newest
+    /// first. The trie path convention is most-recent byte first, so
+    /// walking `out` from the root visits every suffix context of the
+    /// history (root, order 1, order 2, ...). Allocation-free: caller
+    /// reuses `out`.
     fn ctx_bytes_into(&self, order: usize, out: &mut Vec<u8>) {
         out.clear();
         if order == 0 || self.history_len == 0 {
@@ -183,16 +193,10 @@ impl PpmModel {
         }
         let take = order.min(self.history_len);
         let cap = self.history.len();
-        let start = if self.history_len < cap { 0 } else { self.head };
         out.reserve(take);
         for i in 0..take {
-            out.push(self.history[(start + i) % cap]);
+            out.push(self.history[(self.head + cap - 1 - i) % cap]);
         }
-    }
-
-    /// PPM*C escape count: `D + 1`.
-    fn escape_count(d: usize) -> u32 {
-        u32::try_from(d).unwrap_or(0) + 1
     }
 
     /// 16-bit probability for "is the byte s_i?" given current
@@ -213,9 +217,11 @@ impl PpmModel {
         // Walk the trie to find the deepest node for our current context.
         let (deepest_node, _depth) = self.tree.walk(&scratch);
 
-        // Walk UP via suffix links, trying each order.
+        // Walk UP via suffix links, trying each order. Symbols seen at
+        // a higher context that escaped are excluded from lower orders.
         let mut current = deepest_node;
         let mut resolved = false;
+        let mut excluded = [false; 256];
 
         while !current.is_null() {
             // Snapshot the symbol table for this node.
@@ -223,8 +229,22 @@ impl PpmModel {
                 let entry = self.tree.node(current);
                 entry.freqs.iter().map(|f| (f.symbol, f.freq)).collect()
             };
-            if snap_freqs.is_empty() {
-                // No symbols at this node — implicit escape, no bits.
+            let node_escape = self.tree.node(current).escape_freq;
+            let mut d = 0usize;
+            let mut weight: u32 = 0;
+            let mut pos: Option<usize> = None;
+            for (i, (sym, c)) in snap_freqs.iter().enumerate() {
+                if excluded[usize::from(*sym)] {
+                    continue;
+                }
+                d += 1;
+                weight += u32::from(*c);
+                if *sym == byte {
+                    pos = Some(i);
+                }
+            }
+            if d == 0 {
+                // No symbols available at this node — implicit escape.
                 let next = self.tree.node(current).suffix;
                 if next.is_null() || next == current {
                     break;
@@ -233,14 +253,13 @@ impl PpmModel {
                 continue;
             }
 
-            let total: u32 = snap_freqs.iter().map(|(_, c)| u32::from(*c)).sum::<u32>()
-                + Self::escape_count(snap_freqs.len());
-            let mut remaining = total;
-
-            let pos = snap_freqs.iter().position(|(s, _)| *s == byte);
+            let mut remaining = weight + node_escape.max(1);
             match pos {
                 Some(k) => {
-                    for (i, (_sym, c)) in snap_freqs.iter().enumerate() {
+                    for (i, (sym, c)) in snap_freqs.iter().enumerate() {
+                        if excluded[usize::from(*sym)] {
+                            continue;
+                        }
                         let c_i = u32::from(*c);
                         let p = Self::prob16(c_i, remaining);
                         if i == k {
@@ -254,13 +273,21 @@ impl PpmModel {
                     break;
                 }
                 None => {
-                    // Emit escape: encode "no" for every symbol.
-                    for (_sym, c) in snap_freqs.iter() {
+                    // Emit escape: encode "no" for every available symbol.
+                    for (sym, c) in snap_freqs.iter() {
+                        if excluded[usize::from(*sym)] {
+                            continue;
+                        }
                         let c_i = u32::from(*c);
                         let p = Self::prob16(c_i, remaining);
                         enc.encode_bit(p, false);
                         remaining = remaining.saturating_sub(c_i);
                     }
+                    for (sym, _) in &snap_freqs {
+                        excluded[usize::from(*sym)] = true;
+                    }
+                    let node = self.tree.node_mut(current);
+                    node.escape_freq = node.escape_freq.saturating_add(1);
                     let next = self.tree.node(current).suffix;
                     if next.is_null() || next == current {
                         break;
@@ -298,13 +325,24 @@ impl PpmModel {
 
         let mut current = deepest_node;
         let mut resolved: Option<u8> = None;
+        let mut excluded = [false; 256];
 
         while !current.is_null() {
             let snap_freqs: Vec<(u8, u16)> = {
                 let entry = self.tree.node(current);
                 entry.freqs.iter().map(|f| (f.symbol, f.freq)).collect()
             };
-            if snap_freqs.is_empty() {
+            let node_escape = self.tree.node(current).escape_freq;
+            let mut d = 0usize;
+            let mut weight: u32 = 0;
+            for (sym, c) in &snap_freqs {
+                if excluded[usize::from(*sym)] {
+                    continue;
+                }
+                d += 1;
+                weight += u32::from(*c);
+            }
+            if d == 0 {
                 let next = self.tree.node(current).suffix;
                 if next.is_null() || next == current {
                     break;
@@ -313,12 +351,13 @@ impl PpmModel {
                 continue;
             }
 
-            let total: u32 = snap_freqs.iter().map(|(_, c)| u32::from(*c)).sum::<u32>()
-                + Self::escape_count(snap_freqs.len());
-            let mut remaining = total;
+            let mut remaining = weight + node_escape.max(1);
             let mut found: Option<u8> = None;
 
             for (sym, c) in snap_freqs.iter() {
+                if excluded[usize::from(*sym)] {
+                    continue;
+                }
                 let c_i = u32::from(*c);
                 let p = Self::prob16(c_i, remaining);
                 if dec.decode_bit(p) {
@@ -333,6 +372,11 @@ impl PpmModel {
                 break;
             }
 
+            for (sym, _) in &snap_freqs {
+                excluded[usize::from(*sym)] = true;
+            }
+            let node = self.tree.node_mut(current);
+            node.escape_freq = node.escape_freq.saturating_add(1);
             let next = self.tree.node(current).suffix;
             if next.is_null() || next == current {
                 break;

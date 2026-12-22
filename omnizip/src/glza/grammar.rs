@@ -137,6 +137,19 @@ fn find_best_substring(seq: &[Symbol]) -> Option<(Vec<Symbol>, u32)> {
     let sa = build_suffix_array(&image);
     let lcp = build_lcp_array(&image, &sa);
 
+    // Map every image boundary position back to its symbol index once
+    // per pass, so candidate alignment checks are O(1) rather than an
+    // O(n) scan from the start of the sequence.
+    let mut boundary_at = vec![u32::MAX; image.len() + 1];
+    {
+        let mut pos = 0usize;
+        boundary_at[0] = 0;
+        for (idx, s) in seq.iter().enumerate() {
+            pos += symbol_img_len(*s);
+            boundary_at[pos] = idx as u32 + 1;
+        }
+    }
+
     // Walk LCP array. For each run of equal-LCP entries, the number of
     // distinct suffixes sharing a prefix of length >= L is the run length.
     // We look for the best candidate.
@@ -188,12 +201,15 @@ fn find_best_substring(seq: &[Symbol]) -> Option<(Vec<Symbol>, u32)> {
         let pattern_len = l;
 
         // Make sure we are not extending across a rule-image boundary in a
-        // way that splits a Rule symbol (a rule is encoded as 2 bytes).
+        // way that splits a Rule symbol (a rule is encoded as 3 bytes).
         // For correctness of replacement, the pattern must begin and end on
         // symbol boundaries.
-        let boundary = symbol_boundary(seq, pattern_start, pattern_len);
-        if let Some((sym_start, sym_len)) = boundary {
-            // Number of symbols covered by this pattern.
+        let start_token = boundary_at.get(pattern_start).copied().unwrap_or(u32::MAX);
+        let end_pos = pattern_start + pattern_len;
+        let end_token = boundary_at.get(end_pos).copied().unwrap_or(u32::MAX);
+        if start_token != u32::MAX && end_token != u32::MAX && end_token > start_token {
+            let sym_start = start_token as usize;
+            let sym_len = (end_token - start_token) as usize;
             let sym_count = sym_len;
             if sym_count >= MIN_RULE_LEN && count >= MIN_OCCURRENCES {
                 let gain = sym_count
@@ -241,40 +257,6 @@ fn symbol_image(seq: &[Symbol]) -> Vec<u8> {
         }
     }
     out
-}
-
-/// Given a byte-image pattern at `[start..start+len]` (a region of the image
-/// returned by [`symbol_image`]), determine whether it aligns to a whole
-/// number of symbols in `seq`. If yes, returns `(symbol_start_index,
-/// symbol_count)`.
-fn symbol_boundary(seq: &[Symbol], img_start: usize, img_len: usize) -> Option<(usize, usize)> {
-    // Walk seq, accumulating image lengths, until we land exactly on
-    // img_start and then on img_start + img_len.
-    let mut pos = 0usize; // current image position
-    let mut sym_idx = 0usize; // current symbol index
-    let n = seq.len();
-
-    // Advance to the symbol whose image starts at img_start.
-    while sym_idx < n && pos < img_start {
-        pos += symbol_img_len(seq[sym_idx]);
-        sym_idx += 1;
-    }
-    if pos != img_start {
-        return None;
-    }
-    let sym_start = sym_idx;
-    let target_end = img_start + img_len;
-    let mut sym_count = 0usize;
-    while sym_idx < n && pos < target_end {
-        pos += symbol_img_len(seq[sym_idx]);
-        sym_idx += 1;
-        sym_count += 1;
-    }
-    if pos == target_end {
-        Some((sym_start, sym_count))
-    } else {
-        None
-    }
 }
 
 /// Length of the byte image of a single symbol.

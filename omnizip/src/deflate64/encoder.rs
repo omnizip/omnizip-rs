@@ -12,24 +12,93 @@
 #![allow(clippy::cast_possible_truncation)]
 
 use crate::deflate64::constants::{
-    END_OF_BLOCK, HASH_SHIFT, HASH_SIZE, MAX_CHAIN_LENGTH, MAX_DISTANCE, MAX_MATCH_LENGTH,
-    MIN_MATCH_LENGTH, NICE_MATCH,
+    END_OF_BLOCK, HASH_SHIFT, HASH_SIZE, MAX_DISTANCE, MAX_MATCH_LENGTH, MIN_MATCH_LENGTH,
 };
 use crate::deflate64::huffman::{distance_encode, length_encode, HuffCode, HuffTable};
 use crate::deflate64::token::Token;
+
+/// Match-finder tuning for a compression level.
+#[derive(Clone, Copy)]
+struct MatchConfig {
+    max_chain: usize,
+    nice_length: usize,
+    lazy: bool,
+}
+
+fn config_for_level(level: u8) -> MatchConfig {
+    // zlib-style level tuning: fast greedy at low levels, lazy
+    // parsing with longer chains and a higher nice threshold at high
+    // levels.
+    match level {
+        0 => MatchConfig {
+            max_chain: 64,
+            nice_length: 32,
+            lazy: false,
+        },
+        1 => MatchConfig {
+            max_chain: 4096,
+            nice_length: 258,
+            lazy: false,
+        },
+        2 => MatchConfig {
+            max_chain: 4096,
+            nice_length: 258,
+            lazy: false,
+        },
+        3 => MatchConfig {
+            max_chain: 4096,
+            nice_length: 258,
+            lazy: false,
+        },
+        4 => MatchConfig {
+            max_chain: 512,
+            nice_length: 128,
+            lazy: true,
+        },
+        5 => MatchConfig {
+            max_chain: 1024,
+            nice_length: 128,
+            lazy: true,
+        },
+        6 => MatchConfig {
+            max_chain: 1024,
+            nice_length: 258,
+            lazy: true,
+        },
+        7 => MatchConfig {
+            max_chain: 2048,
+            nice_length: 258,
+            lazy: true,
+        },
+        _ => MatchConfig {
+            max_chain: 4096,
+            nice_length: 258,
+            lazy: true,
+        },
+    }
+}
 
 /// LZ77 + Huffman encoder for Deflate64.
 pub struct Encoder {
     /// Sliding-window size (64 KB for Deflate64).
     window_size: usize,
+    config: MatchConfig,
 }
 
 impl Encoder {
-    /// Create an encoder with the standard 64 KB Deflate64 window.
+    /// Create an encoder with the standard 64 KB Deflate64 window
+    /// (default level 6 tuning).
     #[must_use]
     pub fn new() -> Self {
+        Self::with_level(6)
+    }
+
+    /// Create an encoder tuned for compression level 0..=9.
+    #[must_use]
+    pub fn with_level(level: u8) -> Self {
         Self {
             window_size: crate::deflate64::constants::DICTIONARY_SIZE,
+            config: config_for_level(level),
         }
     }
 
@@ -63,20 +132,37 @@ impl Encoder {
 
         let mut pos = 0usize;
         while pos < data.len() {
-            if let Some((length, distance)) = self.find_longest_match(data, pos, &head, &prev) {
-                if length >= MIN_MATCH_LENGTH {
-                    tokens.push(Token::Match { length, distance });
-                    // Insert hash entries for every position inside the match
-                    // so future matches can reference them.
-                    for i in 0..length {
-                        let p = pos + i;
-                        if p + MIN_MATCH_LENGTH <= data.len() {
-                            insert_hash(data, p, &mut head, &mut prev, self.window_size);
+            let current = self
+                .find_longest_match(data, pos, &head, &prev)
+                .filter(|&(length, _)| length >= MIN_MATCH_LENGTH);
+            if let Some((length, distance)) = current {
+                // Insert `pos` before the lazy lookahead so a match at
+                // pos+1 may reference it.
+                if pos + MIN_MATCH_LENGTH <= data.len() {
+                    insert_hash(data, pos, &mut head, &mut prev, self.window_size);
+                }
+                if self.config.lazy && length < self.config.nice_length && pos + 1 < data.len() {
+                    if let Some((next_length, _)) =
+                        self.find_longest_match(data, pos + 1, &head, &prev)
+                    {
+                        if next_length > length {
+                            tokens.push(Token::Literal { value: data[pos] });
+                            pos += 1;
+                            continue;
                         }
                     }
-                    pos += length;
-                    continue;
                 }
+                tokens.push(Token::Match { length, distance });
+                // Insert hash entries for the rest of the match so
+                // future matches can reference them.
+                for i in 1..length {
+                    let p = pos + i;
+                    if p + MIN_MATCH_LENGTH <= data.len() {
+                        insert_hash(data, p, &mut head, &mut prev, self.window_size);
+                    }
+                }
+                pos += length;
+                continue;
             }
             tokens.push(Token::Literal { value: data[pos] });
             if pos + MIN_MATCH_LENGTH <= data.len() {
@@ -112,7 +198,7 @@ impl Encoder {
         let max_length = (MAX_MATCH_LENGTH).min(data.len() - pos);
         let mut chain = 0usize;
 
-        while candidate != usize::MAX && chain < MAX_CHAIN_LENGTH {
+        while candidate != usize::MAX && chain < self.config.max_chain {
             let distance = pos - candidate;
             if distance > MAX_DISTANCE {
                 break;
@@ -127,7 +213,7 @@ impl Encoder {
             if length > best_length {
                 best_length = length;
                 best_match = Some((length, distance));
-                if length >= NICE_MATCH {
+                if length >= self.config.nice_length {
                     break;
                 }
             }

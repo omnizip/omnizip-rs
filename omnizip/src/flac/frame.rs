@@ -125,10 +125,16 @@ pub fn decode_frame(
     let _crc8 = reader.read_bits(8);
     let _ = header_end;
 
-    // Decode subframes.
+    // Decode subframes. In left/side, right/side and mid/side stereo
+    // the second (side) channel is one bit wider.
     let mut channels_data = Vec::with_capacity(num_channels as usize);
-    for _ in 0..num_channels {
-        let samples = subframe::decode_subframe(reader, block_size, bps)?;
+    for idx in 0..num_channels {
+        let chan_bps = if (8..=10).contains(&channel_assign) && idx == 1 {
+            bps + 1
+        } else {
+            bps
+        };
+        let samples = subframe::decode_subframe(reader, block_size, chan_bps)?;
         channels_data.push(samples);
     }
 

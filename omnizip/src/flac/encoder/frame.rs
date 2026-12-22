@@ -90,8 +90,9 @@ pub fn encode_frame(
     // Channel assignment (4 bits).
     writer.write_bits(channel_assign, 4);
 
+    let bps = info.bps();
     // Sample size code (3 bits). Same rationale — prefer direct codes.
-    let ss_code = pick_sample_size_code(info.bps());
+    let ss_code = pick_sample_size_code(bps);
     writer.write_bits(ss_code, 3);
 
     // Reserved bit.
@@ -124,9 +125,15 @@ pub fn encode_frame(
     let crc8 = crate::flac::crc::crc8(&writer.as_bytes()[header_start..header_end]);
     writer.write_bits(u64::from(crc8), 8);
 
-    // Subframes.
-    for chan in &best_channels {
-        subframe::encode_subframe(writer, chan, info.bps())?;
+    // Subframes. In left/side, right/side and mid/side stereo the
+    // second (side) channel carries one extra bit.
+    for (idx, chan) in best_channels.iter().enumerate() {
+        let chan_bps = if matches!(channel_assign, CH_LEFT_SIDE..=CH_MID_SIDE) && idx == 1 {
+            bps + 1
+        } else {
+            bps
+        };
+        subframe::encode_subframe(writer, chan, chan_bps)?;
     }
 
     // Byte-align (pad with zero bits).
@@ -194,8 +201,10 @@ fn pick_best_stereo_assignment(left: &[i32], right: &[i32]) -> (Vec<Vec<i32>>, u
 }
 
 /// Quick estimate of the subframe encoding cost: sum of |residual|
-/// after order-1 FIXED prediction. Cheaper than running the full
-/// subframe encoder for each candidate.
+/// after order-2 FIXED prediction (2a - b). Cheaper than running the
+/// full subframe encoder for each candidate, and — unlike order-1 —
+/// reflects the tonal predictability LPC exploits, which is what
+/// makes side-channel assignments win on real stereo.
 fn estimate_subframe_cost(samples: &[i32]) -> u64 {
     if samples.is_empty() {
         return 0;
@@ -203,10 +212,13 @@ fn estimate_subframe_cost(samples: &[i32]) -> u64 {
     if samples.iter().all(|&s| s == samples[0]) {
         return 8; // CONSTANT — very cheap
     }
-    // Order-1 FIXED residual sum.
+    if samples.len() < 3 {
+        return samples.len() as u64 * 2; // no order-2 residual
+    }
+    // Order-2 FIXED residual sum.
     let mut sum: u64 = 0;
-    for i in 1..samples.len() {
-        let residual = samples[i] - samples[i - 1];
+    for i in 2..samples.len() {
+        let residual = samples[i] - 2 * samples[i - 1] + samples[i - 2];
         let mapped = ((residual as u32) << 1) ^ ((residual >> 31) as u32);
         sum += u64::from(mapped) + 2; // ~Rice cost per residual
     }

@@ -67,7 +67,7 @@ impl Codec for Deflate64Codec {
                 max: MAX_LEVEL,
             });
         }
-        let enc = encoder::Encoder::new();
+        let enc = encoder::Encoder::with_level(raw);
         // Wire emission (task 24): real Deflate64 dynamic block that
         // any reference tool extracts. The legacy container's own
         // streams remain readable via the decompress fallback.

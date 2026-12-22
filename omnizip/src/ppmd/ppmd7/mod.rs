@@ -3,11 +3,13 @@
 //! Ported from the Ruby reference at
 //! `omnizip/lib/omnizip/algorithms/ppmd7/`.
 //!
-//! PPM (Prediction by Partial Matching) with PPM*C-style escape.
-//! For each byte: walk context orders from `max_order` down to 1;
-//! at each order look up the byte in the context's symbol table.
-//! On hit, encode the byte's cumulative-frequency slot. On miss,
-//! encode the escape symbol and drop to the next shorter order.
+//! PPM (Prediction by Partial Matching) with context exclusion and an
+//! adaptive per-context escape weight.
+//! For each byte: walk context orders from `max_order` down to 0
+//! (via suffix links = trie parents); at each order look up the byte
+//! in the context's symbol table, skipping symbols excluded by a
+//! higher-order escape. On hit, encode the byte's bit-trial slot run.
+//! On miss, encode the escape and drop to the next shorter order.
 //! The order-(-1) fallback emits 8 equiprobable bits.
 //!
 //! See [`model`] for the prediction model and [`codec`] for the
