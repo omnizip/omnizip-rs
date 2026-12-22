@@ -480,7 +480,7 @@ mod tests {
     fn suffix_chain_visits_shorter_contexts() {
         let mut tree = ContextTree::new(4, 100);
         // Context bytes are most-recent first: [c, b, a] is history "abc".
-        tree.add_to_all_suffixes(&[b'c', b'b', b'a'], b'X', 0);
+        tree.add_observation(&[b'c', b'b', b'a'], b'X', 0);
         let (abc, _) = tree.walk(&[b'c', b'b', b'a']);
         let (bc, _) = tree.walk(&[b'c', b'b']);
         let (c, _) = tree.walk(&[b'c']);
