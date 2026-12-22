@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Correct PPMd context trie, FLAC stereo bps, Deflate64 64K/lazy parsing by @[object]
+
+### Other
+
+- Use add_observation in suffix-chain test by @[object]
+
 ### Other
 
 - Fix unit test invocation and keep integration test at MSRV 1.75 by @[object]
