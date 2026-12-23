@@ -260,7 +260,7 @@ fn write_xz_block(out: &mut Vec<u8>, lzma2_payload: &[u8], dict_size: u32, plain
 
     out.push(0x21); // Filter ID: LZMA2
     out.push(0x01); // Properties size: 1 byte
-    let dict_code = dict_size_to_lzma2_code(dict_size);
+    let dict_code = crate::lzma::lzma2::lzma2_dict_size_to_prop(dict_size);
     out.push(dict_code);
 
     // Pad block header to multiple of 4 (minus 4 for CRC32).
@@ -292,25 +292,6 @@ fn write_xz_block(out: &mut Vec<u8>, lzma2_payload: &[u8], dict_size: u32, plain
     out.extend_from_slice(&check.to_le_bytes());
 
     unpadded
-}
-
-/// Map a `dict_size` in bytes to the LZMA2 1-byte dictionary code./// Map a `dict_size` in bytes to the LZMA2 1-byte dictionary code.
-///
-/// Per the LZMA2 spec: the code is `ceil(log2(dict_size)) - 16` for
-/// dicts >= 4 KB, with code 40 reserved for "4 GiB - 1". Codes 41+ are
-/// invalid.
-fn dict_size_to_lzma2_code(dict_size: u32) -> u8 {
-    if dict_size >= 0xFFFF_FFE0 {
-        return 40;
-    }
-    let log = (dict_size.max(1).next_power_of_two()).trailing_zeros();
-    let code = log.saturating_sub(11); // log2(2048) = 11 -> code 0... actually:
-                                       // spec: bits 0-5 = (dict_size_id), where dict_size_id in [0, 40]
-                                       // Mapping: dict_size = (2 | (bits[0:1])) << (bits[2:6] + 11)
-                                       // For our purposes, use the next_power_of_two's log2 - 11 + 40-ish.
-                                       // Simplest: clamp to [40, 40] for now (always max dict).
-    let _ = code;
-    40
 }
 
 /// Write `value` as a variable-length integer (VLI).
@@ -351,6 +332,27 @@ mod tests {
     fn determinism() {
         let encode_once = || xz_compress(b"determinism").unwrap();
         assert_eq!(encode_once(), encode_once());
+    }
+
+    #[test]
+    fn block_header_declares_requested_dictionary_size() {
+        let input = sample_input(4096);
+        for (dict_size, expected_code) in [
+            (1u32 << 16, 8u8),
+            (1 << 18, 12),
+            (1 << 24, 24),
+            (32 * 1024 * 1024, 26),
+        ] {
+            let opts = LzmaOptions {
+                dict_size,
+                ..LzmaOptions::default()
+            };
+            let stream = xz_compress_with_options(&input, &opts).expect("encode");
+            // Stream header is 12 bytes; the block header's LZMA2
+            // filter property byte sits at offset 16.
+            assert_eq!(stream[16], expected_code, "dict_size={dict_size}");
+            assert_eq!(xz_decompress(&stream).expect("decode"), input);
+        }
     }
 
     fn sample_input(len: usize) -> Vec<u8> {

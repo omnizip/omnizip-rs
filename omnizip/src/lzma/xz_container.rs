@@ -25,7 +25,7 @@
 #![forbid(unsafe_code)]
 
 use crate::lzma::crc32::crc32;
-use crate::lzma::lzma2::decode_lzma2_stream;
+use crate::lzma::lzma2::{decode_lzma2_stream_with_dict, lzma2_dict_size_from_prop};
 use crate::lzma::LzmaError;
 
 /// XZ magic bytes: `\xFD 7 z X Z \x00` (6 bytes).
@@ -333,6 +333,7 @@ fn decode_block(
     let mut bcj_start_offset: u32 = 0;
     let mut delta_distances: Vec<usize> = Vec::new();
     let mut saw_lzma2 = false;
+    let mut lzma2_dict_size: Option<u32> = None;
     let mut header_end = cursor;
     for filter_idx in 0..num_filters {
         let (filter_id, consumed) = read_vli(&input[cursor..])?;
@@ -366,6 +367,7 @@ fn decode_block(
                         ),
                     });
                 }
+                lzma2_dict_size = lzma2_dict_size_from_prop(props[0]);
                 saw_lzma2 = true;
             }
             0x03 => {
@@ -437,7 +439,8 @@ fn decode_block(
     }
 
     let remaining = &input[header_size..];
-    let (decoded, lzma2_consumed) = decode_lzma2_stream(remaining)?;
+    let dict_size = lzma2_dict_size.unwrap_or(1 << 24);
+    let (decoded, lzma2_consumed) = decode_lzma2_stream_with_dict(remaining, dict_size)?;
 
     // Filters unpack in the REVERSE order of the chain: the encoder
     // applies delta/BCJ before LZMA2, so decode applies LZMA2, then
@@ -652,5 +655,45 @@ mod tests {
         assert_eq!(check_size_bytes(1), 4);
         assert_eq!(check_size_bytes(4), 8);
         assert_eq!(check_size_bytes(0x0A), 32);
+    }
+
+    #[test]
+    fn block_header_dictionary_size_bounds_match_distances() {
+        use crate::lzma::encoder::alone::LzmaOptions;
+        use crate::lzma::encoder::xz::xz_compress_with_options;
+        use crate::lzma::lzma2::lzma2_dict_size_to_prop;
+
+        // An input whose tail repeats a 60 KiB block placed 60 KiB back:
+        // with a 64 KiB dictionary the encoder emits a match distance
+        // beyond a 4 KiB window.
+        let mut seed = 0x1234_5678u32;
+        let mut prefix = Vec::with_capacity(60_000);
+        for _ in 0..60_000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            prefix.push((seed >> 24) as u8);
+        }
+        let mut input = prefix.clone();
+        input.extend_from_slice(&prefix[..30_000]);
+
+        let opts = LzmaOptions {
+            dict_size: 1 << 16,
+            ..LzmaOptions::default()
+        };
+        let mut stream = xz_compress_with_options(&input, &opts).expect("encode");
+        assert_eq!(xz_decompress(&stream).expect("decode"), input);
+
+        assert_eq!(stream[16], lzma2_dict_size_to_prop(1 << 16));
+        // Re-declare the block dictionary as 4 KiB (code 0) and fix the
+        // block-header CRC32: the payload now references distances the
+        // declared window cannot hold.
+        stream[16] = 0;
+        let header_size = (usize::from(stream[12]) + 1) * 4;
+        let crc = crc32(&stream[12..12 + header_size - 4]);
+        stream[12 + header_size - 4..12 + header_size].copy_from_slice(&crc.to_le_bytes());
+        let err = xz_decompress(&stream).expect_err("declared 4 KiB window must be enforced");
+        assert!(
+            format!("{err}").contains("dictionary holds 4096"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -47,6 +47,7 @@ impl LzmaState {
     ///
     /// Panics if `index` ≥ [`NUM_STATES`].
     #[must_use]
+    #[inline]
     pub const fn new(index: u8) -> Self {
         assert!((index as usize) < NUM_STATES, "LZMA state must be 0..11");
         Self(index)
@@ -54,32 +55,38 @@ impl LzmaState {
 
     /// The initial state (0 — fresh, no recent history).
     #[must_use]
+    #[inline]
     pub const fn initial() -> Self {
         Self(0)
     }
 
     /// The raw state index (0–11).
     #[must_use]
+    #[inline]
     pub const fn as_u8(self) -> u8 {
         self.0
     }
 
     /// Transition after a literal byte.
+    #[inline]
     pub fn on_literal(&mut self) {
         self.0 = LIT_STATES[usize::from(self.0)];
     }
 
     /// Transition after a full match (new distance).
+    #[inline]
     pub fn on_match(&mut self) {
         self.0 = MATCH_STATES[usize::from(self.0)];
     }
 
     /// Transition after a rep-match (reused distance).
+    #[inline]
     pub fn on_rep(&mut self) {
         self.0 = REP_STATES[usize::from(self.0)];
     }
 
     /// Transition after a short rep (length-0 match at the last distance).
+    #[inline]
     pub fn on_short_rep(&mut self) {
         self.0 = SHORT_REP_STATES[usize::from(self.0)];
     }
@@ -87,6 +94,7 @@ impl LzmaState {
     /// States 0–6 are "literal context": the encoder recently emitted
     /// literals, not deep in a match sequence.
     #[must_use]
+    #[inline]
     pub const fn is_literal_context(self) -> bool {
         self.0 < 7
     }
@@ -94,6 +102,7 @@ impl LzmaState {
     /// States 7–11 are "match context": a match or rep was recently
     /// emitted. The literal coder uses a special "matched literal" path.
     #[must_use]
+    #[inline]
     pub const fn is_match_context(self) -> bool {
         self.0 >= 7
     }
@@ -101,11 +110,13 @@ impl LzmaState {
     /// States 8–11 are "rep context": a rep-match was recently emitted.
     /// `IsRep[state]` selects rep-vs-new-distance.
     #[must_use]
+    #[inline]
     pub const fn is_rep_context(self) -> bool {
         self.0 >= 7
     }
 
     /// Reset to the initial state (0).
+    #[inline]
     pub fn reset(&mut self) {
         self.0 = 0;
     }

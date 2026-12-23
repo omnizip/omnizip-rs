@@ -32,6 +32,7 @@ const LZMA_RC_PRICES: [u8; RC_PRICE_TABLE_SIZE] = [
 
 /// Price of encoding `bit` through a model at `probability`.
 #[must_use]
+#[inline]
 pub fn rc_bit_price(probability: u16, bit: u32) -> u32 {
     let index = (probability ^ ((0u16.wrapping_sub(bit as u16)) & (BIT_MODEL_TOTAL - 1)))
         >> RC_MOVE_REDUCING_BITS;
@@ -40,12 +41,14 @@ pub fn rc_bit_price(probability: u16, bit: u32) -> u32 {
 
 /// Price of encoding a 0 bit.
 #[must_use]
+#[inline]
 pub fn rc_bit_0_price(probability: u16) -> u32 {
     u32::from(LZMA_RC_PRICES[(probability >> RC_MOVE_REDUCING_BITS) as usize])
 }
 
 /// Price of encoding a 1 bit.
 #[must_use]
+#[inline]
 pub fn rc_bit_1_price(probability: u16) -> u32 {
     u32::from(
         LZMA_RC_PRICES[((probability ^ (BIT_MODEL_TOTAL - 1)) >> RC_MOVE_REDUCING_BITS) as usize],
@@ -54,6 +57,7 @@ pub fn rc_bit_1_price(probability: u16) -> u32 {
 
 /// Price of a bit-tree-encoded symbol (top-down, MSB first).
 #[must_use]
+#[inline]
 pub fn rc_bittree_price(probs: &[BitModel], bit_levels: u32, symbol: u32) -> u32 {
     let mut price = 0u32;
     let mut symbol = symbol + (1u32 << bit_levels);
@@ -73,6 +77,7 @@ pub fn rc_bittree_price(probs: &[BitModel], bit_levels: u32, symbol: u32) -> u32
 
 /// Price of a reverse bit-tree-encoded symbol (LSB first).
 #[must_use]
+#[inline]
 pub fn rc_bittree_reverse_price(probs: &[BitModel], bit_levels: u32, symbol: u32) -> u32 {
     let mut price = 0u32;
     let mut symbol = symbol;
@@ -96,6 +101,7 @@ pub fn rc_bittree_reverse_price(probs: &[BitModel], bit_levels: u32, symbol: u32
 
 /// Price of `bits` direct bits.
 #[must_use]
+#[inline]
 pub fn rc_direct_price(bits: u32) -> u32 {
     bits << RC_BIT_PRICE_SHIFT_BITS
 }

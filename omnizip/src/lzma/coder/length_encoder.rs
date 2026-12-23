@@ -39,6 +39,7 @@ pub struct LengthEncoder {
 impl LengthEncoder {
     /// Allocate a fresh encoder for `num_pos_states` position states.
     #[must_use]
+    #[inline]
     pub fn new(num_pos_states: usize) -> Self {
         assert!(num_pos_states > 0, "length coder needs ≥1 position state");
         let low_tree_size = 1usize << (NUM_LEN_LOW_BITS + 1);
@@ -61,6 +62,7 @@ impl LengthEncoder {
     /// Port of `length_update_prices()` in xz's lzma_encoder.c:
     /// recompute the cached price table for `pos_state` from the
     /// current choice/tree models.
+    #[inline]
     pub fn update_prices(&mut self, pos_state: usize) {
         use crate::lzma::range_coder::price::{rc_bit_0_price, rc_bit_1_price, rc_bittree_price};
 
@@ -100,6 +102,7 @@ impl LengthEncoder {
     }
 
     /// Set the number of priced length symbols (`table_size`).
+    #[inline]
     pub fn set_table_size(&mut self, nice_len: u32) {
         // Port of the length-encoder init in lzma_encoder.c:
         // table_size = nice_len + 1 - MATCH_LEN_MIN. hash bytes for
@@ -109,12 +112,14 @@ impl LengthEncoder {
 
     /// Cached price for raw length code `len_code` at `pos_state`.
     #[must_use]
+    #[inline]
     pub fn price(&self, len_code: u32, pos_state: usize) -> u32 {
         self.prices[pos_state * 272 + len_code as usize]
     }
 
     /// Port of the counter decrement in `length()`: refresh the price
     /// table when the countdown hits zero.
+    #[inline]
     pub fn note_encoded(&mut self, pos_state: usize) {
         self.counters[pos_state] = self.counters[pos_state].saturating_sub(1);
         if self.counters[pos_state] == 0 && self.table_size > 0 {
@@ -122,6 +127,7 @@ impl LengthEncoder {
         }
     }
 
+    #[inline]
     pub fn reset_models(&mut self) {
         self.choice.reset();
         self.choice2.reset();
@@ -138,6 +144,7 @@ impl LengthEncoder {
 
     /// Encode a raw length value (callers subtract `MATCH_LEN_MIN`
     /// before passing).
+    #[inline]
     pub fn encode(&mut self, rc: &mut RangeEncoder, raw_length: u32, pos_state: usize) {
         assert!(pos_state < self.num_pos_states);
         let low_tree_size = 1usize << (NUM_LEN_LOW_BITS + 1);

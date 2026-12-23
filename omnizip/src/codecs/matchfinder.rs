@@ -1960,7 +1960,6 @@ impl<'a> Bt4MatchFinder<'a> {
         self.depth
     }
 
-    #[inline]
     fn hash_indexes(&self, pos: usize) -> (usize, usize, usize) {
         let d = self.data;
         let temp = self.crc_table[d[pos] as usize] ^ u32::from(d[pos + 1]);
@@ -2083,53 +2082,20 @@ impl<'a> Bt4MatchFinder<'a> {
             let back = &data[pb..pb + limit];
             let mut len = len0.min(len1) as usize;
 
-            if len < limit {
-                let go_right = if len + 8 <= limit {
-                    let wa = u64::from_le_bytes(back[len..len + 8].try_into().expect("8"));
-                    let wb = u64::from_le_bytes(cur[len..len + 8].try_into().expect("8"));
-                    let x = wa ^ wb;
-                    if x == 0 {
-                        len = Self::match_len_windows(back, cur, (len + 8) as u32, len_limit)
-                            as usize;
-                        if len == limit {
-                            self.son[ptr1] = self.son[pair];
-                            self.son[ptr0] = self.son[pair + 1];
-                            return;
-                        }
-                        if len >= limit {
-                            // `len == limit` handled above; this guard
-                            // only keeps the invariant explicit.
-                            self.son[ptr0] = cur_match;
-                            ptr0 = pair;
-                            cur_match = self.son[ptr0];
-                            len0 = len as u32;
-                            continue;
-                        }
-                        back[len] < cur[len]
-                    } else {
-                        len += (x.trailing_zeros() as usize) >> 3;
-                        back[len] < cur[len]
-                    }
-                } else if back[len] == cur[len] {
-                    len = Self::match_len_windows(back, cur, (len + 1) as u32, len_limit) as usize;
-                    if len == limit {
-                        self.son[ptr1] = self.son[pair];
-                        self.son[ptr0] = self.son[pair + 1];
-                        return;
-                    }
-                    len < limit && back[len] < cur[len]
-                } else {
-                    back[len] < cur[len]
-                };
+            if back[len] == cur[len] {
+                len = Self::match_len_windows(back, cur, (len + 1) as u32, len_limit) as usize;
+                if len == limit {
+                    self.son[ptr1] = self.son[pair];
+                    self.son[ptr0] = self.son[pair + 1];
+                    return;
+                }
+            }
 
-                let write_idx = if go_right { ptr1 } else { ptr0 };
-                self.son[write_idx] = cur_match;
-                let next_idx = pair + usize::from(go_right);
-                cur_match = self.son[next_idx];
-                ptr1 = if go_right { next_idx } else { ptr1 };
-                ptr0 = if go_right { ptr0 } else { next_idx };
-                len1 = if go_right { len as u32 } else { len1 };
-                len0 = if go_right { len0 } else { len as u32 };
+            if back[len] < cur[len] {
+                self.son[ptr1] = cur_match;
+                ptr1 = pair + 1;
+                cur_match = self.son[ptr1];
+                len1 = len as u32;
             } else {
                 self.son[ptr0] = cur_match;
                 ptr0 = pair;
