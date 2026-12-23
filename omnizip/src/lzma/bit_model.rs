@@ -37,6 +37,7 @@ pub struct BitModel {
 impl BitModel {
     /// Create a new model at the initial probability (50% — balanced).
     #[must_use]
+    #[inline]
     pub const fn new() -> Self {
         Self {
             probability: INIT_PROBS,
@@ -46,18 +47,21 @@ impl BitModel {
     /// Create a model at a specific probability. Intended for testing
     /// and for restoring saved state.
     #[must_use]
+    #[inline]
     pub const fn at(probability: u16) -> Self {
         Self { probability }
     }
 
     /// The current probability of a 0 bit, in `[1, TOTAL - 1]`.
     #[must_use]
+    #[inline]
     pub fn probability(&self) -> u16 {
         self.probability
     }
 
     /// The probability of a 1 bit: `TOTAL - probability`.
     #[must_use]
+    #[inline]
     pub fn prob_1(&self) -> u16 {
         BIT_MODEL_TOTAL - self.probability
     }
@@ -66,6 +70,7 @@ impl BitModel {
     ///
     /// - If `bit == 0`: probability increases (shifts toward 0).
     /// - If `bit == 1`: probability decreases (shifts toward 1).
+    #[inline]
     pub fn update(&mut self, bit: u32) {
         if bit == 0 {
             // prob += (TOTAL - prob) >> MOVE_BITS
@@ -78,6 +83,7 @@ impl BitModel {
     }
 
     /// Reset to the initial probability (50%).
+    #[inline]
     pub fn reset(&mut self) {
         self.probability = INIT_PROBS;
     }
@@ -108,6 +114,7 @@ pub struct BitModelArray {
 impl BitModelArray {
     /// Create an array of `len` models, each at the initial probability.
     #[must_use]
+    #[inline]
     pub fn new(len: usize) -> Self {
         Self {
             models: (0..len).map(|_| BitModel::new()).collect(),
@@ -119,11 +126,13 @@ impl BitModelArray {
     /// # Panics
     ///
     /// Panics if `index >= len`.
+    #[inline]
     pub fn get(&mut self, index: usize) -> &mut BitModel {
         &mut self.models[index]
     }
 
     /// Reset all models to the initial probability.
+    #[inline]
     pub fn reset(&mut self) {
         for m in &mut self.models {
             m.reset();
@@ -132,12 +141,14 @@ impl BitModelArray {
 
     /// The number of models in the array.
     #[must_use]
+    #[inline]
     pub fn len(&self) -> usize {
         self.models.len()
     }
 
     /// Whether the array is empty.
     #[must_use]
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.models.is_empty()
     }

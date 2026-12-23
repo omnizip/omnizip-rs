@@ -112,6 +112,7 @@ pub struct OptimumState {
 
 /// `lzma_memcmplen` — count matching bytes between `a` and `b`,
 /// starting at `start` and capped at `limit` (both absolute indices).
+#[inline]
 fn memcmplen(data: &[u8], a: usize, b: usize, start: u32, limit: u32) -> u32 {
     let mut len = start as usize;
     let limit = limit as usize;
@@ -142,6 +143,7 @@ fn memcmplen(data: &[u8], a: usize, b: usize, start: u32, limit: u32) -> u32 {
     len as u32
 }
 
+#[inline]
 fn not_equal_16(data: &[u8], a: usize, b: usize) -> bool {
     data[a] != data[b] || data[a + 1] != data[b + 1]
 }
@@ -357,16 +359,19 @@ fn helper1(
     Some(len_end)
 }
 
+#[inline]
 fn make_literal(o: &mut Optimal) {
     o.back_prev = u32::MAX;
     o.prev_1_is_literal = false;
 }
 
+#[inline]
 fn make_short_rep(o: &mut Optimal) {
     o.back_prev = 0;
     o.prev_1_is_literal = false;
 }
 
+#[inline]
 fn is_short_rep(o: &Optimal) -> bool {
     o.back_prev == 0
 }
@@ -853,6 +858,7 @@ fn mf_skip(st: &mut OptimumState, input: &[u8], bt: &mut Bt4MatchFinder<'_>, amo
 
 // ---------- price helpers ----------
 
+#[inline]
 fn get_literal_price(
     enc: &Lzma1Encoder,
     position: u32,
@@ -890,11 +896,13 @@ fn get_literal_price(
     }
 }
 
+#[inline]
 fn get_short_rep_price(enc: &Lzma1Encoder, state_idx: usize, is_match_idx: usize) -> u32 {
     rc_bit_0_price(enc.is_rep0[state_idx].probability())
         + rc_bit_0_price(enc.is_rep0_long[is_match_idx].probability())
 }
 
+#[inline]
 fn get_pure_rep_price(
     enc: &Lzma1Encoder,
     rep_index: u32,
@@ -914,6 +922,7 @@ fn get_pure_rep_price(
     }
 }
 
+#[inline]
 fn get_rep_price(
     enc: &Lzma1Encoder,
     rep_index: u32,
@@ -925,6 +934,7 @@ fn get_rep_price(
         + get_pure_rep_price(enc, rep_index, state_idx, pos_state)
 }
 
+#[inline]
 fn get_dist_len_price(
     enc: &Lzma1Encoder,
     st: &OptimumState,

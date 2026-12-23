@@ -34,6 +34,31 @@
 use crate::lzma::decoder::Lzma1Decoder;
 use crate::lzma::LzmaError;
 
+/// Decode an LZMA2 dictionary-size property byte to a dictionary
+/// size in bytes. Returns `None` for the reserved codes 41..=255.
+/// Code 40 denotes the maximum dictionary size (4 GiB − 1).
+#[must_use]
+pub fn lzma2_dict_size_from_prop(prop: u8) -> Option<u32> {
+    if prop > 40 {
+        return None;
+    }
+    if prop == 40 {
+        return Some(u32::MAX);
+    }
+    let base = 2u32 | u32::from(prop & 1);
+    Some(base << (u32::from(prop / 2) + 11))
+}
+
+/// Encode a dictionary size in bytes as the LZMA2 property byte:
+/// the smallest code whose decoded dictionary is at least
+/// `dict_size`, capped at code 40 (4 GiB − 1).
+#[must_use]
+pub fn lzma2_dict_size_to_prop(dict_size: u32) -> u8 {
+    (0..=40u8)
+        .find(|&prop| lzma2_dict_size_from_prop(prop).is_some_and(|sz| sz >= dict_size))
+        .unwrap_or(40)
+}
+
 /// Decode a complete LZMA2 stream. Returns the decoded bytes and the
 /// number of input bytes consumed.
 ///
@@ -299,5 +324,26 @@ mod tests {
         let (out, consumed) = decode_lzma2_stream(&stream).expect("decode");
         assert_eq!(out, b"Hello");
         assert_eq!(consumed, stream.len());
+    }
+
+    #[test]
+    fn dict_property_round_trips() {
+        assert_eq!(lzma2_dict_size_from_prop(0), Some(4096));
+        assert_eq!(lzma2_dict_size_from_prop(1), Some(6144));
+        assert_eq!(lzma2_dict_size_from_prop(24), Some(1 << 24));
+        assert_eq!(lzma2_dict_size_from_prop(26), Some(32 * 1024 * 1024));
+        assert_eq!(lzma2_dict_size_from_prop(40), Some(u32::MAX));
+        assert_eq!(lzma2_dict_size_from_prop(41), None);
+        assert_eq!(lzma2_dict_size_from_prop(255), None);
+
+        assert_eq!(lzma2_dict_size_to_prop(4096), 0);
+        assert_eq!(lzma2_dict_size_to_prop(4097), 1);
+        assert_eq!(lzma2_dict_size_to_prop(1 << 24), 24);
+        assert_eq!(lzma2_dict_size_to_prop(32 * 1024 * 1024), 26);
+        assert_eq!(lzma2_dict_size_to_prop(u32::MAX), 40);
+        for prop in 0..=40u8 {
+            let size = lzma2_dict_size_from_prop(prop).expect("valid prop");
+            assert_eq!(lzma2_dict_size_to_prop(size), prop);
+        }
     }
 }

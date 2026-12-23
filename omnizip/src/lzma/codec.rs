@@ -354,6 +354,10 @@ mod tests {
             .expect("one-shot");
 
         let mut reusable = LzmaCompressor::new();
+        // `LzmaCompressor` keeps the caller's `dict_size` across level
+        // calls; match the codec's default-level (5) preset so the
+        // block-header dictionary property agrees.
+        reusable.options_mut().dict_size = 1 << 23;
         let reusable_out = reusable
             .compress(&input, CompressionLevel::default())
             .expect("reusable");

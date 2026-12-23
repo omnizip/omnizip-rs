@@ -2821,23 +2821,12 @@ fn validate_lzma_params(lc: u32, lp: u32, pb: u32, dict_size: u32) -> Result<(),
 }
 
 fn lzma2_prop_decode(prop: u8) -> Result<u32, String> {
-    if prop > 40 {
-        return Err(format!("invalid LZMA2 property byte {prop}"));
-    }
-    if prop == 40 {
-        return Ok(u32::MAX);
-    }
-    let base = 2u32 | u32::from(prop & 1);
-    Ok(base << (u32::from(prop / 2) + 11))
+    omnizip::lzma::lzma2::lzma2_dict_size_from_prop(prop)
+        .ok_or_else(|| format!("invalid LZMA2 property byte {prop}"))
 }
 
 fn lzma2_prop_encode(dict_size: u32) -> u8 {
-    for prop in 0..=40u8 {
-        if lzma2_prop_decode(prop).is_ok_and(|sz| sz >= dict_size) {
-            return prop;
-        }
-    }
-    40
+    omnizip::lzma::lzma2::lzma2_dict_size_to_prop(dict_size)
 }
 
 /// Raw LZMA1 stream (no 13-byte `.lzma` header). Used by the Ruby

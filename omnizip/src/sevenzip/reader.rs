@@ -571,8 +571,19 @@ fn decode_coder(
     match coder.method_id {
         method::COPY => Ok(data),
         method::LZMA2 => {
-            let (out, _consumed) = crate::lzma::lzma2::decode_lzma2_stream(&data)
-                .map_err(|e| ArchiveError::InvalidArchive(format!("7z LZMA2: {e}")))?;
+            let dict_size = match coder.properties.first().copied() {
+                Some(prop) => {
+                    crate::lzma::lzma2::lzma2_dict_size_from_prop(prop).ok_or_else(|| {
+                        ArchiveError::InvalidArchive(format!(
+                            "7z LZMA2: invalid dictionary property byte {prop}"
+                        ))
+                    })?
+                }
+                None => 1 << 24,
+            };
+            let (out, _consumed) =
+                crate::lzma::lzma2::decode_lzma2_stream_with_dict(&data, dict_size)
+                    .map_err(|e| ArchiveError::InvalidArchive(format!("7z LZMA2: {e}")))?;
             Ok(out)
         }
         method::LZMA => {
