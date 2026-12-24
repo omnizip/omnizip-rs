@@ -1184,6 +1184,9 @@ pub fn decode(compressed: &[u8]) -> Result<Vec<u8>, &'static str> {
     loop {
         let (mb, next_pos) = parse_metablock_header(compressed, bit_pos)?;
         bit_pos = next_pos;
+        if bit_pos > compressed.len().saturating_mul(8) {
+            return Err("truncated metablock header");
+        }
 
         if mb.is_last_empty {
             break;
@@ -1419,6 +1422,9 @@ fn decode_compressed_metablock(
     // max_backward_distance is passed from the frame header (WBITS-dependent).
 
     while output.len() < mlen {
+        if br.bit_pos() > data.len().saturating_mul(8) {
+            return Err("truncated brotli stream");
+        }
         let cmd_code = cmd_table
             .read_symbol(&mut br)
             .ok_or("invalid command symbol")? as usize;
