@@ -125,10 +125,12 @@ pub fn encode_frame(
     let crc8 = crate::flac::crc::crc8(&writer.as_bytes()[header_start..header_end]);
     writer.write_bits(u64::from(crc8), 8);
 
-    // Subframes. In left/side, right/side and mid/side stereo the
-    // second (side) channel carries one extra bit.
+    // Subframes. The side channel carries one extra bit: index 1 for
+    // left/side and mid/side, index 0 for right/side (per FLAC spec,
+    // right/side stores channel 0 = side, channel 1 = right).
+    let side_idx = usize::from(channel_assign != CH_RIGHT_SIDE);
     for (idx, chan) in best_channels.iter().enumerate() {
-        let chan_bps = if matches!(channel_assign, CH_LEFT_SIDE..=CH_MID_SIDE) && idx == 1 {
+        let chan_bps = if matches!(channel_assign, CH_LEFT_SIDE..=CH_MID_SIDE) && idx == side_idx {
             bps + 1
         } else {
             bps
@@ -170,7 +172,7 @@ fn pick_best_stereo_assignment(left: &[i32], right: &[i32]) -> (Vec<Vec<i32>>, u
         .collect();
     let ls_cost = estimate_subframe_cost(left) + estimate_subframe_cost(&side);
 
-    // Right/side: channel 0 = right, channel 1 = side = left - right.
+    // Right/side: channel 0 = side = left - right, channel 1 = right.
     let rs_cost = estimate_subframe_cost(right) + estimate_subframe_cost(&side);
 
     // Mid/side: channel 0 = mid = (l+r)>>1, channel 1 = side = l-r.
@@ -191,7 +193,7 @@ fn pick_best_stereo_assignment(left: &[i32], right: &[i32]) -> (Vec<Vec<i32>>, u
         best = (vec![left.to_vec(), side.clone()], CH_LEFT_SIDE, ls_cost);
     }
     if rs_cost < best.2 {
-        best = (vec![right.to_vec(), side.clone()], CH_RIGHT_SIDE, rs_cost);
+        best = (vec![side.clone(), right.to_vec()], CH_RIGHT_SIDE, rs_cost);
     }
     if ms_cost < best.2 {
         best = (vec![mid, side], CH_MID_SIDE, ms_cost);

@@ -96,95 +96,146 @@ pub(crate) fn residuals_i32x8(qlpc: &[i32], shift: i8, samples: &[i32], order: u
     out
 }
 
+/// Scalar LPC prediction at sample position `pos`:
+/// `sum(coeffs[j] * samples[pos - 1 - j])` with wrapping i32
+/// arithmetic. Unrolled across independent accumulators so the
+/// multiply-add latency chain is broken (sum modulo 2^32 is
+/// associative, so the result is bit-identical).
+#[inline]
+pub(crate) fn predict_at(coeffs: &[i32], samples: &[i32], pos: usize) -> i32 {
+    let order = coeffs.len();
+    let mut a0 = 0i32;
+    let mut a1 = 0i32;
+    let mut a2 = 0i32;
+    let mut a3 = 0i32;
+    let mut a4 = 0i32;
+    let mut a5 = 0i32;
+    let mut a6 = 0i32;
+    let mut a7 = 0i32;
+    let mut j = 0usize;
+    while j + 8 <= order {
+        let c: &[i32; 8] = coeffs[j..j + 8].try_into().unwrap();
+        let s: &[i32; 8] = samples[pos - j - 8..pos - j].try_into().unwrap();
+        a0 = a0.wrapping_add(c[0].wrapping_mul(s[7]));
+        a1 = a1.wrapping_add(c[1].wrapping_mul(s[6]));
+        a2 = a2.wrapping_add(c[2].wrapping_mul(s[5]));
+        a3 = a3.wrapping_add(c[3].wrapping_mul(s[4]));
+        a4 = a4.wrapping_add(c[4].wrapping_mul(s[3]));
+        a5 = a5.wrapping_add(c[5].wrapping_mul(s[2]));
+        a6 = a6.wrapping_add(c[6].wrapping_mul(s[1]));
+        a7 = a7.wrapping_add(c[7].wrapping_mul(s[0]));
+        j += 8;
+    }
+    while j + 4 <= order {
+        let c: &[i32; 4] = coeffs[j..j + 4].try_into().unwrap();
+        let s: &[i32; 4] = samples[pos - j - 4..pos - j].try_into().unwrap();
+        a0 = a0.wrapping_add(c[0].wrapping_mul(s[3]));
+        a1 = a1.wrapping_add(c[1].wrapping_mul(s[2]));
+        a2 = a2.wrapping_add(c[2].wrapping_mul(s[1]));
+        a3 = a3.wrapping_add(c[3].wrapping_mul(s[0]));
+        j += 4;
+    }
+    let mut predicted = a0
+        .wrapping_add(a1)
+        .wrapping_add(a2)
+        .wrapping_add(a3)
+        .wrapping_add(a4.wrapping_add(a5).wrapping_add(a6.wrapping_add(a7)));
+    while j < order {
+        predicted = predicted.wrapping_add(coeffs[j].wrapping_mul(samples[pos - 1 - j]));
+        j += 1;
+    }
+    predicted
+}
+
 /// Scalar fallback used when `simd-lpc` is disabled. Identical
 /// arithmetic semantics to the SIMD path so callers don't need to
 /// branch on the feature.
 #[cfg(not(feature = "simd-lpc"))]
 pub(crate) fn residuals_i32x8(qlpc: &[i32], shift: i8, samples: &[i32], order: usize) -> Vec<i32> {
     let n_out = samples.len() - order;
-    let mut out = Vec::with_capacity(n_out);
-    for k in 0..n_out {
-        let pos = k + order;
-        let mut predicted: i32 = 0;
-        for j in 0..order {
-            predicted = predicted.wrapping_add(qlpc[j].wrapping_mul(samples[pos - 1 - j]));
-        }
-        let predicted_shifted = if shift >= 0 {
-            predicted >> shift
+    let mut out = vec![0i32; n_out];
+    let shift_fn = |p: i32| {
+        if shift >= 0 {
+            p >> shift
         } else {
-            predicted << (-shift)
-        };
-        out.push(samples[pos].wrapping_sub(predicted_shifted));
+            p << (-shift)
+        }
+    };
+    let mut i = 0usize;
+    // Four consecutive outputs share one coefficient load; the four
+    // independent accumulator chains hide the multiply-add latency.
+    while i + 4 <= n_out {
+        let pos = i + order;
+        let mut p0 = 0i32;
+        let mut p1 = 0i32;
+        let mut p2 = 0i32;
+        let mut p3 = 0i32;
+        for j in 0..order {
+            let c = qlpc[j];
+            let base = pos + 1 - j;
+            let w = &samples[base - 2..base + 2];
+            p0 = p0.wrapping_add(c.wrapping_mul(w[0]));
+            p1 = p1.wrapping_add(c.wrapping_mul(w[1]));
+            p2 = p2.wrapping_add(c.wrapping_mul(w[2]));
+            p3 = p3.wrapping_add(c.wrapping_mul(w[3]));
+        }
+        out[i] = samples[pos].wrapping_sub(shift_fn(p0));
+        out[i + 1] = samples[pos + 1].wrapping_sub(shift_fn(p1));
+        out[i + 2] = samples[pos + 2].wrapping_sub(shift_fn(p2));
+        out[i + 3] = samples[pos + 3].wrapping_sub(shift_fn(p3));
+        i += 4;
+    }
+    while i < n_out {
+        let pos = i + order;
+        let predicted = predict_at(qlpc, samples, pos);
+        out[i] = samples[pos].wrapping_sub(shift_fn(predicted));
+        i += 1;
     }
     out
 }
 
-/// Compute `sum(samples[i] * samples[i-lag]) for i in lag..n`.
+/// Compute `sum(samples[i] * samples[i-lag]) for i in lag..n` on
+/// windowed f64 samples.
 ///
 /// The outer lag loop is sequential (each lag's result is needed for
-/// Levinson-Durbin), but the inner product is vectorisable.
+/// Levinson-Durbin), but the inner product can be split into
+/// independent accumulators.
 #[cfg(feature = "simd-lpc")]
-pub(crate) fn autocorrelation_lag(samples: &[i32], lag: usize) -> f64 {
+pub(crate) fn autocorrelation_lag(samples: &[f64], lag: usize) -> f64 {
     let n = samples.len();
     if lag >= n {
         return 0.0;
     }
     let count = n - lag;
-    let lanes = 8usize;
-
-    // Vectorised inner product: 8 i32s per iteration, accumulate into
-    // i64x8 to avoid overflow.
-    let mut acc = [0i64; 8];
+    let lanes = 4usize;
+    let mut acc = [0.0f64; 4];
     let mut i = 0usize;
     while i + lanes <= count {
-        let a = [
-            i64::from(samples[i + lag]),
-            i64::from(samples[i + lag + 1]),
-            i64::from(samples[i + lag + 2]),
-            i64::from(samples[i + lag + 3]),
-            i64::from(samples[i + lag + 4]),
-            i64::from(samples[i + lag + 5]),
-            i64::from(samples[i + lag + 6]),
-            i64::from(samples[i + lag + 7]),
-        ];
-        let b = [
-            i64::from(samples[i]),
-            i64::from(samples[i + 1]),
-            i64::from(samples[i + 2]),
-            i64::from(samples[i + 3]),
-            i64::from(samples[i + 4]),
-            i64::from(samples[i + 5]),
-            i64::from(samples[i + 6]),
-            i64::from(samples[i + 7]),
-        ];
-        for k in 0..8 {
-            acc[k] += a[k] * b[k];
+        for k in 0..lanes {
+            acc[k] += samples[i + lag + k] * samples[i + k];
         }
         i += lanes;
     }
-
-    // Tail: scalar.
-    let mut sum: i64 = acc.iter().sum();
+    let mut sum = acc[0] + acc[1] + acc[2] + acc[3];
     while i < count {
-        sum += i64::from(samples[i + lag]) * i64::from(samples[i]);
+        sum += samples[i + lag] * samples[i];
         i += 1;
     }
-
-    sum as f64
+    sum
 }
 
 /// Scalar fallback for [`autocorrelation_lag`].
 #[cfg(not(feature = "simd-lpc"))]
-pub(crate) fn autocorrelation_lag(samples: &[i32], lag: usize) -> f64 {
+pub(crate) fn autocorrelation_lag(samples: &[f64], lag: usize) -> f64 {
     let n = samples.len();
     if lag >= n {
         return 0.0;
     }
-    let mut sum: i64 = 0;
+    let mut sum: f64 = 0.0;
     for i in lag..n {
-        sum += i64::from(samples[i]) * i64::from(samples[i - lag]);
+        sum += samples[i] * samples[i - lag];
     }
-    sum as f64
+    sum
 }
 
 #[cfg(test)]
@@ -220,14 +271,14 @@ mod tests {
 
     #[test]
     fn autocorrelation_simd_matches_scalar() {
-        let samples: Vec<i32> = (0..300)
-            .map(|i| ((i as f64 * 0.07).sin() * 5000.0) as i32)
+        let samples: Vec<f64> = (0..300)
+            .map(|i| ((i as f64 * 0.07).sin() * 5000.0) as f64)
             .collect();
         for lag in 0..16 {
             let got = autocorrelation_lag(&samples, lag);
             let mut want = 0.0;
             for i in lag..samples.len() {
-                want += samples[i] as f64 * samples[i - lag] as f64;
+                want += samples[i] * samples[i - lag];
             }
             let rel_err = (got - want).abs() / want.abs().max(1.0);
             assert!(

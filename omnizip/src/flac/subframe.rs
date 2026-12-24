@@ -115,34 +115,50 @@ fn decode_fixed(
         samples.push(sign_extend(raw, bps));
     }
 
-    // Read Rice-coded residual.
-    let residual = rice::decode_residual(reader, block_size, order as u32)?;
+    // Read Rice-coded residual directly after the warm-up samples.
+    rice::decode_residual_into(reader, block_size, order as u32, &mut samples)?;
 
-    // Apply fixed prediction to reconstruct samples.
+    // Apply fixed prediction in place to reconstruct samples.
     // FIXED prediction coefficients (from FLAC spec):
     // Order 0: pred = 0
     // Order 1: pred = sample[i-1]
     // Order 2: pred = 2*sample[i-1] - sample[i-2]
     // Order 3: pred = 3*sample[i-1] - 3*sample[i-2] + sample[i-3]
     // Order 4: pred = 4*sample[i-1] - 6*sample[i-2] + 4*sample[i-3] - sample[i-4]
-    for (i, &res) in residual.iter().enumerate() {
-        let predicted = match order {
-            0 => 0i64,
-            1 => i64::from(samples[i]),
-            2 => 2 * i64::from(samples[i + 1]) - i64::from(samples[i]),
-            3 => {
-                3 * i64::from(samples[i + 2]) - 3 * i64::from(samples[i + 1])
-                    + i64::from(samples[i])
+    match order {
+        0 => {}
+        1 => {
+            for i in 1..block_size {
+                let p = samples[i - 1];
+                samples[i] = samples[i].wrapping_add(p);
             }
-            4 => {
-                4 * i64::from(samples[i + 3]) - 6 * i64::from(samples[i + 2])
-                    + 4 * i64::from(samples[i + 1])
-                    - i64::from(samples[i])
+        }
+        2 => {
+            for i in 2..block_size {
+                let p = samples[i - 1].wrapping_mul(2).wrapping_sub(samples[i - 2]);
+                samples[i] = samples[i].wrapping_add(p);
             }
-            _ => 0,
-        };
-        let reconstructed = (predicted + i64::from(res)) as i32;
-        samples.push(reconstructed);
+        }
+        3 => {
+            for i in 3..block_size {
+                let p = samples[i - 1]
+                    .wrapping_mul(3)
+                    .wrapping_sub(samples[i - 2].wrapping_mul(3))
+                    .wrapping_add(samples[i - 3]);
+                samples[i] = samples[i].wrapping_add(p);
+            }
+        }
+        4 => {
+            for i in 4..block_size {
+                let p = samples[i - 1]
+                    .wrapping_mul(4)
+                    .wrapping_sub(samples[i - 2].wrapping_mul(6))
+                    .wrapping_add(samples[i - 3].wrapping_mul(4))
+                    .wrapping_sub(samples[i - 4]);
+                samples[i] = samples[i].wrapping_add(p);
+            }
+        }
+        _ => unreachable!(),
     }
 
     Ok(samples)
@@ -187,25 +203,62 @@ fn decode_lpc(
         coeffs.push(coeff);
     }
 
-    // Read Rice-coded residual.
-    let residual = rice::decode_residual(reader, block_size, order as u32)?;
+    // Read Rice-coded residual directly after the warm-up samples.
+    rice::decode_residual_into(reader, block_size, order as u32, &mut samples)?;
 
     // Apply LPC prediction. Per FLAC spec: coeff[j] multiplies the
     // sample at position (current - 1 - j), i.e. coeff[0] = most recent.
     // Uses i32 wrapping arithmetic to match libFLAC's decoder exactly.
-    for (i, &res) in residual.iter().enumerate() {
-        let sample_idx = order + i;
-        let mut predicted: i32 = 0;
-        for (j, &coeff) in coeffs.iter().enumerate() {
-            predicted = predicted.wrapping_add(coeff.wrapping_mul(samples[sample_idx - 1 - j]));
+    // Multiple accumulators break the serialize-add chain so the
+    // multiply-accumulate latency is hidden (sum modulo 2^32 is
+    // associative, so the result is bit-identical).
+    for i in order..block_size {
+        let mut a0 = 0i32;
+        let mut a1 = 0i32;
+        let mut a2 = 0i32;
+        let mut a3 = 0i32;
+        let mut a4 = 0i32;
+        let mut a5 = 0i32;
+        let mut a6 = 0i32;
+        let mut a7 = 0i32;
+        let mut j = 0usize;
+        while j + 8 <= order {
+            let c: &[i32; 8] = coeffs[j..j + 8].try_into().unwrap();
+            let s: &[i32; 8] = samples[i - j - 8..i - j].try_into().unwrap();
+            a0 = a0.wrapping_add(c[0].wrapping_mul(s[7]));
+            a1 = a1.wrapping_add(c[1].wrapping_mul(s[6]));
+            a2 = a2.wrapping_add(c[2].wrapping_mul(s[5]));
+            a3 = a3.wrapping_add(c[3].wrapping_mul(s[4]));
+            a4 = a4.wrapping_add(c[4].wrapping_mul(s[3]));
+            a5 = a5.wrapping_add(c[5].wrapping_mul(s[2]));
+            a6 = a6.wrapping_add(c[6].wrapping_mul(s[1]));
+            a7 = a7.wrapping_add(c[7].wrapping_mul(s[0]));
+            j += 8;
+        }
+        while j + 4 <= order {
+            let c: &[i32; 4] = coeffs[j..j + 4].try_into().unwrap();
+            let s: &[i32; 4] = samples[i - j - 4..i - j].try_into().unwrap();
+            a0 = a0.wrapping_add(c[0].wrapping_mul(s[3]));
+            a1 = a1.wrapping_add(c[1].wrapping_mul(s[2]));
+            a2 = a2.wrapping_add(c[2].wrapping_mul(s[1]));
+            a3 = a3.wrapping_add(c[3].wrapping_mul(s[0]));
+            j += 4;
+        }
+        let mut predicted = a0
+            .wrapping_add(a1)
+            .wrapping_add(a2)
+            .wrapping_add(a3)
+            .wrapping_add(a4.wrapping_add(a5).wrapping_add(a6.wrapping_add(a7)));
+        while j < order {
+            predicted = predicted.wrapping_add(coeffs[j].wrapping_mul(samples[i - 1 - j]));
+            j += 1;
         }
         let predicted_shifted = if lpc_shift >= 0 {
             predicted >> lpc_shift
         } else {
             predicted << (-lpc_shift)
         };
-        let reconstructed = predicted_shifted.wrapping_add(res);
-        samples.push(reconstructed);
+        samples[i] = predicted_shifted.wrapping_add(samples[i]);
     }
 
     Ok(samples)

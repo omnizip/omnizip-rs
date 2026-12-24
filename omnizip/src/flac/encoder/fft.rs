@@ -171,7 +171,7 @@ impl RealFft {
 /// Bit-identical across platforms per the module-level determinism
 /// note.
 #[must_use]
-pub fn autocorrelate_fft(samples: &[i32], max_lag: usize) -> Vec<f64> {
+pub fn autocorrelate_fft(samples: &[f64], max_lag: usize) -> Vec<f64> {
     let n = samples.len();
     if n == 0 {
         return vec![0.0; max_lag + 1];
@@ -184,7 +184,7 @@ pub fn autocorrelate_fft(samples: &[i32], max_lag: usize) -> Vec<f64> {
     let mut re = vec![0.0f64; fft_size];
     let mut im = vec![0.0f64; fft_size];
     for (i, &s) in samples.iter().enumerate() {
-        re[i] = f64::from(s);
+        re[i] = s;
     }
 
     let fft = RealFft::new(fft_size);
@@ -267,7 +267,7 @@ mod tests {
     fn autocorrelate_fft_matches_scalar_for_dc_signal() {
         // For a constant signal of N samples each = V, acf[0] = N*V^2,
         // acf[k] = (N-k)*V^2.
-        let samples: Vec<i32> = vec![100; 64];
+        let samples: Vec<f64> = vec![100.0; 64];
         let max_lag = 8;
         let acf = autocorrelate_fft(&samples, max_lag);
 
@@ -275,7 +275,7 @@ mod tests {
         for lag in 0..=max_lag {
             let mut expected = 0.0;
             for i in lag..samples.len() {
-                expected += samples[i] as f64 * samples[i - lag] as f64;
+                expected += samples[i] * samples[i - lag];
             }
             let rel_err = (acf[lag] - expected).abs() / expected.abs().max(1.0);
             assert!(
@@ -287,8 +287,8 @@ mod tests {
 
     #[test]
     fn autocorrelate_fft_matches_scalar_for_sine() {
-        let samples: Vec<i32> = (0..512)
-            .map(|i| ((i as f64 * 0.07).sin() * 30_000.0) as i32)
+        let samples: Vec<f64> = (0..512)
+            .map(|i| ((i as f64 * 0.07).sin() * 30_000.0) as i32 as f64)
             .collect();
         let max_lag = 16;
         let acf_fft = autocorrelate_fft(&samples, max_lag);
@@ -296,7 +296,7 @@ mod tests {
         for lag in 0..=max_lag {
             let mut expected = 0.0;
             for i in lag..samples.len() {
-                expected += samples[i] as f64 * samples[i - lag] as f64;
+                expected += samples[i] * samples[i - lag];
             }
             let rel_err = (acf_fft[lag] - expected).abs() / expected.abs().max(1.0);
             assert!(
@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn autocorrelate_fft_handles_short_input() {
-        let samples = vec![1, 2, 3, 4];
+        let samples = vec![1.0, 2.0, 3.0, 4.0];
         let acf = autocorrelate_fft(&samples, 4);
         assert_eq!(acf.len(), 5);
         // acf[0] = 1+4+9+16 = 30.
