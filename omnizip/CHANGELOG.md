@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reject truncated Huffman streams instead of spinning ([#908](https://github.com/omnizip/omnizip-rs/pull/908)) by @[object]
+
 ### Other
 
 - Close ratio and throughput gap vs libFLAC ([#899](https://github.com/omnizip/omnizip-rs/pull/899)) by @[object]
