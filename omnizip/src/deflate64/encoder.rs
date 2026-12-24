@@ -11,11 +11,23 @@
 
 #![allow(clippy::cast_possible_truncation)]
 
+use crate::codecs::Bt4MatchFinder;
 use crate::deflate64::constants::{
     END_OF_BLOCK, HASH_SHIFT, HASH_SIZE, MAX_DISTANCE, MAX_MATCH_LENGTH, MIN_MATCH_LENGTH,
 };
 use crate::deflate64::huffman::{distance_encode, length_encode, HuffCode, HuffTable};
 use crate::deflate64::token::Token;
+
+/// Adaptive block-splitting tuning: units of uncompressed bytes used as
+/// candidate block boundaries, maximum block span in units, and the
+/// estimated dynamic-header cost per block.
+const SPLIT_UNIT_BYTES: usize = 4096;
+const SPLIT_MAX_UNITS: usize = 32;
+/// Estimated dynamic-header cost in Q16 bits (600 bits per block).
+const SPLIT_HEADER_Q16: u64 = 600 * 65_536;
+const PRICE_STRIDE: usize = 286 + 32;
+const LOG_LUT_BITS: u32 = 12;
+const LOG_LUT_SIZE: usize = 1 << LOG_LUT_BITS;
 
 /// Match-finder tuning for a compression level.
 #[derive(Clone, Copy)]
@@ -51,13 +63,13 @@ fn config_for_level(level: u8) -> MatchConfig {
             lazy: false,
         },
         4 => MatchConfig {
-            max_chain: 512,
-            nice_length: 128,
+            max_chain: 1024,
+            nice_length: 258,
             lazy: true,
         },
         5 => MatchConfig {
             max_chain: 1024,
-            nice_length: 128,
+            nice_length: 258,
             lazy: true,
         },
         6 => MatchConfig {
@@ -66,12 +78,12 @@ fn config_for_level(level: u8) -> MatchConfig {
             lazy: true,
         },
         7 => MatchConfig {
-            max_chain: 2048,
+            max_chain: 1024,
             nice_length: 258,
             lazy: true,
         },
         _ => MatchConfig {
-            max_chain: 4096,
+            max_chain: 1024,
             nice_length: 258,
             lazy: true,
         },
@@ -83,6 +95,8 @@ pub struct Encoder {
     /// Sliding-window size (64 KB for Deflate64).
     window_size: usize,
     config: MatchConfig,
+    /// Levels 4+ use dynamic-programming optimal parsing.
+    optimal: bool,
 }
 
 impl Encoder {
@@ -99,6 +113,7 @@ impl Encoder {
         Self {
             window_size: crate::deflate64::constants::DICTIONARY_SIZE,
             config: config_for_level(level),
+            optimal: level >= 4,
         }
     }
 
@@ -117,13 +132,22 @@ impl Encoder {
         }
     }
 
-    /// LZ77 match finding — port of `LZ77Encoder#find_matches`.
-    /// Tokenize for the wire encoder (public within the crate).
-    pub(crate) fn tokenize(&self, data: &[u8]) -> Vec<Token> {
-        self.find_matches(data)
+    /// Tokenize for the wire encoder: returns the token stream plus token
+    /// index boundaries of the adaptive blocks (empty for fixed-size
+    /// splitting by the wire writer).
+    pub(crate) fn tokenize_blocks(&self, data: &[u8]) -> (Vec<Token>, Vec<usize>) {
+        if self.optimal {
+            self.optimal_parse_blocks(data)
+        } else {
+            (self.find_matches_lazy(data), Vec::new())
+        }
     }
 
     fn find_matches(&self, data: &[u8]) -> Vec<Token> {
+        self.tokenize_blocks(data).0
+    }
+
+    fn find_matches_lazy(&self, data: &[u8]) -> Vec<Token> {
         let mut tokens = Vec::new();
         // Hash chain: `head[hash]` = most recent position with that hash;
         // `prev[pos % window]` = previous position in the same hash chain.
@@ -170,6 +194,150 @@ impl Encoder {
             }
             pos += 1;
         }
+        tokens
+    }
+
+    fn optimal_parse_blocks(&self, data: &[u8]) -> (Vec<Token>, Vec<usize>) {
+        if data.len() < MIN_MATCH_LENGTH {
+            return (self.find_matches_lazy(data), Vec::new());
+        }
+        let seed = self.find_matches_lazy(data);
+        let (blocks, seed_ranges) = split_blocks(&seed);
+        let depth = u32::try_from(self.config.max_chain / 2)
+            .unwrap_or(512)
+            .clamp(16, 512);
+        let window = u32::try_from(self.window_size).unwrap_or(65_536);
+        let nice = u32::try_from(self.config.nice_length)
+            .unwrap_or(258)
+            .clamp(4, 273);
+        let mut previous: Vec<Vec<Token>> = Vec::new();
+        let mut have_previous = false;
+        for _iter in 0..2 {
+            let mut bt = Bt4MatchFinder::new(data, window, nice, depth);
+            let mut ladder: Vec<(u32, u32)> = Vec::new();
+            let mut current: Vec<Vec<Token>> = Vec::with_capacity(blocks.len());
+            for (idx, (start, end)) in blocks.iter().enumerate() {
+                let (lit_price, dist_price) = if have_previous {
+                    price_model(&previous[idx])
+                } else {
+                    let (ts, te) = seed_ranges[idx];
+                    price_model(&seed[ts..te])
+                };
+                current.push(self.dp_parse_block(
+                    data,
+                    *start,
+                    *end,
+                    &mut bt,
+                    &mut ladder,
+                    &lit_price,
+                    &dist_price,
+                ));
+            }
+            previous = current;
+            have_previous = true;
+        }
+        let mut tokens: Vec<Token> = Vec::with_capacity(seed.len());
+        let mut block_ends: Vec<usize> = Vec::with_capacity(blocks.len());
+        for block in &previous {
+            tokens.extend_from_slice(block);
+            block_ends.push(tokens.len());
+        }
+        if tokens.is_empty() {
+            return (self.find_matches_lazy(data), Vec::new());
+        }
+        (tokens, block_ends)
+    }
+
+    /// Dynamic-programming parse of one block `[start, end)` with the
+    /// shared BT4 finder walked sequentially across blocks. Work is
+    /// bounded by `(end - start) * MAX_MATCH_LENGTH` transitions.
+    #[allow(clippy::too_many_arguments)]
+    fn dp_parse_block(
+        &self,
+        data: &[u8],
+        start: usize,
+        end: usize,
+        bt: &mut Bt4MatchFinder<'_>,
+        ladder: &mut Vec<(u32, u32)>,
+        lit_price: &[u32; 286],
+        dist_price: &[u32; 32],
+    ) -> Vec<Token> {
+        const LITERAL: u32 = u32::MAX;
+        const INF: u32 = u32::MAX / 2;
+        let n = end - start;
+        let mut cost = vec![INF; n + 1];
+        let mut choice = vec![LITERAL; n + 1];
+        cost[0] = 0;
+
+        let mut len_price = [0u32; MAX_MATCH_LENGTH + 1];
+        for len in MIN_MATCH_LENGTH..=MAX_MATCH_LENGTH {
+            let (code, _, bits) = crate::deflate64::wire::wire_length_encode(len);
+            len_price[len] = lit_price[code] + u32::from(bits);
+        }
+
+        for i in 0..n {
+            let pos = start + i;
+            let base = cost[i];
+            let lit_cost = base + lit_price[usize::from(data[pos])];
+            if lit_cost < cost[i + 1] {
+                cost[i + 1] = lit_cost;
+                choice[i + 1] = LITERAL;
+            }
+            if pos + 4 > data.len() {
+                continue;
+            }
+            ladder.clear();
+            bt.find(pos, ladder);
+            let max_possible = MAX_MATCH_LENGTH.min(n - i);
+            let mut prev_end = MIN_MATCH_LENGTH - 1;
+            for &(match_len, dist0) in ladder.iter() {
+                let match_len = match_len as usize;
+                if match_len < MIN_MATCH_LENGTH {
+                    continue;
+                }
+                let dist = dist0 as usize + 1;
+                if dist > MAX_DISTANCE {
+                    break;
+                }
+                let match_end = match_len.min(max_possible);
+                if match_end < MIN_MATCH_LENGTH || match_end < prev_end + 1 {
+                    continue;
+                }
+                let (dcode, _, dbits) = crate::deflate64::wire::wire_distance_encode(dist);
+                let dist_cost = dist_price[dcode] + u32::from(dbits);
+                let encoded_dist = u32::try_from(dist).unwrap_or(0) << 9;
+                for len in (prev_end + 1)..=match_end {
+                    let total = base + len_price[len] + dist_cost;
+                    let dest = i + len;
+                    if total < cost[dest] {
+                        cost[dest] = total;
+                        choice[dest] = encoded_dist | len as u32;
+                    }
+                }
+                prev_end = match_end;
+                if prev_end >= max_possible {
+                    break;
+                }
+            }
+        }
+
+        let mut tokens = Vec::with_capacity(n / 2);
+        let mut i = n;
+        while i > 0 {
+            let c = choice[i];
+            if c == LITERAL {
+                tokens.push(Token::Literal {
+                    value: data[start + i - 1],
+                });
+                i -= 1;
+            } else {
+                let length = (c & 0x1FF) as usize;
+                let distance = (c >> 9) as usize;
+                tokens.push(Token::Match { length, distance });
+                i -= length;
+            }
+        }
+        tokens.reverse();
         tokens
     }
 
@@ -273,6 +441,197 @@ impl Default for Encoder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Partition the seed token stream into blocks by minimizing estimated
+/// per-block Huffman cost (Shannon entropy + header estimate) with a DP
+/// over fixed-size byte units. Work is bounded by
+/// `units * SPLIT_MAX_UNITS * 318`.
+fn split_blocks(tokens: &[Token]) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let mut units: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut tok_start = 0usize;
+    let mut unit_start_byte = 0usize;
+    let mut byte = 0usize;
+    for (i, t) in tokens.iter().enumerate() {
+        byte += match *t {
+            Token::Literal { .. } => 1,
+            Token::Match { length, .. } => length,
+        };
+        if byte - unit_start_byte >= SPLIT_UNIT_BYTES {
+            units.push((tok_start, i + 1, unit_start_byte, byte));
+            tok_start = i + 1;
+            unit_start_byte = byte;
+        }
+    }
+    if tok_start < tokens.len() {
+        units.push((tok_start, tokens.len(), unit_start_byte, byte));
+    }
+    if units.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let n = units.len();
+    let mut pref = vec![0u32; (n + 1) * PRICE_STRIDE];
+    let mut lit_totals = vec![0u64; n + 1];
+    let mut dist_totals = vec![0u64; n + 1];
+    for u in 0..n {
+        let prev_off = u * PRICE_STRIDE;
+        let cur_off = (u + 1) * PRICE_STRIDE;
+        let (before, after) = pref.split_at_mut(cur_off);
+        after[..PRICE_STRIDE].copy_from_slice(&before[prev_off..prev_off + PRICE_STRIDE]);
+        lit_totals[u + 1] = lit_totals[u];
+        dist_totals[u + 1] = dist_totals[u];
+        for t in &tokens[units[u].0..units[u].1] {
+            match *t {
+                Token::Literal { value } => {
+                    pref[cur_off + usize::from(value)] += 1;
+                    lit_totals[u + 1] += 1;
+                }
+                Token::Match { length, distance } => {
+                    let (lc, _, _) = crate::deflate64::wire::wire_length_encode(length);
+                    pref[cur_off + lc] += 1;
+                    let (dc, _, _) = crate::deflate64::wire::wire_distance_encode(distance);
+                    pref[cur_off + 286 + dc] += 1;
+                    lit_totals[u + 1] += 1;
+                    dist_totals[u + 1] += 1;
+                }
+            }
+        }
+    }
+    let log_lut = build_log_lut();
+    let mut dp = vec![u64::MAX / 4; n + 1];
+    let mut prev_cut = vec![0usize; n + 1];
+    dp[0] = 0;
+    for j in 1..=n {
+        let i_min = j.saturating_sub(SPLIT_MAX_UNITS);
+        for i in i_min..j {
+            let cost = range_cost(&pref, &lit_totals, &dist_totals, &log_lut, i, j);
+            let cand = dp[i] + cost + SPLIT_HEADER_Q16;
+            if cand < dp[j] {
+                dp[j] = cand;
+                prev_cut[j] = i;
+            }
+        }
+    }
+    let mut cuts = Vec::new();
+    let mut j = n;
+    while j > 0 {
+        let i = prev_cut[j];
+        cuts.push((i, j));
+        j = i;
+    }
+    cuts.reverse();
+    let mut blocks = Vec::with_capacity(cuts.len());
+    let mut ranges = Vec::with_capacity(cuts.len());
+    for (i, j) in cuts {
+        blocks.push((units[i].2, units[j - 1].3));
+        ranges.push((units[i].0, units[j - 1].1));
+    }
+    (blocks, ranges)
+}
+
+/// Exact integer log2 in Q16 fractional bits via repeated squaring
+/// (deterministic across platforms and Rust versions).
+fn log2_q16(x: u64) -> u32 {
+    debug_assert!(x > 0);
+    let e = 63 - x.leading_zeros();
+    if e >= 62 {
+        return e << 16;
+    }
+    let mut m: u128 = u128::from(x) << (62 - e);
+    let mut frac: u32 = 0;
+    for _ in 0..16 {
+        m = (m * m) >> 62;
+        frac <<= 1;
+        if m >= (2u128 << 62) {
+            frac |= 1;
+            m >>= 1;
+        }
+    }
+    (e << 16) | frac
+}
+
+fn build_log_lut() -> Vec<u32> {
+    (0..LOG_LUT_SIZE)
+        .map(|j| log2_q16((1u64 << LOG_LUT_BITS) + j as u64) - (LOG_LUT_BITS << 16))
+        .collect()
+}
+
+#[inline]
+fn log2_q16_fast(x: u64, lut: &[u32]) -> u32 {
+    if x == 0 {
+        return 0;
+    }
+    let e = 63 - x.leading_zeros();
+    if e <= LOG_LUT_BITS {
+        return log2_q16(x);
+    }
+    let shift = e - LOG_LUT_BITS;
+    let idx = ((x >> shift) & ((1u64 << LOG_LUT_BITS) - 1)) as usize;
+    (e << 16) | lut[idx.min(LOG_LUT_SIZE - 1)]
+}
+
+fn range_cost(
+    pref: &[u32],
+    lit_totals: &[u64],
+    dist_totals: &[u64],
+    log_lut: &[u32],
+    i: usize,
+    j: usize,
+) -> u64 {
+    let mut bits: u64 = 0;
+    let a = i * PRICE_STRIDE;
+    let b = j * PRICE_STRIDE;
+    let lit_total = lit_totals[j] - lit_totals[i];
+    if lit_total > 0 {
+        let lt = log2_q16_fast(lit_total, log_lut);
+        for s in 0..286 {
+            let c = u64::from(pref[b + s] - pref[a + s]);
+            if c > 0 {
+                let lc = log2_q16_fast(c, log_lut);
+                bits += c * u64::from(lt.saturating_sub(lc));
+            }
+        }
+    }
+    let dist_total = dist_totals[j] - dist_totals[i];
+    if dist_total > 0 {
+        let dt = log2_q16_fast(dist_total, log_lut);
+        for s in 286..PRICE_STRIDE {
+            let c = u64::from(pref[b + s] - pref[a + s]);
+            if c > 0 {
+                let lc = log2_q16_fast(c, log_lut);
+                bits += c * u64::from(dt.saturating_sub(lc));
+            }
+        }
+    }
+    bits
+}
+
+fn price_model(tokens: &[Token]) -> ([u32; 286], [u32; 32]) {
+    let mut lit_freq = [0u32; 286];
+    let mut dist_freq = [0u32; 32];
+    lit_freq[usize::from(END_OF_BLOCK)] += 1;
+    for token in tokens {
+        match *token {
+            Token::Literal { value } => lit_freq[usize::from(value)] += 1,
+            Token::Match { length, distance } => {
+                let (lc, _, _) = crate::deflate64::wire::wire_length_encode(length);
+                lit_freq[lc] += 1;
+                let (dc, _, _) = crate::deflate64::wire::wire_distance_encode(distance);
+                dist_freq[dc] += 1;
+            }
+        }
+    }
+    let lit_lengths = crate::codecs::huffman::HuffmanLengths::build(&lit_freq, 15).lengths;
+    let dist_lengths = crate::codecs::huffman::HuffmanLengths::build(&dist_freq, 15).lengths;
+    let mut lit_price = [15u32; 286];
+    for (i, &len) in lit_lengths.iter().enumerate().take(286) {
+        lit_price[i] = if len == 0 { 15 } else { u32::from(len) };
+    }
+    let mut dist_price = [15u32; 32];
+    for (i, &len) in dist_lengths.iter().enumerate().take(32) {
+        dist_price[i] = if len == 0 { 15 } else { u32::from(len) };
+    }
+    (lit_price, dist_price)
 }
 
 /// The output of a successful encode: the two Huffman tables and the
