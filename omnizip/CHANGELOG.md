@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Honor xz dictionary property; inline optimal-parser hot paths by @[object]
+
+### Fixed
+
 - Correct PPMd context trie, FLAC stereo bps, Deflate64 64K/lazy parsing by @[object]
 
 ### Other
