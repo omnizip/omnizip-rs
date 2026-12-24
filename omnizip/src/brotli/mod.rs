@@ -421,4 +421,19 @@ mod tests {
         let result = BrotliCodec.decompress(&stream, 100);
         assert!(result.is_err());
     }
+
+    #[test]
+    fn rejects_truncated_stream_instead_of_spinning() {
+        // Nightly fuzz timeout artifact (issue #908): a truncated
+        // Huffman metablock declaring mlen=45057 whose commands keep
+        // emitting zero-length dictionary transforms must error out
+        // once the bitstream is exhausted, not spin forever.
+        let input = [
+            0x00u8, 0x00, 0x0b, 0x00, 0x54, 0x7a, 0x52, 0x0c, 0x12, 0x2c, 0x2c,
+        ];
+        let decoded = decoder::decode(&input);
+        assert!(decoded.is_err(), "truncated stream must not decode");
+        let result = BrotliCodec.decompress(&input, 65536);
+        assert!(result.is_err());
+    }
 }

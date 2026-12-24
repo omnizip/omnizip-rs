@@ -872,6 +872,9 @@ fn finish_metablock_decode(
     let dist_trace = env_hoist("BROTLI_DIST_TRACE");
     let dict_debug = env_hoist("BROTLI_DICT_DEBUG");
     while output.len() < mlen {
+        if br.bit_pos() > data.len().saturating_mul(8) {
+            return Err("truncated brotli stream");
+        }
         // Block-switch handling for insert-copy category.
         if cmd_bt.num_block_types > 1 {
             if cmd_bt.block_length == 0 {
