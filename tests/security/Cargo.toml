@@ -9,7 +9,7 @@ description = "Extraction-security corpus tests"
 publish = false
 
 [dependencies]
-omnizip = { path = "../../omnizip", version = "0.21.140" }
+omnizip = { path = "../../omnizip", version = "0.21.141" }
 
 [lints]
 workspace = true

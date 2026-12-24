@@ -12,5 +12,5 @@ name = "conformance"
 path = "conformance.rs"
 
 [dev-dependencies]
-omnizip = { path = "../../omnizip", version = "0.21.140" }
+omnizip = { path = "../../omnizip", version = "0.21.141" }
 walkdir = "2"
