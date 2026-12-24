@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Streaming readers over Read/Seek for tar, zip, gzip and raw deflate by @[object]
+- Resumable raw-DEFLATE decoder with snapshots by @[object]
+
 ### Fixed
 
 - Honor xz dictionary property; inline optimal-parser hot paths by @[object]
