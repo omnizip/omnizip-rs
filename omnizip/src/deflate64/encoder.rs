@@ -23,6 +23,11 @@ use crate::deflate64::token::Token;
 /// estimated dynamic-header cost per block.
 const SPLIT_UNIT_BYTES: usize = 4096;
 const SPLIT_MAX_UNITS: usize = 32;
+/// Caps the splitter's histogram memory for huge inputs by growing the
+/// candidate unit size instead of the unit count.
+const SPLIT_MAX_TOTAL_UNITS: usize = 2048;
+/// Caps per-block DP memory to roughly 128 KiB where possible.
+const SPLIT_MAX_BLOCK_BYTES: usize = 128 * 1024;
 /// Estimated dynamic-header cost in Q16 bits (600 bits per block).
 const SPLIT_HEADER_Q16: u64 = 600 * 65_536;
 const PRICE_STRIDE: usize = 286 + 32;
@@ -448,6 +453,17 @@ impl Default for Encoder {
 /// over fixed-size byte units. Work is bounded by
 /// `units * SPLIT_MAX_UNITS * 318`.
 fn split_blocks(tokens: &[Token]) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let total_bytes: usize = tokens
+        .iter()
+        .map(|t| match *t {
+            Token::Literal { .. } => 1,
+            Token::Match { length, .. } => length,
+        })
+        .sum();
+    let unit_bytes = SPLIT_UNIT_BYTES.max(total_bytes / SPLIT_MAX_TOTAL_UNITS);
+    let max_units = (SPLIT_MAX_BLOCK_BYTES / unit_bytes)
+        .max(1)
+        .min(SPLIT_MAX_UNITS);
     let mut units: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut tok_start = 0usize;
     let mut unit_start_byte = 0usize;
@@ -457,7 +473,7 @@ fn split_blocks(tokens: &[Token]) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) 
             Token::Literal { .. } => 1,
             Token::Match { length, .. } => length,
         };
-        if byte - unit_start_byte >= SPLIT_UNIT_BYTES {
+        if byte - unit_start_byte >= unit_bytes {
             units.push((tok_start, i + 1, unit_start_byte, byte));
             tok_start = i + 1;
             unit_start_byte = byte;
@@ -502,7 +518,7 @@ fn split_blocks(tokens: &[Token]) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) 
     let mut prev_cut = vec![0usize; n + 1];
     dp[0] = 0;
     for j in 1..=n {
-        let i_min = j.saturating_sub(SPLIT_MAX_UNITS);
+        let i_min = j.saturating_sub(max_units);
         for i in i_min..j {
             let cost = range_cost(&pref, &lit_totals, &dist_totals, &log_lut, i, j);
             let cand = dp[i] + cost + SPLIT_HEADER_Q16;
