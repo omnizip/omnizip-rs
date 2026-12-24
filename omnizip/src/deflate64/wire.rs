@@ -352,7 +352,7 @@ impl BitWriter {
 /// Wire length encoding under Deflate64 semantics: code 285 carries
 /// 16 extra bits over base 3 (lengths 3..=65 538). Standard deflate's
 /// fixed 258 for 285 does not apply.
-fn wire_length_encode(length: usize) -> (usize, u32, u8) {
+pub(crate) fn wire_length_encode(length: usize) -> (usize, u32, u8) {
     let mut idx = 0usize;
     while idx < 28 {
         // length = LEN_START + 3 + extra
@@ -368,7 +368,7 @@ fn wire_length_encode(length: usize) -> (usize, u32, u8) {
     (285, (clamped - 3) as u32, 16)
 }
 
-fn wire_distance_encode(distance: usize) -> (usize, u32, u8) {
+pub(crate) fn wire_distance_encode(distance: usize) -> (usize, u32, u8) {
     // DIST_START is 0-based: wire distance = base + extra + 1.
     for (idx, &base0) in DIST_START.iter().enumerate() {
         let bits = DIST_BITS[idx];
@@ -384,10 +384,72 @@ fn wire_distance_encode(distance: usize) -> (usize, u32, u8) {
     (31, 0, 0)
 }
 
-/// Compress `data` (tokenized) into one final dynamic Deflate64
-/// block. Deterministic: fixed tie-breaking throughout.
+/// Target uncompressed bytes per dynamic block. Splitting lets the
+/// Huffman tables adapt to locally changing statistics while keeping
+/// the 64 KiB LZ window across block boundaries.
+const DEFLATE64_BLOCK_SIZE: usize = 64 * 1024;
+
+/// Compress `data` (tokenized) into one or more dynamic Deflate64
+/// blocks. `block_ends` carries token-index block boundaries chosen by
+/// the adaptive splitter; when empty, blocks split at fixed byte
+/// intervals. Deterministic: fixed tie-breaking throughout.
 #[must_use]
-pub fn deflate64_compress(data: &[u8], tokens: &[crate::deflate64::token::Token]) -> Vec<u8> {
+pub fn deflate64_compress(
+    data: &[u8],
+    tokens: &[crate::deflate64::token::Token],
+    block_ends: &[usize],
+) -> Vec<u8> {
+    let _ = data;
+    let mut bw = BitWriter::new();
+    if tokens.is_empty() {
+        write_dynamic_block(&mut bw, &[], true);
+        return bw.finish();
+    }
+    if !block_ends.is_empty() {
+        let mut blocks: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        for &raw_end in block_ends {
+            let end = raw_end.min(tokens.len());
+            if end > start {
+                blocks.push((start, end));
+                start = end;
+            }
+        }
+        if start < tokens.len() {
+            blocks.push((start, tokens.len()));
+        }
+        if blocks.is_empty() {
+            write_dynamic_block(&mut bw, &[], true);
+        } else {
+            let last_idx = blocks.len() - 1;
+            for (idx, (s, e)) in blocks.iter().enumerate() {
+                write_dynamic_block(&mut bw, &tokens[*s..*e], idx == last_idx);
+            }
+        }
+        return bw.finish();
+    }
+    let mut start = 0usize;
+    let mut block_bytes = 0usize;
+    for (i, token) in tokens.iter().enumerate() {
+        block_bytes += match *token {
+            crate::deflate64::token::Token::Literal { .. } => 1,
+            crate::deflate64::token::Token::Match { length, .. } => length,
+        };
+        let last = i + 1 == tokens.len();
+        if last || block_bytes >= DEFLATE64_BLOCK_SIZE {
+            write_dynamic_block(&mut bw, &tokens[start..=i], last);
+            start = i + 1;
+            block_bytes = 0;
+        }
+    }
+    bw.finish()
+}
+
+fn write_dynamic_block(
+    bw: &mut BitWriter,
+    tokens: &[crate::deflate64::token::Token],
+    bfinal: bool,
+) {
     let mut lit_freq = vec![0u32; 286];
     let mut dist_freq = vec![0u32; 32];
     lit_freq[256] = 1; // end-of-block
@@ -402,7 +464,6 @@ pub fn deflate64_compress(data: &[u8], tokens: &[crate::deflate64::token::Token]
             }
         }
     }
-    let _ = data;
     // Length-limited canonical lengths (15-bit cap).
     let mut lit_lengths = crate::codecs::huffman::HuffmanLengths::build(&lit_freq, 15).lengths;
     lit_lengths.resize(286, 0);
@@ -496,8 +557,7 @@ pub fn deflate64_compress(data: &[u8], tokens: &[crate::deflate64::token::Token]
         hclen -= 1;
     }
 
-    let mut bw = BitWriter::new();
-    bw.put(1, 1); // BFINAL
+    bw.put(u32::from(bfinal), 1); // BFINAL
     bw.put(2, 2); // BTYPE = dynamic
     bw.put((hlit - 257) as u32, 5);
     bw.put((hdist - 1) as u32, 5);
@@ -543,5 +603,4 @@ pub fn deflate64_compress(data: &[u8], tokens: &[crate::deflate64::token::Token]
     if let Some((_, len, code)) = lit_code_of(256) {
         bw.put_code(code, len);
     }
-    bw.finish()
 }

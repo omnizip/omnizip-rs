@@ -71,8 +71,8 @@ impl Codec for Deflate64Codec {
         // Wire emission (task 24): real Deflate64 dynamic block that
         // any reference tool extracts. The legacy container's own
         // streams remain readable via the decompress fallback.
-        let tokens = enc.tokenize(plaintext);
-        Ok(wire::deflate64_compress(plaintext, &tokens))
+        let (tokens, block_ends) = enc.tokenize_blocks(plaintext);
+        Ok(wire::deflate64_compress(plaintext, &tokens, &block_ends))
     }
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
         let expected_us = usize::try_from(expected_len).map_err(|_| OmnizipError::Corrupt {
@@ -267,6 +267,71 @@ mod tests {
                 .expect("decompress");
             assert_eq!(decompressed, data, "level {lvl} round-trip");
         }
+    }
+
+    #[test]
+    fn optimal_parse_handles_pathological_inputs() {
+        let mut state: u32 = 0x9E37_79B9;
+        let random: Vec<u8> = (0..100_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state & 0xFF) as u8
+            })
+            .collect();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("zeros", vec![0u8; 100_000]),
+            (
+                "periodic",
+                b"abcd".iter().copied().cycle().take(100_000).collect(),
+            ),
+            (
+                "text",
+                b"the quick brown fox jumps over the lazy dog. "
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(100_000)
+                    .collect(),
+            ),
+            ("random", random),
+        ];
+        for (name, data) in &cases {
+            for lvl in [1u8, 6, 9] {
+                let compressed = Deflate64Codec
+                    .compress(data, CompressionLevel::new(lvl))
+                    .expect("compress");
+                let out = Deflate64Codec
+                    .decompress(&compressed, data.len() as u32)
+                    .expect("decompress");
+                assert_eq!(&out, data, "{name} level {lvl}");
+            }
+        }
+    }
+
+    #[test]
+    fn optimal_levels_are_monotonic_and_deterministic() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&b"alpha beta gamma delta epsilon.\n".repeat(1000));
+        data.extend_from_slice(&vec![0u8; 20_000]);
+        data.extend_from_slice(&(0..20_000u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
+        let l1 = Deflate64Codec
+            .compress(&data, CompressionLevel::new(1))
+            .unwrap();
+        let l6 = Deflate64Codec
+            .compress(&data, CompressionLevel::new(6))
+            .unwrap();
+        let l9 = Deflate64Codec
+            .compress(&data, CompressionLevel::new(9))
+            .unwrap();
+        assert!(l6.len() <= l1.len(), "L6 {} > L1 {}", l6.len(), l1.len());
+        assert!(l9.len() <= l6.len(), "L9 {} > L6 {}", l9.len(), l6.len());
+        assert_eq!(l6, l9);
+        assert_eq!(
+            Deflate64Codec.decompress(&l9, data.len() as u32).unwrap(),
+            data
+        );
     }
 }
 
