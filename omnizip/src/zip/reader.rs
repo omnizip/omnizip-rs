@@ -6,7 +6,7 @@ use crate::archive_core::crc32;
 use crate::archive_core::{ArchiveEntry, ArchiveError, ArchiveReader};
 use crate::codecs::Codec;
 use crate::codecs::StreamingDecoder;
-use crate::deflate::RawDeflateStreamingDecoder;
+use crate::libdeflate::streaming::RawDeflateStreamingDecoder;
 use crate::zip::{
     CENTRAL_SIG, EOCD_SIG, LOCAL_SIG, METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA,
     METHOD_STORE, METHOD_ZSTD, UNIX_EXTRA_FIELD_TAG, ZIP64_EOCD_SIG, ZIP64_EXTRA_TAG,

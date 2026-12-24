@@ -60,6 +60,9 @@ pub mod deflate;
 pub mod deflate_dynamic;
 pub mod deflate_lz77;
 pub mod inflate;
+pub mod streaming;
+
+pub use streaming::{raw_deflate_reader, RawDeflateReader, RawDeflateStreamingDecoder};
 
 use crate::codecs::{Codec, CodecId, CompressionLevel, OmnizipError};
 
