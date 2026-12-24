@@ -16,6 +16,12 @@ mod streaming;
 
 pub use streaming::DeflateStreamingDecoder;
 
+/// Resumable raw-DEFLATE decoder for zran-style random access: cloneable
+/// checkpoints at input/output offsets (bit position + 32 KiB history
+/// window) and a resume constructor. See
+/// [`crate::libdeflate::inflate::RawDeflateDecoder`].
+pub use crate::libdeflate::inflate::{DecodeProgress, RawDeflateDecoder, RawDeflateSnapshot};
+
 use crate::codecs::{Codec, CodecId, CompressionLevel, OmnizipError};
 
 /// DEFLATE codec. Uses [`omnizip::libdeflate`] internally.
