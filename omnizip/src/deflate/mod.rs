@@ -14,7 +14,9 @@
 
 mod streaming;
 
-pub use streaming::DeflateStreamingDecoder;
+pub use streaming::{
+    raw_deflate_reader, DeflateStreamingDecoder, RawDeflateReader, RawDeflateStreamingDecoder,
+};
 
 /// Resumable raw-DEFLATE decoder for zran-style random access: cloneable
 /// checkpoints at input/output offsets (bit position + 32 KiB history

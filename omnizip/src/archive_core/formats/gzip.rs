@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 use crate::archive_core::error::ArchiveError;
+use crate::codecs::{CodecId, DecoderReader, OmnizipError, StreamingDecoder};
+use crate::libdeflate::inflate::RawDeflateDecoder;
 pub const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
 pub const CM_DEFLATE: u8 = 8;
 
@@ -287,6 +289,290 @@ fn parse_header_at(input: &[u8], start: usize) -> Result<HeaderParts, ArchiveErr
     ))
 }
 
+/// Incremental RFC 1952 gzip decoder: accepts compressed chunks of any
+/// size, emits decoded bytes incrementally, and verifies each member's
+/// CRC32 + ISIZE trailer. Concatenated members are decoded in order.
+pub struct GzipStreamingDecoder {
+    buf: Vec<u8>,
+    buf_base: u64,
+    phase: GzipPhase,
+    header_flags: u8,
+}
+
+enum GzipPhase {
+    Between,
+    Header,
+    ExtraLen,
+    Extra {
+        remaining: usize,
+    },
+    Name,
+    Comment,
+    HeaderCrc,
+    DeflateStart,
+    Deflate {
+        decoder: RawDeflateDecoder,
+        crc_raw: u32,
+        isize: u32,
+    },
+    Trailer {
+        crc_raw: u32,
+        isize: u32,
+    },
+}
+
+impl GzipStreamingDecoder {
+    /// Construct a fresh streaming gzip decoder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            buf_base: 0,
+            phase: GzipPhase::Between,
+            header_flags: 0,
+        }
+    }
+
+    fn enter_next_header_part(&mut self) {
+        if self.header_flags & FEXTRA != 0 {
+            self.header_flags &= !FEXTRA;
+            self.phase = GzipPhase::ExtraLen;
+        } else if self.header_flags & FNAME != 0 {
+            self.header_flags &= !FNAME;
+            self.phase = GzipPhase::Name;
+        } else if self.header_flags & FCOMMENT != 0 {
+            self.header_flags &= !FCOMMENT;
+            self.phase = GzipPhase::Comment;
+        } else if self.header_flags & FHCRC != 0 {
+            self.header_flags &= !FHCRC;
+            self.phase = GzipPhase::HeaderCrc;
+        } else {
+            self.phase = GzipPhase::DeflateStart;
+        }
+    }
+}
+
+impl Default for GzipStreamingDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn gzip_stream_err(reason: impl Into<String>) -> OmnizipError {
+    OmnizipError::DecodeFailed {
+        codec: CodecId::DEFLATE,
+        reason: reason.into(),
+    }
+}
+
+impl StreamingDecoder for GzipStreamingDecoder {
+    #[allow(clippy::too_many_lines)]
+    fn write(&mut self, input: &[u8]) -> Result<Vec<u8>, OmnizipError> {
+        self.buf.extend_from_slice(input);
+        let mut out = Vec::new();
+        let mut chunk = vec![0u8; 32 * 1024];
+        loop {
+            let phase = std::mem::replace(&mut self.phase, GzipPhase::Between);
+            match phase {
+                GzipPhase::Between => {
+                    if self.buf.is_empty() {
+                        self.phase = GzipPhase::Between;
+                        break;
+                    }
+                    self.phase = GzipPhase::Header;
+                }
+                GzipPhase::Header => {
+                    if self.buf.len() < 10 {
+                        self.phase = GzipPhase::Header;
+                        break;
+                    }
+                    if self.buf[..2] != GZIP_MAGIC {
+                        return Err(gzip_stream_err("gzip header: bad magic"));
+                    }
+                    if self.buf[2] != CM_DEFLATE {
+                        return Err(gzip_stream_err(
+                            "gzip header: compression method is not deflate",
+                        ));
+                    }
+                    self.header_flags = self.buf[3];
+                    self.buf.drain(..10);
+                    self.enter_next_header_part();
+                }
+                GzipPhase::ExtraLen => {
+                    if self.buf.len() < 2 {
+                        self.phase = GzipPhase::ExtraLen;
+                        break;
+                    }
+                    let xlen = usize::from(u16::from_le_bytes([self.buf[0], self.buf[1]]));
+                    self.buf.drain(..2);
+                    if xlen == 0 {
+                        self.enter_next_header_part();
+                    } else {
+                        self.phase = GzipPhase::Extra { remaining: xlen };
+                    }
+                }
+                GzipPhase::Extra { mut remaining } => {
+                    if self.buf.is_empty() {
+                        self.phase = GzipPhase::Extra { remaining };
+                        break;
+                    }
+                    let take = remaining.min(self.buf.len());
+                    self.buf.drain(..take);
+                    remaining -= take;
+                    if remaining == 0 {
+                        self.enter_next_header_part();
+                    } else {
+                        self.phase = GzipPhase::Extra { remaining };
+                    }
+                }
+                kind @ (GzipPhase::Name | GzipPhase::Comment) => {
+                    if let Some(end) = self.buf.iter().position(|&b| b == 0) {
+                        self.buf.drain(..=end);
+                        self.enter_next_header_part();
+                    } else {
+                        self.buf.clear();
+                        self.phase = kind;
+                        break;
+                    }
+                }
+                GzipPhase::HeaderCrc => {
+                    if self.buf.len() < 2 {
+                        self.phase = GzipPhase::HeaderCrc;
+                        break;
+                    }
+                    self.buf.drain(..2);
+                    self.enter_next_header_part();
+                }
+                GzipPhase::DeflateStart => {
+                    if self.buf.len() < 2 {
+                        self.phase = GzipPhase::DeflateStart;
+                        break;
+                    }
+                    // Legacy double-header members (written before the
+                    // RFC 1952 fix) carry a second 10-byte gzip header
+                    // before the raw DEFLATE body; skip it like the
+                    // one-shot decoder does.
+                    if self.buf[..2] == GZIP_MAGIC {
+                        if self.buf.len() < 10 {
+                            self.phase = GzipPhase::DeflateStart;
+                            break;
+                        }
+                        self.buf.drain(..10);
+                    }
+                    self.buf_base = 0;
+                    self.phase = GzipPhase::Deflate {
+                        decoder: RawDeflateDecoder::new(),
+                        crc_raw: 0xFFFF_FFFF,
+                        isize: 0,
+                    };
+                }
+                GzipPhase::Deflate {
+                    mut decoder,
+                    mut crc_raw,
+                    mut isize,
+                } => {
+                    let mut finished = false;
+                    loop {
+                        let unread =
+                            usize::try_from(decoder.input_offset().saturating_sub(self.buf_base))
+                                .unwrap_or(self.buf.len())
+                                .min(self.buf.len());
+                        let progress = decoder
+                            .decode(&self.buf[unread..], &mut chunk)
+                            .map_err(|e| gzip_stream_err(e.to_string()))?;
+                        if progress.bytes_written > 0 {
+                            let written = &chunk[..progress.bytes_written];
+                            crc_raw = crate::checksum::crc32_update_raw(crc_raw, written);
+                            let written_len = u32::try_from(written.len())
+                                .map_err(|_| gzip_stream_err("gzip chunk too large"))?;
+                            isize = isize.wrapping_add(written_len);
+                            out.extend_from_slice(written);
+                        }
+                        if decoder.is_finished() {
+                            finished = true;
+                            break;
+                        }
+                        if progress.bytes_consumed == 0 && progress.bytes_written == 0 {
+                            break;
+                        }
+                    }
+                    let safe = decoder.consumed_input_offset();
+                    if safe > self.buf_base {
+                        let drop_n = usize::try_from(safe - self.buf_base)
+                            .unwrap_or(self.buf.len())
+                            .min(self.buf.len());
+                        self.buf.drain(..drop_n);
+                        self.buf_base += drop_n as u64;
+                    }
+                    if finished {
+                        self.buf_base = 0;
+                        self.phase = GzipPhase::Trailer { crc_raw, isize };
+                    } else {
+                        self.phase = GzipPhase::Deflate {
+                            decoder,
+                            crc_raw,
+                            isize,
+                        };
+                        break;
+                    }
+                }
+                GzipPhase::Trailer { crc_raw, isize } => {
+                    if self.buf.len() < 8 {
+                        self.phase = GzipPhase::Trailer { crc_raw, isize };
+                        break;
+                    }
+                    let stored_crc =
+                        u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
+                    let stored_isize =
+                        u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]);
+                    let computed_crc = !crc_raw;
+                    if stored_crc != computed_crc {
+                        return Err(gzip_stream_err(format!(
+                            "gzip CRC32: stored {stored_crc:08X}, computed {computed_crc:08X}"
+                        )));
+                    }
+                    if stored_isize != isize {
+                        return Err(gzip_stream_err(format!(
+                            "gzip ISIZE: stored {stored_isize}, actual {isize}"
+                        )));
+                    }
+                    self.buf.drain(..8);
+                    self.phase = GzipPhase::Between;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn finish(self) -> Result<Vec<u8>, OmnizipError> {
+        if matches!(&self.phase, GzipPhase::Between) && self.buf.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reason = match self.phase {
+            GzipPhase::Deflate { .. } => "unexpected end of DEFLATE input",
+            GzipPhase::Trailer { .. } => "gzip trailer truncated",
+            GzipPhase::Header
+            | GzipPhase::ExtraLen
+            | GzipPhase::Extra { .. }
+            | GzipPhase::Name
+            | GzipPhase::Comment
+            | GzipPhase::HeaderCrc
+            | GzipPhase::DeflateStart => "unexpected end of gzip header",
+            GzipPhase::Between => "unexpected trailing bytes",
+        };
+        Err(gzip_stream_err(reason))
+    }
+}
+
+/// [`std::io::Read`] adapter over a gzip-compressed source.
+pub type GzipReader<R> = DecoderReader<R, GzipStreamingDecoder>;
+
+/// Wrap a gzip-compressed `Read` source in incremental decoding.
+#[must_use]
+pub fn gzip_reader<R: std::io::Read>(reader: R) -> GzipReader<R> {
+    DecoderReader::new(reader, GzipStreamingDecoder::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +628,102 @@ mod tests {
     #[test]
     fn crc_is_standard() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    fn decode_gzip_in_chunks(gz: &[u8], chunk: usize) -> Result<Vec<u8>, OmnizipError> {
+        let mut d = GzipStreamingDecoder::new();
+        let mut got = Vec::new();
+        let mut i = 0;
+        while i < gz.len() {
+            let n = chunk.min(gz.len() - i);
+            got.extend_from_slice(&d.write(&gz[i..i + n])?);
+            i += n;
+        }
+        got.extend_from_slice(&d.finish()?);
+        Ok(got)
+    }
+
+    #[test]
+    fn streaming_decoder_round_trips_across_chunk_sizes() {
+        let payload: Vec<u8> = (0..40_000u32)
+            .map(|i| ((i * 11 + i / 7) % 251) as u8)
+            .collect();
+        let opts = GzipOptions {
+            original_name: Some("payload.bin".into()),
+            ..GzipOptions::default()
+        };
+        let gz = compress(&payload, &opts).unwrap();
+        for chunk in [1usize, 2, 7, 64, 4096, gz.len()] {
+            assert_eq!(
+                decode_gzip_in_chunks(&gz, chunk).unwrap(),
+                payload,
+                "chunk {chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_decoder_handles_multi_member() {
+        let a = compress(b"first member payload", &GzipOptions::default()).unwrap();
+        let b = compress(b"second member payload", &GzipOptions::default()).unwrap();
+        let mut both = a;
+        both.extend_from_slice(&b);
+        for chunk in [1usize, 5, 64] {
+            assert_eq!(
+                decode_gzip_in_chunks(&both, chunk).unwrap(),
+                b"first member payloadsecond member payload"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_decoder_skips_optional_header_fields() {
+        let payload = b"optional header fields payload";
+        let base = compress(payload, &GzipOptions::default()).unwrap();
+        let body = &base[10..base.len() - 8];
+        let mut gz = Vec::new();
+        gz.extend_from_slice(&GZIP_MAGIC);
+        gz.push(CM_DEFLATE);
+        gz.push(FEXTRA | FNAME | FCOMMENT | FHCRC);
+        gz.extend_from_slice(&[0, 0, 0, 0, 0, 3]);
+        gz.extend_from_slice(&4u16.to_le_bytes());
+        gz.extend_from_slice(b"abcd");
+        gz.extend_from_slice(b"name.txt\0");
+        gz.extend_from_slice(b"a comment\0");
+        gz.extend_from_slice(&[0, 0]);
+        gz.extend_from_slice(body);
+        gz.extend_from_slice(&base[base.len() - 8..]);
+        assert_eq!(decompress(&gz).unwrap(), payload);
+        assert_eq!(decode_gzip_in_chunks(&gz, 1).unwrap(), payload);
+    }
+
+    #[test]
+    fn streaming_decoder_detects_crc_and_truncation() {
+        let payload = b"checksum me checksum me";
+        let gz = compress(payload, &GzipOptions::default()).unwrap();
+
+        let mut bad_crc = gz.clone();
+        let trailer = bad_crc.len() - 8;
+        bad_crc[trailer] ^= 0xFF;
+        let err = decode_gzip_in_chunks(&bad_crc, 3).unwrap_err();
+        assert!(err.to_string().contains("CRC32"), "{err}");
+
+        let mut d = GzipStreamingDecoder::new();
+        let cut = gz.len() - 3;
+        d.write(&gz[..cut]).unwrap();
+        assert!(d.finish().is_err());
+
+        assert!(GzipStreamingDecoder::new().finish().unwrap().is_empty());
+    }
+
+    #[test]
+    fn gzip_reader_decodes_over_read() {
+        use std::io::Read;
+        let payload: Vec<u8> = (0..30_000u32).map(|i| (i % 239) as u8).collect();
+        let gz = compress(&payload, &GzipOptions::default()).unwrap();
+        let mut r = gzip_reader(std::io::Cursor::new(gz));
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload);
     }
 }

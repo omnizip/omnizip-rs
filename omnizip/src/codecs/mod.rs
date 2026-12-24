@@ -62,4 +62,4 @@ pub use options::Options;
 pub use parallel_batch::ParallelBatch;
 pub use profile::{Profile, ProfileKind};
 pub use registry::{CodecRegistry, ImplPreference};
-pub use streaming::{StreamingDecoder, StreamingEncoder};
+pub use streaming::{DecoderReader, StreamingDecoder, StreamingEncoder};

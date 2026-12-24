@@ -5,11 +5,15 @@
 use crate::archive_core::crc32;
 use crate::archive_core::{ArchiveEntry, ArchiveError, ArchiveReader};
 use crate::codecs::Codec;
+use crate::codecs::StreamingDecoder;
+use crate::deflate::RawDeflateStreamingDecoder;
 use crate::zip::{
     CENTRAL_SIG, EOCD_SIG, LOCAL_SIG, METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA,
     METHOD_STORE, METHOD_ZSTD, UNIX_EXTRA_FIELD_TAG, ZIP64_EOCD_SIG, ZIP64_EXTRA_TAG,
     ZIP64_LOCATOR_SIG,
 };
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 struct StoredEntry {
@@ -19,6 +23,169 @@ struct StoredEntry {
     crc32: u32,
     compressed_size: u64,
     local_offset: u64,
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_central_directory(cd: &[u8], n_entries: u64) -> Result<Vec<StoredEntry>, ArchiveError> {
+    let mut entries = Vec::with_capacity(n_entries.min(1 << 20) as usize);
+    let mut pos = 0usize;
+    for _ in 0..n_entries {
+        let rec = cd.get(pos..pos + 46).ok_or_else(|| {
+            ArchiveError::InvalidArchive("truncated central directory record".into())
+        })?;
+        if u32::from_le_bytes(rec[0..4].try_into().expect("4")) != CENTRAL_SIG {
+            return Err(ArchiveError::InvalidArchive(
+                "bad central directory signature".into(),
+            ));
+        }
+        let method = u16::from_le_bytes([rec[10], rec[11]]);
+        let dos_time = u16::from_le_bytes([rec[12], rec[13]]);
+        let dos_date = u16::from_le_bytes([rec[14], rec[15]]);
+        let crc = u32::from_le_bytes(rec[16..20].try_into().expect("4"));
+        let mut csize = u32::from_le_bytes(rec[20..24].try_into().expect("4")) as u64;
+        let mut usize_ = u32::from_le_bytes(rec[24..28].try_into().expect("4")) as u64;
+        let name_len = u16::from_le_bytes([rec[28], rec[29]]) as usize;
+        let extra_len = u16::from_le_bytes([rec[30], rec[31]]) as usize;
+        let comment_len = u16::from_le_bytes([rec[32], rec[33]]) as usize;
+        let ext_attrs = u32::from_le_bytes(rec[38..42].try_into().expect("4"));
+        let mut local_off = u32::from_le_bytes(rec[42..46].try_into().expect("4")) as u64;
+
+        let rest = cd
+            .get(pos + 46..pos + 46 + name_len + extra_len)
+            .ok_or_else(|| {
+                ArchiveError::InvalidArchive("truncated central directory name".into())
+            })?;
+        let name = String::from_utf8_lossy(&rest[..name_len]).into_owned();
+
+        // ZIP64 extra field overrides saturated values; the
+        // WinZip AES extra carries strength + real method; the
+        // Info-ZIP unix extra carries a link target (including our
+        // hardlink representation).
+        let mut aes = None;
+        let mut unix_link = None;
+        let mut off = name_len;
+        while off + 4 <= name_len + extra_len {
+            let tag = u16::from_le_bytes([rest[off], rest[off + 1]]);
+            let sz = u16::from_le_bytes([rest[off + 2], rest[off + 3]]) as usize;
+            if tag == crate::zip::aes::AES_EXTRA_TAG {
+                if let Some(body) = rest.get(off + 4..off + 4 + sz) {
+                    aes = crate::zip::aes::parse_extra(body).ok();
+                }
+            }
+            if tag == UNIX_EXTRA_FIELD_TAG {
+                if let Some(body) = rest.get(off + 4..off + 4 + sz) {
+                    unix_link = parse_unix_link_target(body);
+                }
+            }
+            if tag == ZIP64_EXTRA_TAG {
+                let body = &rest[off + 4..(off + 4 + sz).min(rest.len())];
+                let mut b = 0usize;
+                if usize_ == u32::MAX as u64 && b + 8 <= body.len() {
+                    usize_ = u64::from_le_bytes(body[b..b + 8].try_into().expect("8"));
+                    b += 8;
+                }
+                if csize == u32::MAX as u64 && b + 8 <= body.len() {
+                    csize = u64::from_le_bytes(body[b..b + 8].try_into().expect("8"));
+                    b += 8;
+                }
+                if local_off == u32::MAX as u64 && b + 8 <= body.len() {
+                    local_off = u64::from_le_bytes(body[b..b + 8].try_into().expect("8"));
+                }
+            }
+            off += 4 + sz;
+        }
+
+        // DOS directory attribute (Ruby `ATTR_DIRECTORY`),
+        // matching the central directory's `directory?` rule.
+        let is_dir = name.ends_with('/') || ext_attrs & 0x10 != 0;
+        let unix_mode = (ext_attrs >> 16) & 0o7777;
+        let is_symlink = (ext_attrs >> 16) & 0o170000 == 0o120000;
+        let kind = if is_symlink {
+            // Target from the unix extra, or read lazily via the
+            // entry body (Info-ZIP symlink convention).
+            crate::archive_core::EntryKind::Symlink(unix_link.unwrap_or_default())
+        } else if let Some(target) = unix_link.filter(|t| !t.is_empty()) {
+            crate::archive_core::EntryKind::HardLink(target)
+        } else if is_dir {
+            crate::archive_core::EntryKind::Directory
+        } else {
+            crate::archive_core::EntryKind::Regular
+        };
+
+        entries.push(StoredEntry {
+            entry: ArchiveEntry {
+                name,
+                size: Some(usize_),
+                mtime: None,
+                mode: Some(unix_mode),
+                kind,
+                uid: None,
+                gid: None,
+                uname: String::new(),
+                gname: String::new(),
+                method: Some(method),
+                compressed_size: Some(csize),
+                crc32: Some(crc),
+                dos_time: Some(dos_time),
+                dos_date: Some(dos_date),
+                attributes: Some(ext_attrs),
+                has_stream: None,
+                is_empty: None,
+                is_anti: None,
+                nlink: None,
+                dev_major: None,
+                dev_minor: None,
+                rdev_major: None,
+                rdev_minor: None,
+            },
+            method,
+            aes,
+            crc32: crc,
+            compressed_size: csize,
+            local_offset: local_off,
+        });
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(entries)
+}
+
+/// Facts from a local file header needed to locate an entry's payload.
+struct LocalEntryInfo {
+    data_start: u64,
+    flags: u16,
+    compressed_size: u64,
+}
+
+fn parse_local_header_fields(
+    local_offset: u64,
+    header: &[u8; 30],
+    st: &StoredEntry,
+) -> Result<LocalEntryInfo, ArchiveError> {
+    if u32::from_le_bytes(header[0..4].try_into().expect("4")) != LOCAL_SIG {
+        return Err(ArchiveError::InvalidArchive(
+            "bad local header signature".into(),
+        ));
+    }
+    let flags = u16::from_le_bytes([header[6], header[7]]);
+    let name_len = u64::from(u16::from_le_bytes([header[26], header[27]]));
+    let extra_len = u64::from(u16::from_le_bytes([header[28], header[29]]));
+    // Data-descriptor streams (flag bit 3) store sizes only in the
+    // descriptor; fall back to the central directory value.
+    let compressed_size = if flags & 0x0008 != 0 {
+        st.compressed_size
+    } else {
+        u64::from(u32::from_le_bytes(header[18..22].try_into().expect("4")))
+    };
+    let data_start = local_offset
+        .checked_add(30)
+        .and_then(|v| v.checked_add(name_len))
+        .and_then(|v| v.checked_add(extra_len))
+        .ok_or_else(|| ArchiveError::InvalidArchive("local header offset overflow".into()))?;
+    Ok(LocalEntryInfo {
+        data_start,
+        flags,
+        compressed_size,
+    })
 }
 
 /// Reads a ZIP archive held in memory.
@@ -41,147 +208,43 @@ impl ZipReader {
         })?;
         let disk = u16::from_le_bytes([data[eocd_at + 4], data[eocd_at + 5]]);
         let _ = disk;
-        let n_entries = u16::from_le_bytes([data[eocd_at + 10], data[eocd_at + 11]]) as usize;
-        let cd_size =
-            u32::from_le_bytes(data[eocd_at + 12..eocd_at + 16].try_into().expect("4")) as u64;
-        let cd_offset =
-            u32::from_le_bytes(data[eocd_at + 16..eocd_at + 20].try_into().expect("4")) as u64;
+        let n_entries = u64::from(u16::from_le_bytes([data[eocd_at + 10], data[eocd_at + 11]]));
+        let cd_size = u64::from(u32::from_le_bytes(
+            data[eocd_at + 12..eocd_at + 16].try_into().expect("4"),
+        ));
+        let cd_offset = u64::from(u32::from_le_bytes(
+            data[eocd_at + 16..eocd_at + 20].try_into().expect("4"),
+        ));
 
         // ZIP64: locator sits just before the EOCD.
-        let mut n64 = n_entries as u64;
+        let mut n64 = n_entries;
         let mut cd_start = cd_offset;
+        let mut cd_len = cd_size;
         if eocd_at >= 20 {
             let loc = &data[eocd_at - 20..eocd_at];
             if u32::from_le_bytes(loc[0..4].try_into().expect("4")) == ZIP64_LOCATOR_SIG {
-                let z64_off = u64::from_le_bytes(loc[8..16].try_into().expect("8")) as usize;
-                let z = &data[z64_off..];
-                if u32::from_le_bytes(z[0..4].try_into().expect("4")) == ZIP64_EOCD_SIG {
-                    n64 = u64::from_le_bytes(z[32..40].try_into().expect("8"));
-                    cd_start = u64::from_le_bytes(z[48..56].try_into().expect("8"));
-                }
-            }
-        }
-        let _ = cd_size;
-
-        let mut entries = Vec::with_capacity(n64.min(1 << 20) as usize);
-        let mut pos = cd_start as usize;
-        for _ in 0..n64 {
-            let rec = data.get(pos..pos + 46).ok_or_else(|| {
-                ArchiveError::InvalidArchive("truncated central directory record".into())
-            })?;
-            if u32::from_le_bytes(rec[0..4].try_into().expect("4")) != CENTRAL_SIG {
-                return Err(ArchiveError::InvalidArchive(
-                    "bad central directory signature".into(),
-                ));
-            }
-            let method = u16::from_le_bytes([rec[10], rec[11]]);
-            let dos_time = u16::from_le_bytes([rec[12], rec[13]]);
-            let dos_date = u16::from_le_bytes([rec[14], rec[15]]);
-            let crc = u32::from_le_bytes(rec[16..20].try_into().expect("4"));
-            let mut csize = u32::from_le_bytes(rec[20..24].try_into().expect("4")) as u64;
-            let mut usize_ = u32::from_le_bytes(rec[24..28].try_into().expect("4")) as u64;
-            let name_len = u16::from_le_bytes([rec[28], rec[29]]) as usize;
-            let extra_len = u16::from_le_bytes([rec[30], rec[31]]) as usize;
-            let comment_len = u16::from_le_bytes([rec[32], rec[33]]) as usize;
-            let ext_attrs = u32::from_le_bytes(rec[38..42].try_into().expect("4"));
-            let mut local_off = u32::from_le_bytes(rec[42..46].try_into().expect("4")) as u64;
-
-            let rest = data
-                .get(pos + 46..pos + 46 + name_len + extra_len)
-                .ok_or_else(|| {
-                    ArchiveError::InvalidArchive("truncated central directory name".into())
+                let z64_off = u64::from_le_bytes(loc[8..16].try_into().expect("8"));
+                let z64_off = usize::try_from(z64_off).map_err(|_| {
+                    ArchiveError::InvalidArchive("ZIP64 directory offset out of range".into())
                 })?;
-            let name = String::from_utf8_lossy(&rest[..name_len]).into_owned();
-
-            // ZIP64 extra field overrides saturated values; the
-            // WinZip AES extra carries strength + real method; the
-            // Info-ZIP unix extra carries a link target (including our
-            // hardlink representation).
-            let mut aes = None;
-            let mut unix_link = None;
-            let mut off = name_len;
-            while off + 4 <= name_len + extra_len {
-                let tag = u16::from_le_bytes([rest[off], rest[off + 1]]);
-                let sz = u16::from_le_bytes([rest[off + 2], rest[off + 3]]) as usize;
-                if tag == crate::zip::aes::AES_EXTRA_TAG {
-                    if let Some(body) = rest.get(off + 4..off + 4 + sz) {
-                        aes = crate::zip::aes::parse_extra(body).ok();
+                if let Some(z) = data.get(z64_off..z64_off.saturating_add(56)) {
+                    if u32::from_le_bytes(z[0..4].try_into().expect("4")) == ZIP64_EOCD_SIG {
+                        n64 = u64::from_le_bytes(z[32..40].try_into().expect("8"));
+                        cd_len = u64::from_le_bytes(z[40..48].try_into().expect("8"));
+                        cd_start = u64::from_le_bytes(z[48..56].try_into().expect("8"));
                     }
                 }
-                if tag == UNIX_EXTRA_FIELD_TAG {
-                    if let Some(body) = rest.get(off + 4..off + 4 + sz) {
-                        unix_link = parse_unix_link_target(body);
-                    }
-                }
-                if tag == ZIP64_EXTRA_TAG {
-                    let body = &rest[off + 4..(off + 4 + sz).min(rest.len())];
-                    let mut b = 0usize;
-                    if usize_ == u32::MAX as u64 && b + 8 <= body.len() {
-                        usize_ = u64::from_le_bytes(body[b..b + 8].try_into().expect("8"));
-                        b += 8;
-                    }
-                    if csize == u32::MAX as u64 && b + 8 <= body.len() {
-                        csize = u64::from_le_bytes(body[b..b + 8].try_into().expect("8"));
-                        b += 8;
-                    }
-                    if local_off == u32::MAX as u64 && b + 8 <= body.len() {
-                        local_off = u64::from_le_bytes(body[b..b + 8].try_into().expect("8"));
-                    }
-                }
-                off += 4 + sz;
             }
-
-            // DOS directory attribute (Ruby `ATTR_DIRECTORY`),
-            // matching the central directory's `directory?` rule.
-            let is_dir = name.ends_with('/') || ext_attrs & 0x10 != 0;
-            let unix_mode = (ext_attrs >> 16) & 0o7777;
-            let is_symlink = (ext_attrs >> 16) & 0o170000 == 0o120000;
-            let kind = if is_symlink {
-                // Target from the unix extra, or read lazily via the
-                // entry body (Info-ZIP symlink convention).
-                crate::archive_core::EntryKind::Symlink(unix_link.unwrap_or_default())
-            } else if let Some(target) = unix_link.filter(|t| !t.is_empty()) {
-                crate::archive_core::EntryKind::HardLink(target)
-            } else if is_dir {
-                crate::archive_core::EntryKind::Directory
-            } else {
-                crate::archive_core::EntryKind::Regular
-            };
-
-            entries.push(StoredEntry {
-                entry: ArchiveEntry {
-                    name,
-                    size: Some(usize_),
-                    mtime: None,
-                    mode: Some(unix_mode),
-                    kind,
-                    uid: None,
-                    gid: None,
-                    uname: String::new(),
-                    gname: String::new(),
-                    method: Some(method),
-                    compressed_size: Some(csize),
-                    crc32: Some(crc),
-                    dos_time: Some(dos_time),
-                    dos_date: Some(dos_date),
-                    attributes: Some(ext_attrs),
-                    has_stream: None,
-                    is_empty: None,
-                    is_anti: None,
-                    nlink: None,
-                    dev_major: None,
-                    dev_minor: None,
-                    rdev_major: None,
-                    rdev_minor: None,
-                },
-                method,
-                aes,
-                crc32: crc,
-                compressed_size: csize,
-                local_offset: local_off,
-            });
-            pos += 46 + name_len + extra_len + comment_len;
         }
+        let _ = cd_len;
+
+        let cd_start = usize::try_from(cd_start).map_err(|_| {
+            ArchiveError::InvalidArchive("central directory offset out of range".into())
+        })?;
+        let cd = data.get(cd_start..).ok_or_else(|| {
+            ArchiveError::InvalidArchive("central directory offset past end of archive".into())
+        })?;
+        let entries = parse_central_directory(cd, n64)?;
 
         Ok(Self {
             data: data.to_vec(),
@@ -245,28 +308,21 @@ impl ZipReader {
             .entries
             .get(index)
             .ok_or_else(|| ArchiveError::InvalidArchive(format!("no entry {index}")))?;
-        let off = st.local_offset as usize;
+        let off = usize::try_from(st.local_offset)
+            .map_err(|_| ArchiveError::InvalidArchive("local header offset out of range".into()))?;
         let lh = self
             .data
-            .get(off..off + 30)
+            .get(off..off.saturating_add(30))
             .ok_or_else(|| ArchiveError::InvalidArchive("truncated local file header".into()))?;
-        if u32::from_le_bytes(lh[0..4].try_into().expect("4")) != LOCAL_SIG {
-            return Err(ArchiveError::InvalidArchive(
-                "bad local header signature".into(),
-            ));
-        }
-        let name_len = u16::from_le_bytes([lh[26], lh[27]]) as usize;
-        let extra_len = u16::from_le_bytes([lh[28], lh[29]]) as usize;
-        let data_start = off + 30 + name_len + extra_len;
-        // Data-descriptor streams (flag bit 3) store sizes only in the
-        // descriptor; fall back to the central directory value.
-        let flags = u16::from_le_bytes([lh[6], lh[7]]);
-        let csize = if flags & 0x0008 != 0 {
-            st.compressed_size as usize
-        } else {
-            u32::from_le_bytes(lh[18..22].try_into().expect("4")) as usize
-        };
-        Ok((data_start, csize, st.method, flags))
+        let header: [u8; 30] = lh
+            .try_into()
+            .map_err(|_| ArchiveError::InvalidArchive("truncated local file header".into()))?;
+        let info = parse_local_header_fields(st.local_offset, &header, st)?;
+        let data_start = usize::try_from(info.data_start)
+            .map_err(|_| ArchiveError::InvalidArchive("entry data offset out of range".into()))?;
+        let csize = usize::try_from(info.compressed_size)
+            .map_err(|_| ArchiveError::InvalidArchive("entry size out of range".into()))?;
+        Ok((data_start, csize, st.method, info.flags))
     }
 }
 
@@ -305,6 +361,114 @@ mod tests {
     fn rejects_garbage() {
         assert!(ZipReader::from_bytes(b"not a zip at all").is_err());
     }
+
+    fn sample_zip_bytes() -> (Vec<u8>, Vec<Vec<u8>>) {
+        use crate::archive_core::{ArchiveWriter, NewEntry, WriteOptions};
+        use crate::zip::{ZipMethod, ZipWriter};
+        let opts = WriteOptions::deterministic();
+        let hello = b"hello zip streaming\n".repeat(200);
+        let big: Vec<u8> = (0..50_000u32).map(|i| ((i * 13) % 251) as u8).collect();
+        let stored = vec![0x5Au8; 1024];
+        let mut w = ZipWriter::new()
+            .with_method(ZipMethod::Deflate)
+            .with_entry_method("stored.bin", ZipMethod::Store);
+        w.add_file(&NewEntry::file("hello.txt", &opts), &hello, &opts)
+            .unwrap();
+        w.add_file(&NewEntry::file("big.bin", &opts), &big, &opts)
+            .unwrap();
+        w.add_file(&NewEntry::file("stored.bin", &opts), &stored, &opts)
+            .unwrap();
+        let bytes = w.finish_bytes().unwrap();
+        (bytes, vec![hello, big, stored])
+    }
+
+    #[test]
+    fn stream_reader_matches_in_memory_reader() {
+        let (bytes, expected) = sample_zip_bytes();
+        let mut reference = ZipReader::from_bytes(&bytes).unwrap();
+        let ref_entries = reference.entries().unwrap();
+        let mut sr = ZipStreamReader::new(std::io::Cursor::new(&bytes)).unwrap();
+        let s_entries = sr.entries();
+        assert_eq!(s_entries.len(), ref_entries.len());
+        for (i, exp) in expected.iter().enumerate() {
+            assert_eq!(s_entries[i].name, ref_entries[i].name);
+            assert_eq!(sr.read_entry(i).unwrap(), *exp, "read_entry {i}");
+            let mut stream = sr.open_entry(i).unwrap();
+            assert_eq!(stream.entry().name, ref_entries[i].name);
+            let mut got = Vec::new();
+            let mut buf = [0u8; 7];
+            loop {
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(&got, exp, "stream entry {i}");
+            assert_eq!(reference.read_entry(i).unwrap(), *exp);
+        }
+    }
+
+    #[test]
+    fn stream_reader_seeks_to_entries_without_loading_archive() {
+        let (bytes, expected) = sample_zip_bytes();
+        let mut sr = ZipStreamReader::new(std::io::Cursor::new(&bytes)).unwrap();
+        let n = sr.entries().len();
+        let mut last_data = Vec::new();
+        std::io::Read::read_to_end(&mut sr.open_entry(n - 1).unwrap(), &mut last_data).unwrap();
+        assert_eq!(last_data, expected[n - 1]);
+        let mut first_data = Vec::new();
+        std::io::Read::read_to_end(&mut sr.open_entry(0).unwrap(), &mut first_data).unwrap();
+        assert_eq!(first_data, expected[0]);
+    }
+
+    #[test]
+    fn stream_entry_can_be_partially_read_and_dropped() {
+        let (bytes, expected) = sample_zip_bytes();
+        let mut sr = ZipStreamReader::new(std::io::Cursor::new(&bytes)).unwrap();
+        {
+            let mut stream = sr.open_entry(1).unwrap();
+            let mut head = vec![0u8; 10];
+            std::io::Read::read_exact(&mut stream, &mut head).unwrap();
+            assert_eq!(&head[..], &expected[1][..10]);
+        }
+        let mut all = Vec::new();
+        std::io::Read::read_to_end(&mut sr.open_entry(0).unwrap(), &mut all).unwrap();
+        assert_eq!(all, expected[0]);
+    }
+
+    #[test]
+    fn stream_entry_verifies_crc_at_end() {
+        let (mut bytes, _) = sample_zip_bytes();
+        let pos = bytes
+            .windows(16)
+            .position(|w| w == [0x5A; 16])
+            .expect("stored payload present");
+        bytes[pos] ^= 0xFF;
+        let mut sr = ZipStreamReader::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut data = Vec::new();
+        let err = std::io::Read::read_to_end(&mut sr.open_entry(2).unwrap(), &mut data)
+            .expect_err("corrupt stored entry must fail CRC verification");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("stored"), "{err}");
+    }
+
+    #[test]
+    fn stream_reader_falls_back_for_non_streaming_methods() {
+        use crate::archive_core::{ArchiveWriter, NewEntry, WriteOptions};
+        use crate::zip::{ZipMethod, ZipWriter};
+        let opts = WriteOptions::deterministic();
+        let payload = b"zstd method payload\n".repeat(50);
+        let mut w = ZipWriter::new().with_method(ZipMethod::Zstd);
+        w.add_file(&NewEntry::file("z.txt", &opts), &payload, &opts)
+            .unwrap();
+        let bytes = w.finish_bytes().unwrap();
+        let mut sr = ZipStreamReader::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut sr.open_entry(0).unwrap(), &mut data).unwrap();
+        assert_eq!(data, payload);
+        assert_eq!(sr.read_entry(0).unwrap(), payload);
+    }
 }
 
 impl crate::archive_core::ParallelReader for ZipReader {
@@ -320,49 +484,64 @@ impl ZipReader {
     /// The single decode path (SSOT): `ArchiveReader::read_entry`
     /// and `ParallelReader::read_entry_shared` both delegate here.
     fn read_entry_inner(&self, index: usize) -> Result<Vec<u8>, ArchiveError> {
-        let (data_start, csize, method, flags) = self.raw_entry(index)?;
+        let (data_start, csize, _method, flags) = self.raw_entry(index)?;
+        let end = data_start
+            .checked_add(csize)
+            .ok_or_else(|| ArchiveError::InvalidArchive("entry size overflow".into()))?;
         let raw = self
             .data
-            .get(data_start..data_start + csize)
+            .get(data_start..end)
             .ok_or_else(|| ArchiveError::InvalidArchive("truncated entry data".into()))?;
+        let st = &self.entries[index];
+        st.decode_payload(raw, flags, self.password.as_deref())
+    }
+}
 
-        let st_ref = &self.entries[index];
+impl StoredEntry {
+    #[allow(clippy::too_many_lines)]
+    fn decode_payload(
+        &self,
+        raw: &[u8],
+        flags: u16,
+        password: Option<&str>,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let method = self.method;
         let (method, buffer): (u16, Vec<u8>) = if method == crate::zip::aes::METHOD_AES {
-            let info = self.entries[index].aes.ok_or_else(|| {
+            let info = self.aes.ok_or_else(|| {
                 ArchiveError::InvalidArchive("AES entry missing the 0x9901 extra field".into())
             })?;
-            let password = self.password.as_deref().ok_or_else(|| {
+            let password = password.ok_or_else(|| {
                 ArchiveError::Security(format!(
                     "entry '{}' is WinZip-AES encrypted; supply a password",
-                    self.entries[index].entry.name
+                    self.entry.name
                 ))
             })?;
             let plain = crate::zip::aes::decrypt(
                 password.as_bytes(),
                 raw,
                 info.strength,
-                &self.entries[index].entry.name,
+                &self.entry.name,
             )?;
             (info.real_method, plain)
         } else if flags & 0x0001 != 0 {
             // Legacy PKWARE ZipCrypto (flag bit 0): 12-byte header +
             // the real method's payload, key-verified by the CRC's top
             // byte (or the mtime's when a data descriptor is in use).
-            let password = self.password.as_deref().ok_or_else(|| {
+            let password = password.ok_or_else(|| {
                 ArchiveError::Security(format!(
                     "entry '{}' is ZipCrypto encrypted; supply a password",
-                    self.entries[index].entry.name
+                    self.entry.name
                 ))
             })?;
-            let dos_mtime = u32::from(st_ref.entry.dos_time.unwrap_or(0))
-                | (u32::from(st_ref.entry.dos_date.unwrap_or(0)) << 16);
+            let dos_mtime = u32::from(self.entry.dos_time.unwrap_or(0))
+                | (u32::from(self.entry.dos_date.unwrap_or(0)) << 16);
             let plain = crate::zip::zipcrypto::decrypt(
                 password.as_bytes(),
                 raw,
-                st_ref.crc32,
+                self.crc32,
                 dos_mtime,
                 flags,
-                &st_ref.entry.name,
+                &self.entry.name,
             )?;
             (method, plain)
         } else {
@@ -378,7 +557,7 @@ impl ZipReader {
                 // expansion at 1032× the input (unreachable by valid
                 // streams), so corrupt data fails fast instead of
                 // retrying with ever-larger buffers.
-                let declared = usize::try_from(st_ref.entry.size.unwrap_or(0)).unwrap_or(0);
+                let declared = usize::try_from(self.entry.size.unwrap_or(0)).unwrap_or(0);
                 let hint = if declared > 0 {
                     declared
                 } else {
@@ -388,7 +567,7 @@ impl ZipReader {
                     .map_err(|e| ArchiveError::InvalidArchive(format!("inflate: {e}")))?
             }
             METHOD_DEFLATE64 => {
-                let declared = u32::try_from(st_ref.entry.size.unwrap_or(0)).unwrap_or(u32::MAX);
+                let declared = u32::try_from(self.entry.size.unwrap_or(0)).unwrap_or(u32::MAX);
                 crate::deflate64::Deflate64Codec
                     .decompress(raw, declared)
                     .map_err(|e| ArchiveError::InvalidArchive(format!("deflate64: {e}")))?
@@ -417,7 +596,7 @@ impl ZipReader {
                     )));
                 }
                 let dict_size = u32::from_le_bytes([props[1], props[2], props[3], props[4]]);
-                let declared = st_ref.entry.size.unwrap_or(0);
+                let declared = self.entry.size.unwrap_or(0);
                 let mut decoder = crate::lzma::Lzma1Decoder::new(lc, lp, pb, dict_size.max(1));
                 decoder
                     .decode(&raw[body_start..], Some(declared), true)
@@ -434,16 +613,397 @@ impl ZipReader {
             }
         };
 
-        let st = &self.entries[index];
-        let ae2 = st.aes.is_some_and(|a| a.version == 2);
-        if !ae2 && st.crc32 != 0 && crc32(&out) != st.crc32 {
+        let ae2 = self.aes.is_some_and(|a| a.version == 2);
+        if !ae2 && self.crc32 != 0 && crc32(&out) != self.crc32 {
             return Err(ArchiveError::Checksum(format!(
                 "entry '{}': stored {:08X}, computed {:08X}",
-                st.entry.name,
-                st.crc32,
+                self.entry.name,
+                self.crc32,
                 crc32(&out)
             )));
         }
         Ok(out)
+    }
+}
+
+fn zip_stream_io(context: &'static str, source: io::Error) -> ArchiveError {
+    ArchiveError::Io {
+        context,
+        path: String::new(),
+        source,
+    }
+}
+
+fn zip_entry_read_error(source: io::Error, context: &'static str) -> ArchiveError {
+    if source.kind() == io::ErrorKind::UnexpectedEof {
+        ArchiveError::InvalidArchive("truncated entry data".into())
+    } else {
+        zip_stream_io(context, source)
+    }
+}
+
+/// Seek-based streaming ZIP reader: parses the central directory from a
+/// [`Read`] + [`Seek`] source without loading the archive payload, and
+/// opens entries as incremental [`Read`] streams (bounded memory for
+/// STORE/DEFLATE entries; other methods and encrypted entries decode
+/// through [`read_entry`](Self::read_entry)).
+pub struct ZipStreamReader<R: Read + Seek> {
+    reader: R,
+    entries: Vec<StoredEntry>,
+    password: Option<String>,
+}
+
+impl<R: Read + Seek> ZipStreamReader<R> {
+    /// Parse the central directory from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::InvalidArchive`] on a missing or malformed central
+    /// directory, or IO errors from the source.
+    #[allow(clippy::too_many_lines)]
+    pub fn new(mut reader: R) -> Result<Self, ArchiveError> {
+        let len = reader
+            .seek(SeekFrom::End(0))
+            .map_err(|e| zip_stream_io("zip seek", e))?;
+        let window_len = len.min(22 + u64::from(u16::MAX));
+        let window_start = len - window_len;
+        reader
+            .seek(SeekFrom::Start(window_start))
+            .map_err(|e| zip_stream_io("zip seek", e))?;
+        let window_len_usize = usize::try_from(window_len)
+            .map_err(|_| ArchiveError::InvalidArchive("archive too large".into()))?;
+        let mut window = vec![0u8; window_len_usize];
+        reader
+            .read_exact(&mut window)
+            .map_err(|e| zip_stream_io("zip read", e))?;
+        let rel = find_eocd(&window).ok_or_else(|| {
+            ArchiveError::InvalidArchive("end of central directory not found".into())
+        })?;
+        let eocd_abs = window_start + rel as u64;
+        let eocd = &window[rel..rel + 22];
+        let n_entries = u64::from(u16::from_le_bytes([eocd[10], eocd[11]]));
+        let cd_size = u64::from(u32::from_le_bytes(eocd[12..16].try_into().expect("4")));
+        let cd_offset = u64::from(u32::from_le_bytes(eocd[16..20].try_into().expect("4")));
+        let mut n_total = n_entries;
+        let mut cd_start = cd_offset;
+        let mut cd_len = cd_size;
+        if eocd_abs >= 20 {
+            reader
+                .seek(SeekFrom::Start(eocd_abs - 20))
+                .map_err(|e| zip_stream_io("zip seek", e))?;
+            let mut loc = [0u8; 20];
+            reader
+                .read_exact(&mut loc)
+                .map_err(|e| zip_stream_io("zip read", e))?;
+            if u32::from_le_bytes(loc[0..4].try_into().expect("4")) == ZIP64_LOCATOR_SIG {
+                let z64_off = u64::from_le_bytes(loc[8..16].try_into().expect("8"));
+                reader
+                    .seek(SeekFrom::Start(z64_off))
+                    .map_err(|e| zip_stream_io("zip seek", e))?;
+                let mut z = [0u8; 56];
+                reader
+                    .read_exact(&mut z)
+                    .map_err(|e| zip_stream_io("zip read", e))?;
+                if u32::from_le_bytes(z[0..4].try_into().expect("4")) == ZIP64_EOCD_SIG {
+                    n_total = u64::from_le_bytes(z[32..40].try_into().expect("8"));
+                    cd_len = u64::from_le_bytes(z[40..48].try_into().expect("8"));
+                    cd_start = u64::from_le_bytes(z[48..56].try_into().expect("8"));
+                }
+            }
+        }
+        let cd_end = cd_start.checked_add(cd_len).ok_or_else(|| {
+            ArchiveError::InvalidArchive("central directory offset overflow".into())
+        })?;
+        if cd_end > len {
+            return Err(ArchiveError::InvalidArchive(
+                "central directory runs past end of archive".into(),
+            ));
+        }
+        let cd_len_usize = usize::try_from(cd_len)
+            .map_err(|_| ArchiveError::InvalidArchive("central directory too large".into()))?;
+        let mut cd = vec![0u8; cd_len_usize];
+        reader
+            .seek(SeekFrom::Start(cd_start))
+            .map_err(|e| zip_stream_io("zip seek", e))?;
+        reader
+            .read_exact(&mut cd)
+            .map_err(|e| zip_stream_io("zip read", e))?;
+        let entries = parse_central_directory(&cd, n_total)?;
+        Ok(Self {
+            reader,
+            entries,
+            password: None,
+        })
+    }
+
+    /// Open a ZIP file from disk for streaming reads.
+    ///
+    /// # Errors
+    ///
+    /// IO or archive structure errors.
+    pub fn open(path: &Path) -> Result<ZipStreamReader<File>, ArchiveError> {
+        let file = File::open(path).map_err(|e| ArchiveError::io("open", path, e))?;
+        ZipStreamReader::<File>::new(file)
+    }
+
+    /// Entry metadata from the central directory.
+    #[must_use]
+    pub fn entries(&self) -> Vec<ArchiveEntry> {
+        self.entries.iter().map(|s| s.entry.clone()).collect()
+    }
+
+    /// Supply a password for encrypted entries (used by
+    /// [`read_entry`](Self::read_entry)).
+    pub fn set_password(&mut self, password: &str) {
+        self.password = Some(password.to_string());
+    }
+
+    fn read_local_info(&mut self, index: usize) -> Result<LocalEntryInfo, ArchiveError> {
+        let st = self
+            .entries
+            .get(index)
+            .ok_or_else(|| ArchiveError::InvalidArchive(format!("no entry {index}")))?;
+        let local_offset = st.local_offset;
+        self.reader
+            .seek(SeekFrom::Start(local_offset))
+            .map_err(|e| zip_stream_io("zip seek", e))?;
+        let mut header = [0u8; 30];
+        self.reader
+            .read_exact(&mut header)
+            .map_err(|e| zip_entry_read_error(e, "zip entry read"))?;
+        let info = parse_local_header_fields(local_offset, &header, st)?;
+        self.reader
+            .seek(SeekFrom::Start(info.data_start))
+            .map_err(|e| zip_stream_io("zip seek", e))?;
+        Ok(info)
+    }
+
+    /// Read one whole entry into memory (all supported methods and
+    /// encryption).
+    ///
+    /// # Errors
+    ///
+    /// Archive structure, IO, decryption, or checksum errors.
+    pub fn read_entry(&mut self, index: usize) -> Result<Vec<u8>, ArchiveError> {
+        let info = self.read_local_info(index)?;
+        let len = usize::try_from(info.compressed_size)
+            .map_err(|_| ArchiveError::InvalidArchive("entry size out of range".into()))?;
+        let mut raw = vec![0u8; len];
+        self.reader
+            .read_exact(&mut raw)
+            .map_err(|e| zip_entry_read_error(e, "zip entry read"))?;
+        let st = &self.entries[index];
+        st.decode_payload(&raw, info.flags, self.password.as_deref())
+    }
+
+    /// Open entry `index` as an incremental [`Read`] stream. STORE and
+    /// DEFLATE entries are decoded on the fly with bounded memory; other
+    /// methods and encrypted entries are decoded with
+    /// [`read_entry`](Self::read_entry) and served from memory. CRC-32 is
+    /// verified when the stream reaches its end.
+    ///
+    /// # Errors
+    ///
+    /// Archive structure or IO errors positioning the source.
+    pub fn open_entry(&mut self, index: usize) -> Result<ZipEntryStream<'_, R>, ArchiveError> {
+        let entry = self
+            .entries
+            .get(index)
+            .map(|s| s.entry.clone())
+            .ok_or_else(|| ArchiveError::InvalidArchive(format!("no entry {index}")))?;
+        let st = &self.entries[index];
+        let method = st.method;
+        let crc_expected = st.crc32;
+        let info = self.read_local_info(index)?;
+        let streamable =
+            info.flags & 0x0001 == 0 && (method == METHOD_STORE || method == METHOD_DEFLATE);
+        if !streamable {
+            let data = self.read_entry(index)?;
+            return Ok(ZipEntryStream::buffered(entry, data));
+        }
+        let inner = if method == METHOD_STORE {
+            ZipEntryStreamInner::Store {
+                source: &mut self.reader,
+                remaining: info.compressed_size,
+            }
+        } else {
+            ZipEntryStreamInner::Deflate {
+                source: &mut self.reader,
+                compressed_remaining: info.compressed_size,
+                decoder: Some(RawDeflateStreamingDecoder::new()),
+                out: Vec::new(),
+                out_pos: 0,
+                in_buf: vec![0u8; 16 * 1024],
+            }
+        };
+        Ok(ZipEntryStream {
+            entry,
+            crc_expected,
+            crc_raw: 0xFFFF_FFFF,
+            done: false,
+            inner,
+        })
+    }
+}
+
+/// Incremental reader for one ZIP entry returned by
+/// [`ZipStreamReader::open_entry`].
+pub struct ZipEntryStream<'a, R: Read> {
+    entry: ArchiveEntry,
+    crc_expected: u32,
+    crc_raw: u32,
+    done: bool,
+    inner: ZipEntryStreamInner<'a, R>,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum ZipEntryStreamInner<'a, R: Read> {
+    Store {
+        source: &'a mut R,
+        remaining: u64,
+    },
+    Deflate {
+        source: &'a mut R,
+        compressed_remaining: u64,
+        decoder: Option<RawDeflateStreamingDecoder>,
+        out: Vec<u8>,
+        out_pos: usize,
+        in_buf: Vec<u8>,
+    },
+    Buffered {
+        data: Vec<u8>,
+        pos: usize,
+    },
+}
+
+impl<R: Read> ZipEntryStream<'_, R> {
+    fn buffered(entry: ArchiveEntry, data: Vec<u8>) -> Self {
+        Self {
+            entry,
+            crc_expected: 0,
+            crc_raw: 0xFFFF_FFFF,
+            done: false,
+            inner: ZipEntryStreamInner::Buffered { data, pos: 0 },
+        }
+    }
+
+    /// Metadata of the entry being streamed.
+    #[must_use]
+    pub fn entry(&self) -> &ArchiveEntry {
+        &self.entry
+    }
+}
+
+fn verify_entry_crc(expected: u32, raw: u32, name: &str) -> io::Result<()> {
+    if expected == 0 {
+        return Ok(());
+    }
+    let computed = !raw;
+    if computed != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("entry '{name}': stored {expected:08X}, computed {computed:08X}"),
+        ));
+    }
+    Ok(())
+}
+
+impl<R: Read> Read for ZipEntryStream<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.done {
+            return Ok(0);
+        }
+        loop {
+            match &mut self.inner {
+                ZipEntryStreamInner::Buffered { data, pos } => {
+                    if *pos >= data.len() {
+                        self.done = true;
+                        return Ok(0);
+                    }
+                    let n = (data.len() - *pos).min(buf.len());
+                    buf[..n].copy_from_slice(&data[*pos..*pos + n]);
+                    *pos += n;
+                    if *pos >= data.len() {
+                        self.done = true;
+                    }
+                    return Ok(n);
+                }
+                ZipEntryStreamInner::Store { source, remaining } => {
+                    if *remaining == 0 {
+                        verify_entry_crc(self.crc_expected, self.crc_raw, &self.entry.name)?;
+                        self.done = true;
+                        return Ok(0);
+                    }
+                    let want = usize::try_from(*remaining)
+                        .unwrap_or(usize::MAX)
+                        .min(buf.len());
+                    let n = source.read(&mut buf[..want])?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("truncated ZIP entry '{}'", self.entry.name),
+                        ));
+                    }
+                    *remaining -= n as u64;
+                    self.crc_raw = crate::checksum::crc32_update_raw(self.crc_raw, &buf[..n]);
+                    return Ok(n);
+                }
+                ZipEntryStreamInner::Deflate {
+                    source,
+                    compressed_remaining,
+                    decoder,
+                    out,
+                    out_pos,
+                    in_buf,
+                } => {
+                    if *out_pos < out.len() {
+                        let n = (out.len() - *out_pos).min(buf.len());
+                        buf[..n].copy_from_slice(&out[*out_pos..*out_pos + n]);
+                        *out_pos += n;
+                        if *out_pos == out.len() {
+                            out.clear();
+                            *out_pos = 0;
+                        }
+                        return Ok(n);
+                    }
+                    if *compressed_remaining == 0 {
+                        let dec = decoder.take().ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "ZIP deflate decoder missing",
+                            )
+                        })?;
+                        dec.finish().map_err(|e| {
+                            io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+                        })?;
+                        verify_entry_crc(self.crc_expected, self.crc_raw, &self.entry.name)?;
+                        self.done = true;
+                        return Ok(0);
+                    }
+                    let want = usize::try_from(*compressed_remaining)
+                        .unwrap_or(usize::MAX)
+                        .min(in_buf.len());
+                    let n = source.read(&mut in_buf[..want])?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("truncated ZIP entry '{}'", self.entry.name),
+                        ));
+                    }
+                    *compressed_remaining -= n as u64;
+                    let decoder = decoder.as_mut().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "ZIP deflate decoder missing")
+                    })?;
+                    let plain = decoder
+                        .write(&in_buf[..n])
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                    if !plain.is_empty() {
+                        self.crc_raw = crate::checksum::crc32_update_raw(self.crc_raw, &plain);
+                    }
+                    *out = plain;
+                    *out_pos = 0;
+                }
+            }
+        }
     }
 }
