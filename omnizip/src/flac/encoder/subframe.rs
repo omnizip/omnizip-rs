@@ -157,22 +157,39 @@ fn choose_type(samples: &[i32], bps: u8) -> SubframeType {
 
 /// Compute the best FIXED candidate (order + residuals + bit cost +
 /// the partition order that cost used).
-fn best_fixed(samples: &[i32], _bps: u8) -> Option<(u8, Vec<i32>, u32, u8)> {
-    let mut best: Option<(u8, Vec<i32>, u32, u8)> = None;
+///
+/// Residuals for all five orders are cheap; the O(N) exact partition
+/// search runs only on the two most promising orders by the Rice proxy
+/// (including warm-up header cost).
+fn best_fixed(samples: &[i32], bps: u8) -> Option<(u8, Vec<i32>, u32, u8)> {
+    struct FixedCandidate {
+        order: u8,
+        residuals: Vec<i32>,
+        proxy: u64,
+    }
+    let mut cands: Vec<FixedCandidate> = Vec::with_capacity(5);
     for order in 0..=4u8 {
         if samples.len() < order as usize {
             break;
         }
         let residuals = compute_fixed_residuals(samples, order);
+        let proxy = rice::proxy_bits(&residuals) + u64::from(order) * u64::from(bps);
+        cands.push(FixedCandidate {
+            order,
+            residuals,
+            proxy,
+        });
+    }
+    cands.sort_by_key(|c| c.proxy);
+    let mut best: Option<(u8, Vec<i32>, u32, u8)> = None;
+    let mut best_cost = u64::MAX;
+    for c in cands.into_iter().take(2) {
         let (partition_order, bits) =
-            rice::best_partition_order(&residuals, samples.len(), u32::from(order));
+            rice::best_partition_order(&c.residuals, samples.len(), u32::from(c.order));
         let cost = bits.min(u64::from(u32::MAX)) as u32;
-        match &best {
-            None => best = Some((order, residuals, cost, partition_order)),
-            Some((_, _, prev, _)) if cost < *prev => {
-                best = Some((order, residuals, cost, partition_order));
-            }
-            _ => {}
+        if u64::from(cost) < best_cost {
+            best_cost = u64::from(cost);
+            best = Some((c.order, c.residuals, cost, partition_order));
         }
     }
     best

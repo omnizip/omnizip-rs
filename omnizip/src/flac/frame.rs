@@ -125,11 +125,13 @@ pub fn decode_frame(
     let _crc8 = reader.read_bits(8);
     let _ = header_end;
 
-    // Decode subframes. In left/side, right/side and mid/side stereo
-    // the second (side) channel is one bit wider.
+    // Decode subframes. The side channel carries one extra bit: index 1
+    // for left/side and mid/side, index 0 for right/side (per FLAC spec,
+    // right/side stores channel 0 = side, channel 1 = right).
     let mut channels_data = Vec::with_capacity(num_channels as usize);
+    let side_idx = if channel_assign == 9 { 0 } else { 1 };
     for idx in 0..num_channels {
-        let chan_bps = if (8..=10).contains(&channel_assign) && idx == 1 {
+        let chan_bps = if (8..=10).contains(&channel_assign) && idx == side_idx {
             bps + 1
         } else {
             bps
@@ -169,7 +171,7 @@ pub fn decode_frame(
 /// representations (FLAC channel assignments 8-10).
 ///
 /// - 8 (left/side): ch[0]=left, ch[1]=side=left-right → right=left-side.
-/// - 9 (right/side): ch[0]=right, ch[1]=side=left-right → left=side+right.
+/// - 9 (right/side): ch[0]=side=left-right, ch[1]=right → left=side+right.
 /// - 10 (mid/side): ch[0]=mid=(l+r)>>1, ch[1]=side=l-r
 ///   → left=mid+((side+(side&1))>>1), right=left-side.
 fn reconstruct_stereo(mut channels: Vec<Vec<i32>>, assign: u32) -> Vec<Vec<i32>> {
@@ -182,15 +184,13 @@ fn reconstruct_stereo(mut channels: Vec<Vec<i32>>, assign: u32) -> Vec<Vec<i32>>
     let (left, right) = match assign {
         8 => {
             // Left/side: ch0 = left, ch1 = side = left - right.
-            let left = ch0.clone();
             let right: Vec<i32> = ch0.iter().zip(ch1.iter()).map(|(&l, &s)| l - s).collect();
-            (left, right)
+            (ch0, right)
         }
         9 => {
-            // Right/side: ch0 = right, ch1 = side = left - right.
-            let right = ch0.clone();
-            let left: Vec<i32> = ch1.iter().zip(ch0.iter()).map(|(&s, &r)| s + r).collect();
-            (left, right)
+            // Right/side: ch0 = side = left - right, ch1 = right.
+            let left: Vec<i32> = ch0.iter().zip(ch1.iter()).map(|(&s, &r)| s + r).collect();
+            (left, ch1)
         }
         10 => {
             // Mid/side: ch0 = mid = (l+r)>>1, ch1 = side = l - r.
@@ -236,4 +236,31 @@ fn read_utf8_coded(reader: &mut BitReader) -> Result<u64, String> {
         value = (value << 6) | u64::from(byte & 0x3F);
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconstruct_stereo_channel_layouts() {
+        let left = vec![100, -50, 7];
+        let right = vec![40, 20, -3];
+        let side: Vec<i32> = left.iter().zip(&right).map(|(&l, &r)| l - r).collect();
+        let mid: Vec<i32> = left
+            .iter()
+            .zip(&right)
+            .map(|(&l, &r)| (l + r) >> 1)
+            .collect();
+
+        // 8 left/side: ch0 = left, ch1 = side.
+        let got = reconstruct_stereo(vec![left.clone(), side.clone()], 8);
+        assert_eq!(got, vec![left.clone(), right.clone()]);
+        // 9 right/side: ch0 = side, ch1 = right.
+        let got = reconstruct_stereo(vec![side.clone(), right.clone()], 9);
+        assert_eq!(got, vec![left.clone(), right.clone()]);
+        // 10 mid/side: ch0 = mid, ch1 = side.
+        let got = reconstruct_stereo(vec![mid, side], 10);
+        assert_eq!(got, vec![left, right]);
+    }
 }

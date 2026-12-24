@@ -26,8 +26,27 @@ pub fn decode_residual(
     block_size: usize,
     predictor_order: u32,
 ) -> Result<Vec<i32>, String> {
+    let mut residual = Vec::with_capacity(block_size.saturating_sub(predictor_order as usize));
+    decode_residual_into(reader, block_size, predictor_order, &mut residual)?;
+    Ok(residual)
+}
+
+/// Decode the residual for a subframe and append it to `out`.
+///
+/// Same layout and validation as [`decode_residual`], but avoids the
+/// intermediate allocation when the caller has its own sample buffer.
+///
+/// # Errors
+///
+/// Returns `String` error on malformed residual data.
+pub fn decode_residual_into(
+    reader: &mut BitReader,
+    block_size: usize,
+    predictor_order: u32,
+    out: &mut Vec<i32>,
+) -> Result<(), String> {
     if block_size == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     // Read coding method (2 bits): 0 = RICE, 1 = RICE2.
@@ -59,7 +78,7 @@ pub fn decode_residual(
             "partition size {samples_per_partition} smaller than predictor order {predictor_order}"
         ));
     }
-    let mut residual = Vec::with_capacity(block_size);
+    out.reserve(block_size.saturating_sub(predictor_order as usize));
 
     for part_idx in 0..num_partitions {
         let part_size = if part_idx == 0 {
@@ -80,16 +99,16 @@ pub fn decode_residual(
                 } else {
                     raw as i32
                 };
-                residual.push(val);
+                out.push(val);
             }
         } else {
             for _ in 0..part_size {
-                residual.push(reader.read_rice_signed(rice_param));
+                out.push(reader.read_rice_signed(rice_param));
             }
         }
     }
 
-    Ok(residual)
+    Ok(())
 }
 
 #[cfg(test)]

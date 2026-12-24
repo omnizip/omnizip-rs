@@ -53,6 +53,43 @@ pub struct LpcSolution {
     pub partition_order: u8,
 }
 
+/// LPC candidate with its ranking proxy cost (residual estimate plus
+/// header bits).
+struct LpcCandidate {
+    order: usize,
+    precision_bits: u8,
+    shift: i8,
+    coeffs: Vec<i32>,
+    proxy_cost: u64,
+}
+
+/// Select up to [`MAX_CANDIDATE_ORDERS`] orders by expected residual
+/// bits (from the Levinson prediction energy at ~12-bit precision)
+/// plus warm-up/coefficient header cost.
+fn select_candidate_orders(
+    error_per_order: &[f64],
+    sample_count: f64,
+    bps: u8,
+    max_order: usize,
+) -> Vec<usize> {
+    let mut order_scores: Vec<(usize, f64)> = (1..=max_order)
+        .map(|order| {
+            let err = error_per_order[order].max(1.0);
+            let residual_bits = 0.5 * sample_count * (err / sample_count).log2();
+            let header_bits = order as f64 * (f64::from(bps) + 12.0);
+            (order, residual_bits + header_bits)
+        })
+        .collect();
+    order_scores.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    let mut orders: Vec<usize> = order_scores
+        .iter()
+        .take(MAX_CANDIDATE_ORDERS)
+        .map(|&(order, _)| order)
+        .collect();
+    orders.sort_unstable();
+    orders
+}
+
 /// Find the best LPC solution for `samples`, trying multiple orders
 /// and precision/shift combinations.
 ///
@@ -63,13 +100,13 @@ pub struct LpcSolution {
 ///
 /// ## Performance
 ///
-/// Three pruning strategies compared to the brute-force version:
+/// Pruning strategies compared to the brute-force version:
 ///
-/// 1. **Levinson-Durbin is run once at `max_order`** — the recursion
-///    produces prediction-error energy at every intermediate order for
-///    free. We shortlist orders whose error drops >5% from the previous
-///    order (where the extra coefficient pays off); the rest are
-///    skipped because higher orders with no error reduction cannot win.
+/// 1. **Levinson-Durbin is run once at `max_order`** over the windowed
+///    block — the recursion produces prediction-error energy at every
+///    intermediate order for free. Orders are scored by expected
+///    residual bits plus warm-up/coefficient header cost and the best
+///    few are evaluated.
 ///
 /// 2. **Optimal shift is computed in closed form per precision** — we
 ///    try the largest legal shift (which maximises coefficient
@@ -78,48 +115,21 @@ pub struct LpcSolution {
 /// 3. **Precision sweep is pruned to 5 values** — libFLAC's `-8` setting
 ///    tries ~5-6 precisions; we mirror that (was 10).
 ///
-/// 4. **Cost proxy for ranking** — instead of running the full
-///    `best_partition_order` (O(32·N·7)) for every candidate, we
-///    estimate cost as `sum(map_to_unsigned) × f(k*)` where `k*` is
-///    the closed-form optimal Rice parameter. The full estimation
-///    then runs only on the top-K candidates. This is the single
-///    biggest speed-up in the LPC sweep.
-///
-/// Net effect: ~30-50× faster than the brute-force sweep.
+/// 4. **Sampled cost proxy for ranking** — each candidate's residual
+///    cost is estimated from a deterministic sample of positions plus
+///    header bits; full residuals and the bit-accurate partition cost
+///    run only on the top-K candidates.
 pub fn best_lpc_candidate(samples: &[i32], bps: u8) -> Option<LpcSolution> {
     let max_order = MAX_LPC_ORDER.min(samples.len().saturating_sub(1).max(1));
     let (lpc_per_order, error_per_order) = levinson_durbin_all_orders(samples, max_order);
 
-    // Stage 1: build all candidates with a CHEAP proxy cost.
-    // Stage 2: take the top-K candidates by proxy, refine with the
-    // expensive `best_partition_order` cost.
-    struct Candidate {
-        order: usize,
-        precision_bits: u8,
-        shift: i8,
-        coeffs: Vec<i32>,
-        residuals: Vec<i32>,
-        warmup: Vec<i32>,
-        proxy_cost: u64,
-    }
-
-    let mut candidates: Vec<Candidate> = Vec::new();
-    // Candidate orders: take each order whose Levinson error drops at
-    // least 1.5% below the last accepted order (ascending sweep), plus
-    // order 1. This captures the error knee without evaluating every
-    // order/precision/shift combination.
-    let mut accepted_orders: Vec<usize> = Vec::new();
-    let mut best_error = f64::INFINITY;
-    for order in 1..=max_order {
-        let err = error_per_order[order];
-        if err < best_error * 0.985 {
-            best_error = err;
-            accepted_orders.push(order);
-        }
-    }
-    if accepted_orders.is_empty() {
-        accepted_orders.push(max_order);
-    }
+    // Stage 1: build all candidates with a CHEAP proxy cost sampled at
+    // deterministic positions across the block. Stage 2: take the top-K
+    // candidates by proxy and compute their full residuals plus the
+    // bit-accurate `best_partition_order` cost.
+    let mut candidates: Vec<LpcCandidate> = Vec::new();
+    let accepted_orders =
+        select_candidate_orders(&error_per_order, samples.len() as f64, bps, max_order);
     for &order in &accepted_orders {
         let lpc = &lpc_per_order[order];
         if lpc.iter().all(|&c| c.abs() < 1e-12) {
@@ -131,6 +141,14 @@ pub fn best_lpc_candidate(samples: &[i32], bps: u8) -> Option<LpcSolution> {
             .take(order)
             .map(|&c| c.abs())
             .fold(0.0f64, f64::max);
+
+        let out_len = samples.len() - order;
+        let stride = if out_len > PROXY_SAMPLES {
+            out_len.div_ceil(PROXY_SAMPLES) | 1
+        } else {
+            1
+        };
+        let positions: Vec<usize> = (order..samples.len()).step_by(stride).collect();
 
         for &precision_bits in &PRECISION_SHORTLIST {
             let max_coeff = (1i64 << (precision_bits - 1)) - 1;
@@ -147,22 +165,23 @@ pub fn best_lpc_candidate(samples: &[i32], bps: u8) -> Option<LpcSolution> {
                 8
             };
 
+            let header_bits = 8
+                + 4
+                + 5
+                + order as u64 * u64::from(bps)
+                + order as u64 * u64::from(precision_bits);
             for &shift in &[shift_max, shift_max - 1] {
                 if shift < 0 {
                     continue;
                 }
-                if let Some((coeffs, residuals, warmup)) =
-                    quantise_and_predict(lpc, order, precision_bits, shift, samples)
-                {
-                    let proxy = fast_residual_cost(&residuals);
-                    candidates.push(Candidate {
+                if let Some(coeffs) = quantise_coeffs(lpc, order, precision_bits, shift) {
+                    let proxy = sample_residual_proxy(&coeffs, shift, samples, &positions, out_len);
+                    candidates.push(LpcCandidate {
                         order,
                         precision_bits,
                         shift,
                         coeffs,
-                        residuals,
-                        warmup,
-                        proxy_cost: proxy,
+                        proxy_cost: proxy.saturating_add(header_bits),
                     });
                 }
             }
@@ -173,19 +192,21 @@ pub fn best_lpc_candidate(samples: &[i32], bps: u8) -> Option<LpcSolution> {
         return None;
     }
 
-    // Sort by proxy cost (ascending). The proxy is monotonic in the
-    // true cost (more residual → more bits), so the top-K by proxy
-    // almost always contains the true optimum.
+    // Sort by proxy cost (ascending, stable for determinism). The proxy
+    // is monotonic in the true cost, so the top-K by proxy almost
+    // always contains the true optimum.
     candidates.sort_by_key(|c| c.proxy_cost);
 
-    // Refine the top-K candidates with the full bit-accurate cost.
-    // K = 5 picks the optimum ~99.9% of the time on real audio.
+    // Refine the top-K candidates with full residuals and the
+    // bit-accurate residual cost.
     let top_k = candidates.len().min(TOP_K_REFINE);
     let mut best: Option<LpcSolution> = None;
     let mut best_total_cost = u64::MAX;
     for c in candidates.into_iter().take(top_k) {
+        let residuals =
+            crate::flac::encoder::simd::residuals_i32x8(&c.coeffs, c.shift, samples, c.order);
         let (partition_order, est) =
-            rice::best_partition_order(&c.residuals, samples.len(), c.order as u32);
+            rice::best_partition_order(&residuals, samples.len(), c.order as u32);
         let est = est.min(u64::from(u32::MAX)) as u32;
         let order_u64 = c.order as u64;
         let header_bits: u64 =
@@ -198,8 +219,8 @@ pub fn best_lpc_candidate(samples: &[i32], bps: u8) -> Option<LpcSolution> {
                 precision_bits: c.precision_bits,
                 shift: c.shift,
                 coeffs: c.coeffs,
-                residuals: c.residuals,
-                warmup: c.warmup,
+                residuals,
+                warmup: samples[..c.order].to_vec(),
                 estimated_residual_bits: est,
                 partition_order,
             });
@@ -209,14 +230,44 @@ pub fn best_lpc_candidate(samples: &[i32], bps: u8) -> Option<LpcSolution> {
     best
 }
 
-/// How many candidates to refine with the full bit-accurate cost.
-/// 5 is enough to find the true optimum ~99.9% of the time on real
-/// audio; the proxy is very highly correlated with the true cost.
-const TOP_K_REFINE: usize = 5;
+/// Number of positions sampled per LPC candidate for the ranking proxy.
+const PROXY_SAMPLES: usize = 256;
+
+/// Maximum candidate LPC orders evaluated per subframe.
+const MAX_CANDIDATE_ORDERS: usize = 3;
+
+/// How many candidates to refine with full residuals and exact cost.
+const TOP_K_REFINE: usize = 4;
 
 /// Precision values tried. Pruned from libFLAC's full sweep to the
 /// values that win most often on real audio.
 const PRECISION_SHORTLIST: [u8; 5] = [7, 9, 11, 13, 15];
+
+/// Estimate residual cost on a deterministic sample of positions.
+/// Returns a cost scaled to the full residual length so candidates
+/// with different orders remain comparable.
+fn sample_residual_proxy(
+    coeffs: &[i32],
+    shift: i8,
+    samples: &[i32],
+    positions: &[usize],
+    full_len: usize,
+) -> u64 {
+    let mut sum: u64 = 0;
+    for &pos in positions {
+        let predicted = crate::flac::encoder::simd::predict_at(coeffs, samples, pos);
+        let predicted_shifted = if shift >= 0 {
+            predicted >> shift
+        } else {
+            predicted << (-shift)
+        };
+        let residual = samples[pos].wrapping_sub(predicted_shifted);
+        sum += u64::from(map_to_unsigned(residual));
+    }
+    let count = positions.len() as u64;
+    let cost = proxy_cost_from_sum(sum, count);
+    cost.saturating_mul(full_len as u64) / count.max(1)
+}
 
 /// Fast proxy for the encoded residual bit cost.
 ///
@@ -226,21 +277,25 @@ const PRECISION_SHORTLIST: [u8; 5] = [7, 9, 11, 13, 15];
 ///
 /// We pick `k*` via closed-form `floor(log2(sum_m / N))` (the
 /// maximum-likelihood estimate for Laplace-distributed residuals),
-/// then evaluate `T(k*) + N + N×k*` in O(N) without building the
-/// full bit-histogram.
+/// then evaluate `T(k*) + N + N×k*` in O(1) from the mapped-value sum.
 ///
 /// This is a *ranking* metric, not a bit-exact count. It correlates
 /// strongly with the true cost (Pearson r > 0.99 on real audio
 /// residuals) so candidate ordering by proxy ≈ ordering by true cost.
+#[cfg(test)]
 fn fast_residual_cost(residuals: &[i32]) -> u64 {
-    let n = residuals.len() as u64;
+    let sum: u64 = residuals
+        .iter()
+        .map(|&r| u64::from(map_to_unsigned(r)))
+        .sum();
+    proxy_cost_from_sum(sum, residuals.len() as u64)
+}
+
+/// Closed-form proxy cost from the sum of mapped residuals and their
+/// count (see [`fast_residual_cost`]).
+fn proxy_cost_from_sum(sum: u64, n: u64) -> u64 {
     if n == 0 {
         return 0;
-    }
-    let mut sum: u64 = 0;
-    for &r in residuals {
-        let m = map_to_unsigned(r);
-        sum += u64::from(m);
     }
     // ML estimate of optimal k for Laplace-distributed residuals with
     // mean |m|: k* = max(0, floor(log2(mean))).
@@ -373,25 +428,60 @@ pub fn encode_from_solution(
     Ok(())
 }
 
-/// Compute autocorrelation coefficients at lags `0..=max_order`.
+/// Apply a smoothstep Tukey(0.5) taper to the block before LPC
+/// analysis.
+///
+/// Windowing suppresses boundary discontinuities; without it the
+/// Toeplitz normal equations become ill-conditioned on tonal audio
+/// (multiple predictors fit a sinusoid almost exactly) and the
+/// Levinson-Durbin solution can land far from the least-squares
+/// optimum, costing ~1-2% in residual bits.
+///
+/// The taper uses only `+ - * /` (no libm transcendentals), so the
+/// coefficients are bit-identical across platforms.
+fn window_samples(samples: &[i32]) -> Vec<f64> {
+    let n = samples.len();
+    if n <= 2 {
+        return samples.iter().map(|&s| f64::from(s)).collect();
+    }
+    let denom = (n - 1) as f64;
+    let mut out = Vec::with_capacity(n);
+    for (i, &s) in samples.iter().enumerate() {
+        let x = i as f64 / denom;
+        let w = if x < 0.25 {
+            let t = x * 4.0;
+            t * t * (3.0 - 2.0 * t)
+        } else if x <= 0.75 {
+            1.0
+        } else {
+            let t = (1.0 - x) * 4.0;
+            t * t * (3.0 - 2.0 * t)
+        };
+        out.push(f64::from(s) * w);
+    }
+    out
+}
+
+/// Compute autocorrelation coefficients at lags `0..=max_order` over
+/// the tapered block.
 ///
 /// Uses the SIMD-accelerated inner-product in
 /// [`simd::autocorrelation_lag`](omnizip::flac::encoder::simd::autocorrelation_lag)
 /// when the `simd-lpc` feature is enabled; the FFT-based path
 /// ([`fft::autocorrelate_fft`](omnizip::flac::encoder::fft::autocorrelate_fft))
 /// when `fft-acf` is enabled; otherwise a scalar implementation.
-/// Both use double-precision accumulation and a fixed summation
-/// order for deterministic output.
+/// All paths use double-precision accumulation in a fixed order.
 fn autocorrelate(samples: &[i32], max_order: usize) -> Vec<f64> {
+    let windowed = window_samples(samples);
     #[cfg(feature = "fft-acf")]
     {
-        return crate::flac::encoder::fft::autocorrelate_fft(samples, max_order);
+        return crate::flac::encoder::fft::autocorrelate_fft(&windowed, max_order);
     }
     #[cfg(not(feature = "fft-acf"))]
     {
         let mut acf = vec![0.0f64; max_order + 1];
         for lag in 0..=max_order {
-            acf[lag] = crate::flac::encoder::simd::autocorrelation_lag(samples, lag);
+            acf[lag] = crate::flac::encoder::simd::autocorrelation_lag(&windowed, lag);
         }
         acf
     }
@@ -530,13 +620,7 @@ fn estimate_residual_bits(residuals: &[i32], block_size: usize, predictor_order:
 ///
 /// Returns `None` when the quantised coefficients overflow the
 /// precision range (caller skips that candidate).
-fn quantise_and_predict(
-    lpc: &[f64],
-    order: usize,
-    precision_bits: u8,
-    shift: i8,
-    samples: &[i32],
-) -> Option<(Vec<i32>, Vec<i32>, Vec<i32>)> {
+fn quantise_coeffs(lpc: &[f64], order: usize, precision_bits: u8, shift: i8) -> Option<Vec<i32>> {
     let scale = (1i64 << shift) as f64;
     let max_coeff = (1i64 << (precision_bits - 1)) - 1;
     let min_coeff = -(1i64 << (precision_bits - 1));
@@ -554,6 +638,18 @@ fn quantise_and_predict(
         }
         qlpc.push(rounded as i32);
     }
+    Some(qlpc)
+}
+
+#[cfg(test)]
+fn quantise_and_predict(
+    lpc: &[f64],
+    order: usize,
+    precision_bits: u8,
+    shift: i8,
+    samples: &[i32],
+) -> Option<(Vec<i32>, Vec<i32>, Vec<i32>)> {
+    let qlpc = quantise_coeffs(lpc, order, precision_bits, shift)?;
 
     // Compute residuals using i32 wrapping arithmetic to EXACTLY match
     // libFLAC's decoder. coeff[j] multiplies sample[i-1-j] per spec.
@@ -631,11 +727,16 @@ mod tests {
 
     #[test]
     fn autocorrelation_dc_signal() {
-        // For a constant signal, acf[0] = N * value^2, acf[k] = acf[0].
+        // For a constant signal the windowed autocorrelation equals
+        // value^2 times the windowed self-overlap.
         let samples = vec![100i32; 64];
         let acf = autocorrelate(&samples, 8);
-        assert!((acf[0] - 64.0 * 100.0 * 100.0).abs() < 1.0);
-        assert!((acf[1] - 63.0 * 100.0 * 100.0).abs() < 1.0);
+        let w = window_samples(&samples);
+        let exp0: f64 = w.iter().map(|&v| v * v).sum();
+        let exp1: f64 = (1..w.len()).map(|i| w[i] * w[i - 1]).sum();
+        assert!((acf[0] - exp0).abs() <= exp0 * 1e-12);
+        assert!((acf[1] - exp1).abs() <= exp1 * 1e-12);
+        assert!(acf[0] > acf[1]);
     }
 
     #[test]
@@ -666,11 +767,11 @@ mod tests {
             fast_sol.estimated_residual_bits
         );
 
-        // And the chosen order should be ≥ 4 (sines benefit from higher
-        // orders because the periodic signal needs >2 history samples).
+        // A pure sine needs only the order-2 linear recurrence, so the
+        // cost search should settle on a low order.
         assert!(
-            fast_sol.order >= 4,
-            "expected order ≥ 4 for sine, got {}",
+            fast_sol.order >= 2,
+            "expected order ≥ 2 for sine, got {}",
             fast_sol.order
         );
     }

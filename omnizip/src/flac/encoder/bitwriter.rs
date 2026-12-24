@@ -42,18 +42,14 @@ impl BitWriter {
     /// # Panics
     ///
     /// Panics if `count > 56` (would overflow the u64 accumulator).
+    #[inline]
     pub fn write_bits(&mut self, value: u64, count: u8) {
         assert!(count <= 56, "BitWriter.write_bits: count {count} > 56");
         if count == 0 {
             return;
         }
         let count_u32 = u32::from(count);
-        let mask = if count_u32 >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << count_u32) - 1
-        };
-        let v = value & mask;
+        let v = value & ((1u64 << count_u32) - 1);
         let shift = 64 - u32::from(self.bits) - count_u32;
         self.acc |= v << shift;
         self.bits += count;
@@ -66,9 +62,40 @@ impl BitWriter {
     }
 
     /// Write a signed value using two's complement in `count` bits.
+    #[inline]
     pub fn write_signed(&mut self, value: i64, count: u8) {
         let unsigned = value as u64;
         self.write_bits(unsigned, count);
+    }
+
+    /// Write `zeros` ZERO-bits followed by the low `bits` bits of
+    /// `value` (MSB-first). Used for Rice-coded unary + remainder
+    /// symbols so the common short quotient commits in a single
+    /// accumulator update.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bits > 56`.
+    #[inline]
+    pub fn write_unary_bits(&mut self, zeros: u32, value: u64, bits: u8) {
+        assert!(bits <= 56, "BitWriter.write_unary_bits: bits {bits} > 56");
+        let total = u64::from(zeros) + u64::from(bits);
+        if total <= 56 {
+            // The low `bits` positions hold `value`; the leading
+            // `zeros` positions are silently zero.
+            self.write_bits(value, (zeros as u8) + bits);
+            return;
+        }
+        let mut remaining = zeros;
+        // Emit zero-bits in chunks of up to 56 bits.
+        while remaining >= 56 {
+            self.write_bits(0, 56);
+            remaining -= 56;
+        }
+        if remaining > 0 {
+            self.write_bits(0, remaining as u8);
+        }
+        self.write_bits(value, bits);
     }
 
     /// Write a unary coded value per the FLAC spec: `value` ZERO-bits
@@ -78,18 +105,9 @@ impl BitWriter {
     ///
     /// Matches the FLAC frame residual coding and wasted-bits-per-sample
     /// encoding. See libFLAC's `FLAC__bitwriter_write_unary_unsigned`.
+    #[inline]
     pub fn write_unary(&mut self, value: u32) {
-        let mut remaining = value;
-        // Emit `value` zero-bits in chunks of up to 56 bits.
-        while remaining >= 56 {
-            self.write_bits(0, 56);
-            remaining -= 56;
-        }
-        if remaining > 0 {
-            self.write_bits(0, remaining as u8);
-        }
-        // Terminator: a single 1-bit.
-        self.write_bits(1, 1);
+        self.write_unary_bits(value, 1, 1);
     }
 
     /// Pad the current byte with zero bits so the next write starts

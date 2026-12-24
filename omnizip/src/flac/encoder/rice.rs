@@ -57,75 +57,118 @@ pub fn best_partition_order(
     if n == 0 {
         return (0, 10);
     }
-    let mut best_order = 0u8;
-    let mut best_bits = u64::MAX;
+
+    // Largest legal order; checks are monotone in `order`, so stop at
+    // the first failure exactly like the old ascending sweep.
+    let mut max_order = 0u8;
     for order in 0..=MAX_PARTITION_ORDER {
         let n_parts = 1usize << order;
-        // Each partition holds `block_size >> order` samples, so the
-        // partition count must divide the block size. Divisibility is
-        // monotone in `order` (2^(k+1) | n implies 2^k | n), so stop at
-        // the first failure.
         if n_parts > block_size || block_size % n_parts != 0 {
             break;
         }
-        let samples_per_partition = block_size >> order;
-        // libFLAC rejects layouts where partition 0 would have zero
-        // or negative residuals (samples_per_partition <=
-        // predictor_order). Skip those orders entirely.
-        if samples_per_partition <= predictor_order as usize {
+        if (block_size >> order) <= predictor_order as usize {
             break;
         }
-        let bits = encoded_bits_for_order(residuals, block_size, order, predictor_order);
-        if bits < best_bits {
-            best_bits = bits;
-            best_order = order;
-        }
+        max_order = order;
     }
-    (best_order, best_bits)
-}
 
-/// Compute the encoded bit count for `residuals` at a fixed `partition_order`.
-///
-/// Includes the 10-bit residual-section header. Uses the libFLAC
-/// partition layout: partition 0 has
-/// `(block_size >> partition_order) - predictor_order` residuals
-/// (the `predictor_order` is subtracted from partition 0 only);
-/// later partitions each have `block_size >> partition_order`
-/// residuals.
-fn encoded_bits_for_order(
-    residuals: &[i32],
-    block_size: usize,
-    partition_order: u8,
-    predictor_order: u32,
-) -> u64 {
-    let n_parts = 1usize << partition_order;
-    let samples_per_partition = block_size >> partition_order;
-
-    let mut total: u64 = 10; // method (2) + partition_order (4) + reserved
+    // Per-partition shifted-sum vectors at the finest legal order.
+    // `t[k] = sum(m >> k)` is additive across partitions, so coarser
+    // orders are obtained by pairwise-summing child vectors instead of
+    // rescanning the residuals once per order (O(15·N) total, not
+    // O(15·N·log N)).
+    let n_parts = 1usize << max_order;
+    let samples_per_partition = block_size >> max_order;
+    let mut level: Vec<[u64; 15]> = Vec::with_capacity(n_parts);
     let mut offset = 0usize;
-    for part_idx in 0..n_parts {
-        let part_size = if part_idx == 0 {
+    for idx in 0..n_parts {
+        let len = if idx == 0 {
             samples_per_partition - predictor_order as usize
         } else {
             samples_per_partition
         };
-        let part_end = offset + part_size;
-        let part = &residuals[offset..part_end];
-        offset = part_end;
-        if part.is_empty() {
-            continue;
+        level.push(sums15(&residuals[offset..offset + len]));
+        offset += len;
+    }
+
+    let mut best_order = 0u8;
+    let mut best_bits = u64::MAX;
+    let mut order = max_order;
+    loop {
+        let sp = block_size >> order;
+        let mut total: u64 = 10; // method (2) + partition_order (4) + reserved
+        for (idx, sums) in level.iter().enumerate() {
+            let len = if idx == 0 {
+                sp - predictor_order as usize
+            } else {
+                sp
+            };
+            let (k, cost) = best_rice_from_sums(sums, len as u64);
+            total += 4; // k parameter field
+            if k >= 15 {
+                // Escape: 5-bit bps field + bps bits per residual.
+                total += 5;
+                total += 32 * len as u64;
+            } else {
+                total += cost;
+            }
         }
-        let (k, cost) = best_rice(part);
-        total += 4; // k parameter field
-        if k >= 15 {
-            // Escape: 5-bit bps field + bps bits per residual.
-            total += 5;
-            total += 32 * part.len() as u64;
-        } else {
-            total += cost;
+        // Sweeping from the finest order downward with `<=` makes ties
+        // prefer the lower order, matching the old ascending sweep's
+        // strict `<` update.
+        if total <= best_bits {
+            best_bits = total;
+            best_order = order;
+        }
+        if order == 0 {
+            break;
+        }
+        order -= 1;
+        let mut merged: Vec<[u64; 15]> = Vec::with_capacity(level.len() / 2);
+        for pair in level.chunks_exact(2) {
+            let mut t = [0u64; 15];
+            for k in 0..15 {
+                t[k] = pair[0][k] + pair[1][k];
+            }
+            merged.push(t);
+        }
+        level = merged;
+    }
+    (best_order, best_bits)
+}
+
+/// Accumulate `t[k] = sum(map_to_unsigned(r) >> k)` for `k = 0..15`.
+#[inline]
+fn sums15(part: &[i32]) -> [u64; 15] {
+    let mut t = [0u64; 15];
+    for &r in part {
+        let mut q = u64::from(map_to_unsigned(r));
+        for slot in &mut t {
+            *slot += q;
+            q >>= 1;
         }
     }
-    total
+    t
+}
+
+/// Pick the optimal Rice parameter and residual cost from precomputed
+/// shifted sums for a partition of `n` residuals. Empty partitions
+/// return `(15, 0)` (escape).
+#[inline]
+fn best_rice_from_sums(t: &[u64; 15], n: u64) -> (u8, u64) {
+    if n == 0 {
+        return (15, 0);
+    }
+    let mut best_k = 0u8;
+    let mut best_cost = u64::MAX;
+    for (k, &tk) in t.iter().enumerate() {
+        let cost = tk.saturating_add(n.saturating_mul(1 + k as u64));
+        if cost < best_cost {
+            best_cost = cost;
+            best_k = k as u8;
+        }
+    }
+    (best_k, best_cost)
 }
 
 /// Encode a partitioned Rice residual block.
@@ -231,64 +274,13 @@ pub fn encode_residuals_best(
     Ok(order)
 }
 
-/// Choose the Rice parameter `k` (0..=14) that minimises encoded size.
-///
-/// Uses a bit-histogram recurrence: build a histogram of `m >> b`
-/// contributions for `b = 0..=32`, then evaluate every k in O(1) each.
-/// Total cost is O(32 × N + 15) instead of O(15 × N) — about 8× faster
-/// on large partitions.
-///
-/// Returns 15 (escape) when the partition is empty.
-///
-/// ## Why this is exact
-///
-/// For each mapped value `m`, the encoded size is `(m >> k) + 1 + k`.
-/// Summed across the partition:
-///
-/// ```text
-/// cost(k) = sum_i (m_i >> k) + N × (1 + k)
-///        = T[k] + N + N × k
-/// ```
-///
-/// where `T[k] = sum_i (m_i >> k)`. The recurrence
-/// `T[k] = sum_b>k popcount_at_bit_b` lets us compute all 15 `T[k]`
-/// values in one pass over the bit-histogram — a strict generalisation
-/// of the brute-force algorithm that produces identical results.
-/// Return the optimal Rice parameter `k` and the residual bit cost
-/// (excluding the 4-bit k field) in one pass.
+/// Choose the optimal Rice parameter `k` (0..=14) for a partition.
 ///
 /// For each mapped value `m`, `cost(k) = (m >> k) + 1 + k`. Summing
-/// over the partition gives `T[k] + N × (1 + k)` where
-/// `T[k] = Σ(m >> k)`. One shifted accumulation pass fills every
-/// `T[k]` (`T[k+1] = T[k] >> 1` term-wise), then the best `k` is a
-/// 15-entry scan. Empty partitions return `(15, 0)` (escape).
-fn best_rice(partition: &[i32]) -> (u8, u64) {
-    if partition.is_empty() {
-        return (15, 0);
-    }
-    let n = partition.len() as u64;
-    let mut t = [0u64; 15];
-    for &r in partition {
-        let mut q = u64::from(map_to_unsigned(r));
-        for slot in &mut t {
-            *slot += q;
-            q >>= 1;
-        }
-    }
-    let mut best_k = 0u8;
-    let mut best_cost = u64::MAX;
-    for (k, &tk) in t.iter().enumerate() {
-        let cost = tk.saturating_add(n.saturating_mul(1 + k as u64));
-        if cost < best_cost {
-            best_cost = cost;
-            best_k = k as u8;
-        }
-    }
-    (best_k, best_cost)
-}
-
+/// over the partition gives `T[k] + N × (1 + k)` where `T[k] = Σ(m >> k)`.
+/// Empty partitions return 15 (escape).
 fn best_rice_parameter(partition: &[i32]) -> u8 {
-    best_rice(partition).0
+    best_rice_from_sums(&sums15(partition), partition.len() as u64).0
 }
 
 /// FLAC's signed-to-unsigned mapping:
@@ -299,15 +291,38 @@ fn map_to_unsigned(r: i32) -> u32 {
     ((r as u32) << 1) ^ ((r >> 31) as u32)
 }
 
+/// Fast ranking proxy for the Rice-coded bit cost of `residuals`:
+/// closed-form optimal parameter from the mean mapped magnitude, then
+/// `T(k) + N + N*k`. Positive-correlated with the exact partitioned
+/// cost; used to shortlist candidates before bit-accurate evaluation.
+pub(crate) fn proxy_bits(residuals: &[i32]) -> u64 {
+    let n = residuals.len() as u64;
+    if n == 0 {
+        return 0;
+    }
+    let sum: u64 = residuals
+        .iter()
+        .map(|&r| u64::from(map_to_unsigned(r)))
+        .sum();
+    let mean = sum / n;
+    let k = if mean == 0 {
+        0
+    } else {
+        (64 - mean.leading_zeros() as u64 - 1).min(14)
+    };
+    (sum >> k)
+        .saturating_add(n)
+        .saturating_add(n.saturating_mul(k))
+}
+
 /// Write one Rice-coded residual: `unary(q) + binary(r_low, k)`.
+#[inline]
 fn write_rice_quotient(writer: &mut BitWriter, residual: i32, k: u8) {
     let mapped = map_to_unsigned(residual);
     let q = mapped >> k;
     let r_low = mapped & ((1u32 << k) - 1);
-    writer.write_unary(q);
-    if k > 0 {
-        writer.write_bits(u64::from(r_low), k);
-    }
+    // Terminator 1-bit followed by the k remainder bits.
+    writer.write_unary_bits(q, u64::from((1u32 << k) | r_low), k + 1);
 }
 
 #[cfg(test)]
@@ -512,6 +527,89 @@ mod tests {
                 "mismatch on partition of len {}",
                 partition.len()
             );
+        }
+    }
+
+    fn naive_best_partition_order(
+        residuals: &[i32],
+        block_size: usize,
+        predictor_order: u32,
+    ) -> (u8, u64) {
+        let mut best_order = 0u8;
+        let mut best_bits = u64::MAX;
+        for order in 0..=MAX_PARTITION_ORDER {
+            let n_parts = 1usize << order;
+            if n_parts > block_size || block_size % n_parts != 0 {
+                break;
+            }
+            let sp = block_size >> order;
+            if sp <= predictor_order as usize {
+                break;
+            }
+            let mut total = 10u64;
+            let mut offset = 0usize;
+            for idx in 0..n_parts {
+                let len = if idx == 0 {
+                    sp - predictor_order as usize
+                } else {
+                    sp
+                };
+                let part = &residuals[offset..offset + len];
+                offset += len;
+                let (k, cost) = best_rice_from_sums(&sums15(part), len as u64);
+                total += 4;
+                if k >= 15 {
+                    total += 5 + 32 * len as u64;
+                } else {
+                    total += cost;
+                }
+            }
+            if total < best_bits {
+                best_bits = total;
+                best_order = order;
+            }
+        }
+        (best_order, best_bits)
+    }
+
+    #[test]
+    fn partition_order_matches_naive_reference() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for &block_size in &[64usize, 256, 512, 1024, 4608] {
+            for &predictor_order in &[0u32, 1, 2, 7, 16] {
+                if predictor_order as usize >= 64 {
+                    continue;
+                }
+                let n = block_size - predictor_order as usize;
+                let mut residuals: Vec<i32> = (0..n)
+                    .map(|i| {
+                        let r = next() as i64 % 5000;
+                        let v = r as i32 - 2500;
+                        // Mix small and large magnitudes across cases.
+                        if i % 3 == 0 {
+                            v
+                        } else {
+                            v.wrapping_mul(97)
+                        }
+                    })
+                    .collect();
+                if predictor_order as usize >= block_size {
+                    residuals.clear();
+                    continue;
+                }
+                let fast = best_partition_order(&residuals, block_size, predictor_order);
+                let naive = naive_best_partition_order(&residuals, block_size, predictor_order);
+                assert_eq!(
+                    fast, naive,
+                    "tree result {fast:?} != naive {naive:?} for block {block_size} order {predictor_order}"
+                );
+            }
         }
     }
 }

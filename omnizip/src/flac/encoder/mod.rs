@@ -563,4 +563,136 @@ mod tests {
         let truncated = &encoded[..encoded.len() - 64];
         assert!(decoder::decode_stream(truncated).is_err());
     }
+
+    /// Deterministic synthetic stereo PCM matching the all-codec
+    /// benchmark: two swept/tonal sines plus LCG noise. Exercises the
+    /// right/side channel assignment and LPC path (#899).
+    fn synth_stereo_pcm(frames: usize) -> Vec<u8> {
+        let sr = 44_100.0f64;
+        let mut out = Vec::with_capacity(frames * 4);
+        let mut seed: u32 = 0x1234_5678;
+        for i in 0..frames {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = i32::from((seed >> 24) as u8) - 128;
+            let t = i as f64 / sr;
+            let sweep = 220.0 + 180.0 * (2.0 * std::f64::consts::PI * 0.25 * t).sin();
+            let left = 12_000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()
+                + 4_000.0 * (2.0 * std::f64::consts::PI * sweep * t).sin()
+                + f64::from(noise);
+            let right =
+                10_000.0 * (2.0 * std::f64::consts::PI * 550.0 * t).sin() + f64::from(noise) * 0.5;
+            let l = left as i16;
+            let r = right as i16;
+            out.extend_from_slice(&l.to_le_bytes());
+            out.extend_from_slice(&r.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn flac_ratio_and_determinism_regression() {
+        let frames = 44_100;
+        let pcm = synth_stereo_pcm(frames);
+        let params = PcmParams {
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 16,
+            endianness: Endianness::LittleEndian,
+            sample_count: frames as u32,
+        };
+        let a = encode_stream(&pcm, &params).expect("encode");
+        let b = encode_stream(&pcm, &params).expect("encode");
+        assert_eq!(a, b, "FLAC encoder output must be deterministic");
+        let ratio = a.len() as f64 / pcm.len() as f64;
+        assert!(
+            ratio < 0.515,
+            "FLAC ratio {ratio:.4} regressed past 0.515 (libFLAC -5: ~0.514)"
+        );
+        let decoded = decoder::decode_stream(&a).expect("decode");
+        assert_eq!(decoded, pcm);
+    }
+
+    #[test]
+    fn flac_stream_is_valid_for_reference_decoder() {
+        let frames = 11_025;
+        let pcm = synth_stereo_pcm(frames);
+        let params = PcmParams {
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 16,
+            endianness: Endianness::LittleEndian,
+            sample_count: frames as u32,
+        };
+        let encoded = encode_stream(&pcm, &params).expect("encode");
+
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "omnizip-flac-validity-{}-{}.flac",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, &encoded).expect("write temp flac");
+        let output = std::process::Command::new("flac")
+            .arg("-t")
+            .arg("-s")
+            .arg(&path)
+            .output();
+        let _ = std::fs::remove_file(&path);
+        match output {
+            Ok(out) => assert!(
+                out.status.success(),
+                "reference flac -t rejected stream: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            // External CLI absent: skip like other reference-tool tests.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to run flac: {err}"),
+        }
+    }
+
+    #[test]
+    fn flac_throughput_budget() {
+        if cfg!(debug_assertions) {
+            // Unoptimized builds are far slower; the budget only
+            // applies to release builds (`cargo test --release`).
+            return;
+        }
+        let frames = 20 * 44_100;
+        let pcm = synth_stereo_pcm(frames);
+        let params = PcmParams {
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 16,
+            endianness: Endianness::LittleEndian,
+            sample_count: frames as u32,
+        };
+        let enc_iters = 2u32;
+        let start = std::time::Instant::now();
+        let mut encoded = Vec::new();
+        for _ in 0..enc_iters {
+            encoded = encode_stream(&pcm, &params).expect("encode");
+        }
+        let enc_secs = start.elapsed().as_secs_f64() / f64::from(enc_iters);
+        let mib = pcm.len() as f64 / (1024.0 * 1024.0);
+        let enc_mibps = mib / enc_secs;
+
+        let dec_iters = 5u32;
+        let start = std::time::Instant::now();
+        for _ in 0..dec_iters {
+            let decoded = decoder::decode_stream(&encoded).expect("decode");
+            assert_eq!(decoded.len(), pcm.len());
+        }
+        let dec_secs = start.elapsed().as_secs_f64() / f64::from(dec_iters);
+        let dec_mibps = mib / dec_secs;
+
+        assert!(
+            enc_mibps >= 10.0,
+            "FLAC encode throughput {enc_mibps:.1} MiB/s below 10 MiB/s budget"
+        );
+        assert!(
+            dec_mibps >= 100.0,
+            "FLAC decode throughput {dec_mibps:.1} MiB/s below 100 MiB/s budget"
+        );
+    }
 }
