@@ -498,14 +498,15 @@ fn fixed_dist_table() -> &'static HuffmanTable {
 // Dynamic Huffman tables (RFC 1951 §3.2.7).
 // ---------------------------------------------------------------------------
 
+const CL_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
 fn read_dynamic_tables(reader: &mut BitReader<'_>) -> Result<(HuffmanTable, HuffmanTable), Error> {
     let hlit = reader.read_bits(5)? + 257;
     let hdist = reader.read_bits(5)? + 1;
     let hclen = reader.read_bits(4)? + 4;
 
-    const CL_ORDER: [usize; 19] = [
-        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-    ];
     let mut cl_lens = [0u8; 19];
     for i in 0..hclen as usize {
         cl_lens[CL_ORDER[i]] = reader.read_bits(3)? as u8;
@@ -529,15 +530,11 @@ fn read_dynamic_tables(reader: &mut BitReader<'_>) -> Result<(HuffmanTable, Huff
             }
             17 => {
                 let repeat = 3 + reader.read_bits(3)?;
-                for _ in 0..repeat {
-                    lengths.push(0u8);
-                }
+                lengths.resize(lengths.len() + repeat as usize, 0u8);
             }
             18 => {
                 let repeat = 11 + reader.read_bits(7)?;
-                for _ in 0..repeat {
-                    lengths.push(0u8);
-                }
+                lengths.resize(lengths.len() + repeat as usize, 0u8);
             }
             _ => {
                 return Err(corrupt(format!(
@@ -557,6 +554,698 @@ fn read_dynamic_tables(reader: &mut BitReader<'_>) -> Result<(HuffmanTable, Huff
     let lit = HuffmanTable::from_lengths(lit_lens)?;
     let dist = HuffmanTable::from_lengths(dist_lens)?;
     Ok((lit, dist))
+}
+
+// ---------------------------------------------------------------------------
+// Resumable raw-DEFLATE decoder (zran-style checkpoints).
+// ---------------------------------------------------------------------------
+
+/// Maximum DEFLATE history window (RFC 1951 maximum match distance).
+pub const DEFLATE_WINDOW_SIZE: usize = 32 * 1024;
+
+/// Rolling window of the last [`DEFLATE_WINDOW_SIZE`] output bytes.
+///
+/// Matches only ever reach back this far, so keeping exactly one window
+/// (plus the current bit position and block tables) is enough to resume
+/// decoding anywhere in a stream.
+#[derive(Clone)]
+struct HistoryWindow {
+    buf: Box<[u8]>,
+    pos: usize,
+    len: usize,
+}
+
+impl HistoryWindow {
+    fn new() -> Self {
+        Self {
+            buf: vec![0u8; DEFLATE_WINDOW_SIZE].into_boxed_slice(),
+            pos: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        self.buf[self.pos] = byte;
+        self.pos = (self.pos + 1) % DEFLATE_WINDOW_SIZE;
+        if self.len < DEFLATE_WINDOW_SIZE {
+            self.len += 1;
+        }
+    }
+
+    /// Byte `distance` positions back (1-based); `None` if the distance
+    /// exceeds the output produced so far.
+    #[inline]
+    fn byte_at_distance(&self, distance: usize) -> Option<u8> {
+        if distance == 0 || distance > self.len {
+            return None;
+        }
+        let index = (self.pos + DEFLATE_WINDOW_SIZE - distance) % DEFLATE_WINDOW_SIZE;
+        Some(self.buf[index])
+    }
+
+    /// Copy of the window in oldest-to-newest order.
+    fn ordered(&self) -> Vec<u8> {
+        if self.len < DEFLATE_WINDOW_SIZE {
+            self.buf[..self.len].to_vec()
+        } else {
+            let mut out = Vec::with_capacity(DEFLATE_WINDOW_SIZE);
+            out.extend_from_slice(&self.buf[self.pos..]);
+            out.extend_from_slice(&self.buf[..self.pos]);
+            out
+        }
+    }
+}
+
+#[derive(Clone)]
+enum DecodeStage {
+    /// Expecting a 3-bit block header.
+    BlockHeader,
+    /// Copying `remaining` raw bytes of a stored block.
+    Stored { remaining: usize, bfinal: bool },
+    /// Decoding symbols of a Huffman block.
+    Huffman {
+        lit: HuffmanTable,
+        dist: HuffmanTable,
+        bfinal: bool,
+    },
+    /// Final block fully decoded.
+    Finished,
+}
+
+#[derive(Clone, Copy)]
+struct PendingMatch {
+    length: u32,
+    distance: u32,
+}
+
+/// Result of one [`RawDeflateDecoder::decode`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeProgress {
+    /// Compressed bytes accepted from the call's input slice. Advance the
+    /// caller's compressed cursor by this many bytes; any remaining bytes
+    /// must be passed again on the next call.
+    pub bytes_consumed: usize,
+    /// Uncompressed bytes written into the call's output slice.
+    pub bytes_written: usize,
+    /// True once the final block (BFINAL=1) has been fully decoded.
+    pub finished: bool,
+}
+
+/// Cloneable, resumable raw RFC 1951 DEFLATE decoder.
+///
+/// Unlike [`inflate`], which consumes a complete stream in one call, this
+/// decoder is an incremental state machine: feed compressed chunks with
+/// [`decode`](Self::decode), write into bounded output buffers, and take
+/// [`snapshot`](Self::snapshot) checkpoints at any call boundary. A
+/// snapshot carries the exact bit position, block/Huffman state, any
+/// pending match, and the 32 KiB history window, so
+/// [`from_snapshot`](Self::from_snapshot) can resume from that point with
+/// the compressed bytes starting at [`input_offset`](Self::input_offset).
+///
+/// This is the zran pattern used for random access into gzip streams:
+/// checkpoint every N decompressed bytes during a scan, then restore the
+/// nearest checkpoint and decode forward to the requested offset.
+#[derive(Clone)]
+pub struct RawDeflateDecoder {
+    bits: u64,
+    nbits: u32,
+    input_offset: u64,
+    output_offset: u64,
+    window: HistoryWindow,
+    stage: DecodeStage,
+    pending_match: Option<PendingMatch>,
+}
+
+impl Default for RawDeflateDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Snapshot of a [`RawDeflateDecoder`] at a chosen input/output offset.
+#[derive(Clone)]
+pub struct RawDeflateSnapshot(RawDeflateDecoder);
+
+impl RawDeflateSnapshot {
+    /// Compressed byte offset to resume the input at.
+    #[must_use]
+    pub fn input_offset(&self) -> u64 {
+        self.0.input_offset
+    }
+
+    /// Uncompressed byte offset already produced.
+    #[must_use]
+    pub fn output_offset(&self) -> u64 {
+        self.0.output_offset
+    }
+
+    /// Exact bit position (bits consumed from the compressed stream start).
+    #[must_use]
+    pub fn bit_position(&self) -> u64 {
+        self.0.bit_position()
+    }
+
+    /// Copy of the last 32 KiB of output (oldest to newest).
+    #[must_use]
+    pub fn history_window(&self) -> Vec<u8> {
+        self.0.window.ordered()
+    }
+}
+
+impl RawDeflateDecoder {
+    /// Create a decoder at the start of a raw DEFLATE stream.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            bits: 0,
+            nbits: 0,
+            input_offset: 0,
+            output_offset: 0,
+            window: HistoryWindow::new(),
+            stage: DecodeStage::BlockHeader,
+            pending_match: None,
+        }
+    }
+
+    /// Total compressed bytes accepted into decoder state. Resume input
+    /// slices at this offset (bits already buffered from those bytes are
+    /// retained in the state).
+    #[must_use]
+    pub fn input_offset(&self) -> u64 {
+        self.input_offset
+    }
+
+    /// Total uncompressed bytes produced.
+    #[must_use]
+    pub fn output_offset(&self) -> u64 {
+        self.output_offset
+    }
+
+    /// Number of compressed bits consumed from the stream start.
+    #[must_use]
+    pub fn bit_position(&self) -> u64 {
+        self.input_offset
+            .saturating_mul(8)
+            .saturating_sub(u64::from(self.nbits))
+    }
+
+    /// Byte offset where whole-byte consumed input ends: uses the same
+    /// definition as [`inflate_with_consumed`] (whole bytes still buffered
+    /// in the bit reader are not counted). For stream-end offsets, use
+    /// this after [`is_finished`](Self::is_finished).
+    #[must_use]
+    pub fn consumed_input_offset(&self) -> u64 {
+        self.input_offset.saturating_sub(u64::from(self.nbits / 8))
+    }
+
+    /// Copy of the last 32 KiB of output (oldest to newest).
+    #[must_use]
+    pub fn history_window(&self) -> Vec<u8> {
+        self.window.ordered()
+    }
+
+    /// Whether the final block has been fully decoded.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        matches!(self.stage, DecodeStage::Finished)
+    }
+
+    /// Validate that the stream reached its end; returns a `Corrupt`
+    /// error when the decoder is still waiting for input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OmnizipError::Corrupt`] if the final block has not been
+    /// decoded (truncated stream).
+    pub fn finish(&self) -> Result<(), Error> {
+        if self.is_finished() {
+            Ok(())
+        } else {
+            Err(corrupt("DEFLATE: unexpected end of input"))
+        }
+    }
+
+    /// Capture the complete resumable state at the current offsets.
+    #[must_use]
+    pub fn snapshot(&self) -> RawDeflateSnapshot {
+        RawDeflateSnapshot(self.clone())
+    }
+
+    /// Construct a decoder resumed from a snapshot. Feed compressed input
+    /// starting at [`RawDeflateSnapshot::input_offset`].
+    #[must_use]
+    pub fn from_snapshot(snapshot: &RawDeflateSnapshot) -> Self {
+        snapshot.0.clone()
+    }
+
+    /// Decode as much as possible from `input` into `output`.
+    ///
+    /// Stops when `output` is full, the final block completes, or more
+    /// compressed input is needed. A symbol or block header that does not
+    /// fit in the remaining input is not partially applied: its bytes stay
+    /// unaccepted (`bytes_consumed` excludes them) and the caller retries
+    /// with a larger slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OmnizipError::Corrupt`] on malformed stream data or an
+    /// expansion beyond the DEFLATE ratio safety bound.
+    #[allow(clippy::too_many_lines)]
+    pub fn decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<DecodeProgress, Error> {
+        let mut pos = 0usize;
+        let mut written = 0usize;
+
+        loop {
+            if self.is_finished() {
+                break;
+            }
+            if self.pending_match.is_some() {
+                if written >= output.len() {
+                    break;
+                }
+                self.emit_pending_match(output, &mut written, pos)?;
+                continue;
+            }
+            if written >= output.len() {
+                break;
+            }
+
+            // Bomb guard, relative to all compressed bytes accepted so far.
+            let accepted_bits = self.input_offset + pos as u64;
+            let max_out = accepted_bits.saturating_mul(1032).saturating_add(4096);
+            if self.output_offset > max_out {
+                return Err(corrupt(format!(
+                    "DEFLATE: output exceeds safety cap ({max_out} bytes) — likely corrupt stream"
+                )));
+            }
+
+            match std::mem::replace(&mut self.stage, DecodeStage::BlockHeader) {
+                DecodeStage::Finished => {
+                    self.stage = DecodeStage::Finished;
+                    break;
+                }
+                DecodeStage::BlockHeader => {
+                    let mut cursor = BitCursor::new(input, pos, self.bits, self.nbits);
+                    if let Some(stage) = parse_block_header(&mut cursor)? {
+                        self.bits = cursor.bits;
+                        self.nbits = cursor.nbits;
+                        pos = cursor.pos;
+                        self.stage = stage;
+                    } else {
+                        self.stage = DecodeStage::BlockHeader;
+                        break;
+                    }
+                }
+                DecodeStage::Stored {
+                    mut remaining,
+                    bfinal,
+                } => {
+                    while remaining > 0 && written < output.len() {
+                        if self.nbits >= 8 {
+                            let byte = (self.bits & 0xFF) as u8;
+                            self.bits >>= 8;
+                            self.nbits -= 8;
+                            output[written] = byte;
+                            written += 1;
+                            self.window.push(byte);
+                            self.output_offset += 1;
+                            remaining -= 1;
+                        } else if pos < input.len() {
+                            let take = remaining.min(output.len() - written).min(input.len() - pos);
+                            for &byte in &input[pos..pos + take] {
+                                output[written] = byte;
+                                written += 1;
+                                self.window.push(byte);
+                                self.output_offset += 1;
+                            }
+                            pos += take;
+                            remaining -= take;
+                        } else {
+                            break;
+                        }
+                    }
+                    if remaining == 0 {
+                        self.stage = if bfinal {
+                            DecodeStage::Finished
+                        } else {
+                            DecodeStage::BlockHeader
+                        };
+                        continue;
+                    }
+                    self.stage = DecodeStage::Stored { remaining, bfinal };
+                    break;
+                }
+                DecodeStage::Huffman { lit, dist, bfinal } => {
+                    let mut cursor = BitCursor::new(input, pos, self.bits, self.nbits);
+                    let symbol = parse_huffman_symbol(&mut cursor, &lit, &dist)?;
+                    let Some(symbol) = symbol else {
+                        self.stage = DecodeStage::Huffman { lit, dist, bfinal };
+                        break;
+                    };
+                    match symbol {
+                        DecodedSymbol::Literal(byte) => {
+                            self.bits = cursor.bits;
+                            self.nbits = cursor.nbits;
+                            pos = cursor.pos;
+                            self.stage = DecodeStage::Huffman { lit, dist, bfinal };
+                            output[written] = byte;
+                            written += 1;
+                            self.window.push(byte);
+                            self.output_offset += 1;
+                        }
+                        DecodedSymbol::EndOfBlock => {
+                            self.bits = cursor.bits;
+                            self.nbits = cursor.nbits;
+                            pos = cursor.pos;
+                            self.stage = if bfinal {
+                                DecodeStage::Finished
+                            } else {
+                                DecodeStage::BlockHeader
+                            };
+                        }
+                        DecodedSymbol::Match { length, distance } => {
+                            if self.window.byte_at_distance(distance as usize).is_none() {
+                                return Err(corrupt(format!(
+                                    "DEFLATE: distance {distance} exceeds output length {}",
+                                    self.output_offset
+                                )));
+                            }
+                            self.bits = cursor.bits;
+                            self.nbits = cursor.nbits;
+                            pos = cursor.pos;
+                            self.stage = DecodeStage::Huffman { lit, dist, bfinal };
+                            self.pending_match = Some(PendingMatch { length, distance });
+                        }
+                    }
+                }
+            }
+        }
+
+        self.input_offset += pos as u64;
+        Ok(DecodeProgress {
+            bytes_consumed: pos,
+            bytes_written: written,
+            finished: self.is_finished(),
+        })
+    }
+
+    fn emit_pending_match(
+        &mut self,
+        output: &mut [u8],
+        written: &mut usize,
+        pos: usize,
+    ) -> Result<(), Error> {
+        let accepted = self.input_offset + pos as u64;
+        let max_out = accepted.saturating_mul(1032).saturating_add(4096);
+        if self.output_offset > max_out {
+            return Err(corrupt(format!(
+                "DEFLATE: output exceeds safety cap ({max_out} bytes) — likely corrupt stream"
+            )));
+        }
+        if let Some(pending) = self.pending_match.as_mut() {
+            while pending.length > 0 && *written < output.len() {
+                let byte = self
+                    .window
+                    .byte_at_distance(pending.distance as usize)
+                    .ok_or_else(|| {
+                        corrupt(format!(
+                            "DEFLATE: distance {} exceeds output length {}",
+                            pending.distance, self.output_offset
+                        ))
+                    })?;
+                output[*written] = byte;
+                *written += 1;
+                self.window.push(byte);
+                self.output_offset += 1;
+                pending.length -= 1;
+            }
+            if pending.length == 0 {
+                self.pending_match = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Local bit cursor layered over the decoder's persistent bit buffer.
+/// Transactional uses copy `(bits, nbits, pos)` and only commit when a
+/// whole block header/symbol parsed, so short input never corrupts state.
+struct BitCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bits: u64,
+    nbits: u32,
+}
+
+impl<'a> BitCursor<'a> {
+    fn new(data: &'a [u8], pos: usize, bits: u64, nbits: u32) -> Self {
+        Self {
+            data,
+            pos,
+            bits,
+            nbits,
+        }
+    }
+
+    #[inline]
+    fn ensure(&mut self, n: u32) -> bool {
+        while self.nbits < n {
+            if self.pos >= self.data.len() {
+                return false;
+            }
+            self.bits |= u64::from(self.data[self.pos]) << self.nbits;
+            self.pos += 1;
+            self.nbits += 8;
+        }
+        true
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        if !self.ensure(n) {
+            return None;
+        }
+        let mask = (1u64 << n) - 1;
+        let value = (self.bits & mask) as u32;
+        self.bits >>= n;
+        self.nbits -= n;
+        Some(value)
+    }
+
+    fn align_to_byte(&mut self) {
+        let drop = self.nbits & 7;
+        self.bits >>= drop;
+        self.nbits -= drop;
+    }
+
+    fn decode_symbol(&mut self, table: &HuffmanTable) -> Result<Option<u16>, Error> {
+        self.ensure(table.max_bits);
+        let mask = (1u64 << table.max_bits) - 1;
+        let peek = (self.bits & mask) as usize;
+        let (sym, len) = table.table[peek];
+        if len == 0 {
+            if self.nbits < table.max_bits {
+                return Ok(None);
+            }
+            return Err(corrupt(format!(
+                "DEFLATE: Huffman lookup miss (peek={peek:#012b})"
+            )));
+        }
+        let len = u32::from(len);
+        if len > self.nbits {
+            return Ok(None);
+        }
+        self.bits >>= len;
+        self.nbits -= len;
+        Ok(Some(sym))
+    }
+}
+
+enum DecodedSymbol {
+    Literal(u8),
+    Match { length: u32, distance: u32 },
+    EndOfBlock,
+}
+
+fn parse_block_header(cursor: &mut BitCursor<'_>) -> Result<Option<DecodeStage>, Error> {
+    let Some(bfinal) = cursor.read_bits(1) else {
+        return Ok(None);
+    };
+    let Some(btype) = cursor.read_bits(2) else {
+        return Ok(None);
+    };
+    let bfinal = bfinal == 1;
+    match btype {
+        0 => {
+            cursor.align_to_byte();
+            let Some(len_lo) = cursor.read_bits(8) else {
+                return Ok(None);
+            };
+            let Some(len_hi) = cursor.read_bits(8) else {
+                return Ok(None);
+            };
+            let Some(nlen_lo) = cursor.read_bits(8) else {
+                return Ok(None);
+            };
+            let Some(nlen_hi) = cursor.read_bits(8) else {
+                return Ok(None);
+            };
+            let len = u16::from(len_lo as u8) | (u16::from(len_hi as u8) << 8);
+            let nlen = u16::from(nlen_lo as u8) | (u16::from(nlen_hi as u8) << 8);
+            if nlen != !len {
+                return Err(corrupt(format!(
+                    "DEFLATE: stored-block NLEN ({nlen}) != ~LEN ({})",
+                    !len
+                )));
+            }
+            Ok(Some(DecodeStage::Stored {
+                remaining: len as usize,
+                bfinal,
+            }))
+        }
+        1 => Ok(Some(DecodeStage::Huffman {
+            lit: fixed_lit_table().clone(),
+            dist: fixed_dist_table().clone(),
+            bfinal,
+        })),
+        2 => match read_dynamic_tables_cursor(cursor)? {
+            Some((lit, dist)) => Ok(Some(DecodeStage::Huffman { lit, dist, bfinal })),
+            None => Ok(None),
+        },
+        _ => Err(corrupt("DEFLATE: invalid BTYPE 3 (reserved)")),
+    }
+}
+
+fn read_dynamic_tables_cursor(
+    cursor: &mut BitCursor<'_>,
+) -> Result<Option<(HuffmanTable, HuffmanTable)>, Error> {
+    let Some(hlit_bits) = cursor.read_bits(5) else {
+        return Ok(None);
+    };
+    let Some(hdist_bits) = cursor.read_bits(5) else {
+        return Ok(None);
+    };
+    let Some(hclen_bits) = cursor.read_bits(4) else {
+        return Ok(None);
+    };
+    let hlit = hlit_bits + 257;
+    let hdist = hdist_bits + 1;
+    let hclen = hclen_bits + 4;
+
+    let mut cl_lens = [0u8; 19];
+    for i in 0..hclen as usize {
+        let Some(v) = cursor.read_bits(3) else {
+            return Ok(None);
+        };
+        cl_lens[CL_ORDER[i]] = v as u8;
+    }
+    let cl_table = HuffmanTable::from_lengths(&cl_lens)?;
+
+    let total = (hlit + hdist) as usize;
+    let mut lengths = Vec::with_capacity(total);
+    while lengths.len() < total {
+        let Some(sym) = cursor.decode_symbol(&cl_table)? else {
+            return Ok(None);
+        };
+        match sym {
+            0..=15 => lengths.push(sym as u8),
+            16 => {
+                let Some(extra) = cursor.read_bits(2) else {
+                    return Ok(None);
+                };
+                let repeat = 3 + extra;
+                let prev = *lengths
+                    .last()
+                    .ok_or_else(|| corrupt("DEFLATE: code-length symbol 16 has no predecessor"))?;
+                for _ in 0..repeat {
+                    lengths.push(prev);
+                }
+            }
+            17 => {
+                let Some(extra) = cursor.read_bits(3) else {
+                    return Ok(None);
+                };
+                let repeat = 3 + extra;
+                lengths.resize(lengths.len() + repeat as usize, 0u8);
+            }
+            18 => {
+                let Some(extra) = cursor.read_bits(7) else {
+                    return Ok(None);
+                };
+                let repeat = 11 + extra;
+                lengths.resize(lengths.len() + repeat as usize, 0u8);
+            }
+            _ => {
+                return Err(corrupt(format!(
+                    "DEFLATE: invalid code-length symbol {sym}"
+                )))
+            }
+        }
+    }
+    if lengths.len() > total {
+        return Err(corrupt(format!(
+            "DEFLATE: code-length expansion overshot ({} > {total})",
+            lengths.len()
+        )));
+    }
+    let lit_lens = &lengths[..hlit as usize];
+    let dist_lens = &lengths[hlit as usize..total];
+    let lit = HuffmanTable::from_lengths(lit_lens)?;
+    let dist = HuffmanTable::from_lengths(dist_lens)?;
+    Ok(Some((lit, dist)))
+}
+
+fn parse_huffman_symbol(
+    cursor: &mut BitCursor<'_>,
+    lit_table: &HuffmanTable,
+    dist_table: &HuffmanTable,
+) -> Result<Option<DecodedSymbol>, Error> {
+    let Some(sym) = cursor.decode_symbol(lit_table)? else {
+        return Ok(None);
+    };
+    match sym {
+        0..=255 => Ok(Some(DecodedSymbol::Literal(sym as u8))),
+        256 => Ok(Some(DecodedSymbol::EndOfBlock)),
+        257..=285 => {
+            let idx = (sym - 257) as usize;
+            let (base_len, extra_bits) = LENGTH_BASE_EXTRA[idx];
+            let extra = if extra_bits > 0 {
+                let Some(v) = cursor.read_bits(extra_bits) else {
+                    return Ok(None);
+                };
+                v
+            } else {
+                0
+            };
+            let length = base_len + extra;
+
+            let Some(dist_sym) = cursor.decode_symbol(dist_table)? else {
+                return Ok(None);
+            };
+            let dist_sym = dist_sym as usize;
+            if dist_sym >= DIST_BASE_EXTRA.len() {
+                return Err(corrupt(format!(
+                    "DEFLATE: distance symbol {dist_sym} out of range"
+                )));
+            }
+            let (base_dist, extra_d) = DIST_BASE_EXTRA[dist_sym];
+            let extra = if extra_d > 0 {
+                let Some(v) = cursor.read_bits(extra_d) else {
+                    return Ok(None);
+                };
+                v
+            } else {
+                0
+            };
+            let distance = base_dist + extra;
+            Ok(Some(DecodedSymbol::Match { length, distance }))
+        }
+        _ => Err(corrupt(format!("DEFLATE: invalid symbol {sym} (>285)"))),
+    }
 }
 
 #[cfg(test)]
@@ -656,5 +1345,193 @@ mod tests {
         let huge_hint = usize::MAX;
         let out = inflate(&deflated, huge_hint).expect("declared size is only a hint");
         assert_eq!(out.len(), plain.len());
+    }
+
+    fn sample_plain(len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut seed = 0x1234_5678u32;
+        while out.len() < len {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let line = format!(
+                "record {} {} {}\n",
+                out.len() / 7,
+                seed % 97,
+                "the quick brown fox jumps over the lazy dog"
+            );
+            out.extend_from_slice(line.as_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// Decode with bounded input/output slices, accumulating input only
+    /// when the decoder needs more. Returns the decoded bytes and the
+    /// decoder state.
+    fn stream_decode(
+        compressed: &[u8],
+        in_chunk: usize,
+        out_chunk: usize,
+    ) -> (Vec<u8>, RawDeflateDecoder) {
+        let mut decoder = RawDeflateDecoder::new();
+        let mut output = Vec::new();
+        let mut buffer = vec![0u8; out_chunk.max(1)];
+        let mut in_pos = 0usize;
+        let mut fed_end = 0usize;
+        loop {
+            if fed_end == in_pos && fed_end < compressed.len() {
+                fed_end = (fed_end + in_chunk.max(1)).min(compressed.len());
+            }
+            let progress = decoder
+                .decode(&compressed[in_pos..fed_end], &mut buffer)
+                .expect("decode");
+            output.extend_from_slice(&buffer[..progress.bytes_written]);
+            in_pos += progress.bytes_consumed;
+            if progress.finished {
+                break;
+            }
+            if progress.bytes_consumed == 0 && progress.bytes_written == 0 {
+                if fed_end < compressed.len() {
+                    fed_end = (fed_end + in_chunk.max(1)).min(compressed.len());
+                } else {
+                    decoder
+                        .finish()
+                        .expect_err("truncated input must not report finished");
+                    break;
+                }
+            }
+        }
+        (output, decoder)
+    }
+
+    #[test]
+    fn resumable_decoder_matches_whole_stream_inflate() {
+        let plain = sample_plain(40_000);
+        let mut streams = Vec::new();
+        for level in [1u8, 6, 9] {
+            streams.push(crate::libdeflate::deflate_wire(&plain, level).expect("deflate"));
+        }
+        streams.push(crate::libdeflate::deflate::deflate_stored(&plain).expect("stored"));
+        streams.push(crate::libdeflate::deflate_wire(b"hello", 6).expect("tiny"));
+        streams.push(crate::libdeflate::deflate_wire(&[], 6).expect("empty"));
+
+        for compressed in &streams {
+            let (reference, consumed) =
+                inflate_with_consumed(compressed, plain.len()).expect("whole-stream inflate");
+            let expected = reference;
+            for &(in_chunk, out_chunk) in
+                &[(1usize, 1usize), (7, 3), (4096, 64), (1 << 20, 1 << 20)]
+            {
+                let (decoded, state) = stream_decode(compressed, in_chunk, out_chunk);
+                assert_eq!(
+                    decoded, expected,
+                    "chunking in={in_chunk} out={out_chunk} changed output"
+                );
+                assert!(state.is_finished());
+                assert_eq!(
+                    state.consumed_input_offset() as usize,
+                    consumed,
+                    "chunking in={in_chunk} out={out_chunk} changed consumed bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resumable_decoder_snapshot_resume_matches_whole_stream() {
+        let plain = {
+            let mut v = sample_plain(20_000);
+            // Seed a long-range repeat so matches cross the window near
+            // the snapshot points.
+            let head: Vec<u8> = v[..4096].to_vec();
+            v.extend_from_slice(&head);
+            v
+        };
+        for compressed in [
+            crate::libdeflate::deflate_wire(&plain, 6).expect("deflate"),
+            crate::libdeflate::deflate::deflate_stored(&plain).expect("stored"),
+        ] {
+            let reference = inflate(&compressed, plain.len()).expect("whole-stream inflate");
+            let mut decoder = RawDeflateDecoder::new();
+            let mut full = Vec::new();
+            let mut buffer = vec![0u8; 7];
+            let mut snapshots = Vec::new();
+            let mut next_capture = 0u64;
+            loop {
+                let in_pos = decoder.input_offset() as usize;
+                let progress = decoder
+                    .decode(&compressed[in_pos..], &mut buffer)
+                    .expect("decode");
+                full.extend_from_slice(&buffer[..progress.bytes_written]);
+                if decoder.output_offset() >= next_capture {
+                    snapshots.push(decoder.snapshot());
+                    next_capture = decoder.output_offset() + 1_000;
+                }
+                if progress.finished {
+                    break;
+                }
+            }
+            assert_eq!(full, reference);
+            assert!(snapshots.len() >= 20, "expected many checkpoint points");
+
+            for snapshot in &snapshots {
+                let out_off = snapshot.output_offset() as usize;
+                assert_eq!(snapshot.input_offset(), {
+                    // Resume construction preserves the exact offsets.
+                    RawDeflateDecoder::from_snapshot(snapshot).input_offset()
+                });
+                let history = snapshot.history_window();
+                let expected_history = &full[out_off.saturating_sub(DEFLATE_WINDOW_SIZE)..out_off];
+                assert_eq!(
+                    history, expected_history,
+                    "history window mismatch at output {out_off}"
+                );
+                assert!(snapshot.bit_position() <= snapshot.input_offset() * 8);
+
+                let mut resumed = RawDeflateDecoder::from_snapshot(snapshot);
+                let mut suffix = Vec::new();
+                let mut out_buf = vec![0u8; 11];
+                loop {
+                    let in_pos = resumed.input_offset() as usize;
+                    let progress = resumed
+                        .decode(&compressed[in_pos..], &mut out_buf)
+                        .expect("resumed decode");
+                    suffix.extend_from_slice(&out_buf[..progress.bytes_written]);
+                    if progress.finished {
+                        break;
+                    }
+                    assert!(progress.bytes_consumed > 0 || progress.bytes_written > 0);
+                }
+                assert!(resumed.is_finished());
+                assert_eq!(
+                    suffix,
+                    &full[out_off..],
+                    "resumed suffix mismatch from output {out_off}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resumable_decoder_reports_truncation_and_corruption() {
+        let plain = sample_plain(10_000);
+        let compressed = crate::libdeflate::deflate_wire(&plain, 6).expect("deflate");
+        let cut = &compressed[..compressed.len() / 2];
+        let mut decoder = RawDeflateDecoder::new();
+        let mut out = vec![0u8; 1024];
+        let mut pos = 0usize;
+        loop {
+            let progress = decoder.decode(&cut[pos..], &mut out).expect("decode");
+            pos += progress.bytes_consumed;
+            if progress.finished || (progress.bytes_consumed == 0 && progress.bytes_written == 0) {
+                break;
+            }
+        }
+        assert!(!decoder.is_finished());
+        assert!(decoder.finish().is_err());
+
+        // BFINAL=1, BTYPE=3 (reserved) in the first three bits.
+        let mut corrupt = RawDeflateDecoder::new();
+        let err = corrupt.decode(&[0b0000_0111], &mut out).unwrap_err();
+        assert!(format!("{err}").contains("BTYPE"));
     }
 }
