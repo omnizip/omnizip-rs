@@ -12,7 +12,7 @@ mod header;
 mod reader;
 mod writer;
 
-pub use reader::TarReader;
+pub use reader::{TarReader, TarStreamReader};
 pub use writer::TarWriter;
 
 pub(crate) const HEADER_SIZE: usize = 512;

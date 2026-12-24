@@ -9,7 +9,7 @@ mod reader;
 mod writer;
 pub mod zipcrypto;
 
-pub use reader::ZipReader;
+pub use reader::{ZipEntryStream, ZipReader, ZipStreamReader};
 pub use writer::{parallel_create, ZipMethod, ZipWriter};
 
 pub(crate) const LOCAL_SIG: u32 = 0x0403_4B50;

@@ -13,7 +13,92 @@
 
 use crate::codecs::{CodecId, OmnizipError, StreamingDecoder};
 
-use crate::libdeflate::inflate::inflate_with_consumed;
+use crate::libdeflate::inflate::{inflate_with_consumed, RawDeflateDecoder};
+
+/// Streaming raw RFC 1951 DEFLATE decoder: accepts compressed chunks of any
+/// size and emits decoded bytes incrementally with bounded state (32 KiB
+/// history window). Bytes after the final block are ignored.
+pub struct RawDeflateStreamingDecoder {
+    decoder: RawDeflateDecoder,
+    pending: Vec<u8>,
+}
+
+impl RawDeflateStreamingDecoder {
+    /// Construct a fresh raw-DEFLATE streaming decoder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            decoder: RawDeflateDecoder::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Whether the final block has been fully decoded.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.decoder.is_finished()
+    }
+}
+
+impl Default for RawDeflateStreamingDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingDecoder for RawDeflateStreamingDecoder {
+    fn write(&mut self, input: &[u8]) -> Result<Vec<u8>, OmnizipError> {
+        if self.decoder.is_finished() {
+            return Ok(Vec::new());
+        }
+        self.pending.extend_from_slice(input);
+        let mut out = Vec::new();
+        let mut chunk = vec![0u8; 32 * 1024];
+        loop {
+            let progress = self
+                .decoder
+                .decode(&self.pending, &mut chunk)
+                .map_err(|e| OmnizipError::DecodeFailed {
+                    codec: CodecId::DEFLATE,
+                    reason: e.to_string(),
+                })?;
+            if progress.bytes_written > 0 {
+                out.extend_from_slice(&chunk[..progress.bytes_written]);
+            }
+            if progress.bytes_consumed > 0 {
+                self.pending.drain(..progress.bytes_consumed);
+            }
+            if self.decoder.is_finished() {
+                self.pending.clear();
+                break;
+            }
+            if progress.bytes_consumed == 0 && progress.bytes_written == 0 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn finish(self) -> Result<Vec<u8>, OmnizipError> {
+        if self.decoder.is_finished() {
+            Ok(Vec::new())
+        } else {
+            Err(OmnizipError::DecodeFailed {
+                codec: CodecId::DEFLATE,
+                reason: "unexpected end of DEFLATE input".into(),
+            })
+        }
+    }
+}
+
+/// [`std::io::Read`] adapter over a raw-DEFLATE compressed source.
+pub type RawDeflateReader<R> = crate::codecs::DecoderReader<R, RawDeflateStreamingDecoder>;
+
+/// Wrap a compressed `Read` source in incremental raw-DEFLATE decoding.
+#[must_use]
+pub fn raw_deflate_reader<R: std::io::Read>(reader: R) -> RawDeflateReader<R> {
+    crate::codecs::DecoderReader::new(reader, RawDeflateStreamingDecoder::new())
+}
 
 /// Streaming deflate decoder with per-member incremental emission.
 pub struct DeflateStreamingDecoder {
@@ -123,12 +208,13 @@ fn zlib_framing(data: &[u8]) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::DeflateStreamingDecoder;
+    use super::{raw_deflate_reader, DeflateStreamingDecoder, RawDeflateStreamingDecoder};
     use crate::codecs::level::CompressionLevel;
     use crate::codecs::streaming::{StreamingDecoder, StreamingEncoder};
     use crate::codecs::Codec;
     use crate::deflate::streaming_encoder;
     use crate::deflate::DeflateCodec;
+    use std::io::Read;
 
     #[test]
     fn round_trips_the_streaming_encoders_concat_output() {
@@ -196,5 +282,75 @@ mod tests {
         let mut d = DeflateStreamingDecoder::new();
         d.write(&compressed[..cut]).unwrap();
         assert!(d.finish().is_err());
+    }
+
+    fn raw_deflate(data: &[u8]) -> Vec<u8> {
+        match crate::libdeflate::deflate_dynamic::deflate_dynamic_huffman(data).unwrap() {
+            Some(body) => body,
+            None => crate::libdeflate::deflate::deflate_stored(data).unwrap(),
+        }
+    }
+
+    fn decode_in_chunks(compressed: &[u8], chunk: usize) -> Vec<u8> {
+        let mut d = RawDeflateStreamingDecoder::new();
+        let mut got = Vec::new();
+        let mut i = 0;
+        while i < compressed.len() {
+            let n = chunk.min(compressed.len() - i);
+            got.extend_from_slice(&d.write(&compressed[i..i + n]).unwrap());
+            i += n;
+        }
+        got.extend_from_slice(&d.finish().unwrap());
+        got
+    }
+
+    #[test]
+    fn raw_streaming_decoder_handles_arbitrary_chunk_boundaries() {
+        let input: Vec<u8> = (0..50_000u32)
+            .map(|i| ((i * 7 + i / 13) % 251) as u8)
+            .collect();
+        let compressed = raw_deflate(&input);
+        for chunk in [1usize, 3, 17, 4096] {
+            assert_eq!(
+                decode_in_chunks(&compressed, chunk),
+                input,
+                "chunk size {chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_streaming_decoder_handles_stored_blocks() {
+        let input: Vec<u8> = (0..10_000u32).map(|i| (i * 37 % 251) as u8).collect();
+        let stored = crate::libdeflate::deflate::deflate_stored(&input).unwrap();
+        assert_eq!(decode_in_chunks(&stored, 5), input);
+    }
+
+    #[test]
+    fn raw_streaming_decoder_reports_truncation() {
+        let input: Vec<u8> = (0..20_000u32).map(|i| (i % 249) as u8).collect();
+        let compressed = raw_deflate(&input);
+        let mut d = RawDeflateStreamingDecoder::new();
+        let cut = compressed.len() / 2;
+        d.write(&compressed[..cut]).unwrap();
+        assert!(!d.is_finished());
+        assert!(d.finish().is_err());
+    }
+
+    #[test]
+    fn raw_deflate_reader_decodes_over_read() {
+        let input: Vec<u8> = (0..30_000u32).map(|i| (i % 241) as u8).collect();
+        let compressed = raw_deflate(&input);
+        let mut r = raw_deflate_reader(std::io::Cursor::new(compressed));
+        let mut out = Vec::new();
+        let mut buf = [0u8; 13];
+        loop {
+            let n = r.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(out, input);
     }
 }

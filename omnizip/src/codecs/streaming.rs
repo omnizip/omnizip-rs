@@ -66,6 +66,83 @@ pub trait StreamingDecoder {
     fn finish(self) -> Result<Vec<u8>, OmnizipError>;
 }
 
+/// Adapt any [`StreamingDecoder`] to [`std::io::Read`] over a compressed
+/// [`std::io::Read`] source of bounded memory: compressed bytes are pulled
+/// in fixed-size chunks and decoded incrementally.
+pub struct DecoderReader<R, D> {
+    inner: R,
+    decoder: Option<D>,
+    pending: Vec<u8>,
+    pos: usize,
+    eof: bool,
+    chunk: Vec<u8>,
+}
+
+impl<R: std::io::Read, D: StreamingDecoder> DecoderReader<R, D> {
+    /// Wrap `inner` with `decoder`.
+    #[must_use]
+    pub fn new(inner: R, decoder: D) -> Self {
+        Self {
+            inner,
+            decoder: Some(decoder),
+            pending: Vec::new(),
+            pos: 0,
+            eof: false,
+            chunk: vec![0u8; 32 * 1024],
+        }
+    }
+
+    /// Unwrap the compressed source (drops any decoding state).
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: std::io::Read, D: StreamingDecoder> std::io::Read for DecoderReader<R, D> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.pos < self.pending.len() {
+                let n = (self.pending.len() - self.pos).min(buf.len());
+                buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+                self.pos += n;
+                if self.pos == self.pending.len() {
+                    self.pending.clear();
+                    self.pos = 0;
+                }
+                return Ok(n);
+            }
+            if self.eof {
+                return Ok(0);
+            }
+            let n = self.inner.read(&mut self.chunk)?;
+            if n == 0 {
+                if let Some(decoder) = self.decoder.take() {
+                    self.pending = decoder.finish().map_err(|e| stream_err(&e))?;
+                    self.pos = 0;
+                }
+                self.eof = true;
+                continue;
+            }
+            let decoder = self
+                .decoder
+                .as_mut()
+                .ok_or_else(|| std::io::Error::other("decoder already finished"))?;
+            self.pending = decoder
+                .write(&self.chunk[..n])
+                .map_err(|e| stream_err(&e))?;
+            self.pos = 0;
+        }
+    }
+}
+
+fn stream_err(err: &OmnizipError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
+}
+
 // ============================================================================
 // ChunkedStreamEncoder — bounded-memory streaming over ANY codec
 // (omnizip-rs #712, encoder leg).

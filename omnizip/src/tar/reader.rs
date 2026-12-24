@@ -4,7 +4,10 @@
 
 use crate::archive_core::{ArchiveEntry, ArchiveError, ArchiveReader};
 use crate::tar::header::{padding_len, parse, to_entry};
-use crate::tar::{HEADER_SIZE, TYPE_GNU_LONGLINK, TYPE_GNU_LONGNAME, TYPE_PAX_EXTENDED};
+use crate::tar::{
+    BLOCK_SIZE, HEADER_SIZE, TYPE_GNU_LONGLINK, TYPE_GNU_LONGNAME, TYPE_PAX_EXTENDED,
+};
+use std::io::{self, Read};
 use std::path::Path;
 
 /// Reads a TAR archive held in memory (the Ruby reader reads the file
@@ -144,6 +147,225 @@ fn parse_pax_records(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Sequential TAR reader over any [`Read`] source: parses entry headers one
+/// at a time without buffering the archive. After each
+/// [`next_entry`](Self::next_entry), the reader's own [`Read`] impl yields
+/// that entry's body, bounded to its declared size; advancing to the next
+/// entry skips any unread body and padding.
+pub struct TarStreamReader<R: Read> {
+    inner: std::io::BufReader<R>,
+    body_remaining: u64,
+    padding_remaining: u64,
+    pending_long_name: Option<String>,
+    pending_long_link: Option<String>,
+    pending_pax_path: Option<String>,
+    ended: bool,
+}
+
+impl<R: Read> TarStreamReader<R> {
+    /// Wrap a TAR byte source.
+    #[must_use]
+    pub fn new(reader: R) -> Self {
+        Self {
+            inner: std::io::BufReader::new(reader),
+            body_remaining: 0,
+            padding_remaining: 0,
+            pending_long_name: None,
+            pending_long_link: None,
+            pending_pax_path: None,
+            ended: false,
+        }
+    }
+
+    /// Open a TAR file from disk for streaming reads.
+    ///
+    /// # Errors
+    ///
+    /// IO errors opening the file.
+    pub fn open(path: &Path) -> Result<TarStreamReader<std::fs::File>, ArchiveError> {
+        let file = std::fs::File::open(path).map_err(|e| ArchiveError::io("open", path, e))?;
+        Ok(TarStreamReader::new(file))
+    }
+
+    /// Advance to the next TAR entry (skipping any unread data and padding
+    /// from the previous entry, and consuming GNU/PAX metadata entries).
+    /// Returns `None` at the end-of-archive marker or clean EOF.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::InvalidArchive`] on checksum or structure errors, or
+    /// IO errors from the underlying reader.
+    pub fn next_entry(&mut self) -> Result<Option<ArchiveEntry>, ArchiveError> {
+        if self.ended {
+            return Ok(None);
+        }
+        self.skip_remaining()?;
+        loop {
+            let Some(header_data) = self.read_header_block()? else {
+                self.ended = true;
+                return Ok(None);
+            };
+            let Some(raw) = parse(&header_data)? else {
+                self.ended = true;
+                return Ok(None);
+            };
+            let data_len = raw.size;
+            let padding = padding_u64(data_len);
+            match raw.typeflag {
+                TYPE_GNU_LONGNAME | TYPE_GNU_LONGLINK => {
+                    let body = self.read_body(data_len)?;
+                    self.skip_exact(padding)?;
+                    let text = String::from_utf8_lossy(
+                        &body[..body.iter().position(|&b| b == 0).unwrap_or(body.len())],
+                    )
+                    .into_owned();
+                    if raw.typeflag == TYPE_GNU_LONGNAME {
+                        self.pending_long_name = Some(text);
+                    } else {
+                        self.pending_long_link = Some(text);
+                    }
+                }
+                TYPE_PAX_EXTENDED => {
+                    let body = self.read_body(data_len)?;
+                    self.skip_exact(padding)?;
+                    let text = String::from_utf8_lossy(&body).into_owned();
+                    for (key, value) in parse_pax_records(&text) {
+                        match key.as_str() {
+                            "path" => self.pending_pax_path = Some(value),
+                            "linkpath" => self.pending_long_link = Some(value),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {
+                    let mut entry = to_entry(&raw);
+                    if let Some(name) = self.pending_long_name.take() {
+                        entry.name = name;
+                        if matches!(entry.kind, crate::archive_core::EntryKind::Directory)
+                            && !entry.name.ends_with('/')
+                        {
+                            entry.name.push('/');
+                        }
+                    }
+                    if let Some(path) = self.pending_pax_path.take() {
+                        entry.name = path;
+                    }
+                    if let Some(link) = self.pending_long_link.take() {
+                        entry.kind = match entry.kind {
+                            crate::archive_core::EntryKind::Symlink(_) => {
+                                crate::archive_core::EntryKind::Symlink(link)
+                            }
+                            crate::archive_core::EntryKind::HardLink(_) => {
+                                crate::archive_core::EntryKind::HardLink(link)
+                            }
+                            other => other,
+                        };
+                    }
+                    self.body_remaining = data_len;
+                    self.padding_remaining = padding;
+                    return Ok(Some(entry));
+                }
+            }
+        }
+    }
+
+    fn read_header_block(&mut self) -> Result<Option<[u8; HEADER_SIZE]>, ArchiveError> {
+        let mut block = [0u8; HEADER_SIZE];
+        let mut filled = 0usize;
+        while filled < HEADER_SIZE {
+            let n = self
+                .inner
+                .read(&mut block[filled..])
+                .map_err(tar_stream_io)?;
+            if n == 0 {
+                if filled == 0 {
+                    return Ok(None);
+                }
+                return Err(ArchiveError::InvalidArchive("truncated TAR header".into()));
+            }
+            filled += n;
+        }
+        Ok(Some(block))
+    }
+
+    fn read_body(&mut self, len: u64) -> Result<Vec<u8>, ArchiveError> {
+        let mut body = Vec::new();
+        let mut remaining = len;
+        let mut chunk = [0u8; 8192];
+        while remaining > 0 {
+            let want = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(chunk.len());
+            let n = self.inner.read(&mut chunk[..want]).map_err(tar_stream_io)?;
+            if n == 0 {
+                return Err(ArchiveError::InvalidArchive("truncated entry body".into()));
+            }
+            body.extend_from_slice(&chunk[..n]);
+            remaining -= n as u64;
+        }
+        Ok(body)
+    }
+
+    fn skip_exact(&mut self, mut n: u64) -> Result<(), ArchiveError> {
+        let mut chunk = [0u8; 8192];
+        while n > 0 {
+            let want = usize::try_from(n).unwrap_or(usize::MAX).min(chunk.len());
+            let read = self.inner.read(&mut chunk[..want]).map_err(tar_stream_io)?;
+            if read == 0 {
+                return Err(ArchiveError::InvalidArchive("truncated TAR archive".into()));
+            }
+            n -= read as u64;
+        }
+        Ok(())
+    }
+
+    fn skip_remaining(&mut self) -> Result<(), ArchiveError> {
+        let body = self.body_remaining;
+        self.body_remaining = 0;
+        let padding = self.padding_remaining;
+        self.padding_remaining = 0;
+        self.skip_exact(body)?;
+        self.skip_exact(padding)
+    }
+}
+
+fn tar_stream_io(source: io::Error) -> ArchiveError {
+    ArchiveError::Io {
+        context: "tar stream",
+        path: String::new(),
+        source,
+    }
+}
+
+fn padding_u64(size: u64) -> u64 {
+    let rem = size % BLOCK_SIZE as u64;
+    if rem == 0 {
+        0
+    } else {
+        BLOCK_SIZE as u64 - rem
+    }
+}
+
+impl<R: Read> Read for TarStreamReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.body_remaining == 0 {
+            return Ok(0);
+        }
+        let want = usize::try_from(self.body_remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = self.inner.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated TAR entry body",
+            ));
+        }
+        self.body_remaining -= n as u64;
+        Ok(n)
+    }
+}
+
 impl ArchiveReader for TarReader {
     fn entries(&mut self) -> Result<Vec<ArchiveEntry>, ArchiveError> {
         Ok(self.entries.clone())
@@ -247,5 +469,137 @@ mod tests {
         let entries = r.entries().unwrap();
         assert_eq!(entries[0].name, long_name);
         assert_eq!(r.read_entry(0).unwrap(), b"data");
+    }
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk: usize,
+    }
+
+    impl std::io::Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let avail = self.data.len() - self.pos;
+            let n = buf.len().min(self.chunk).min(avail);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn stream_reader_matches_from_bytes_over_small_chunks() {
+        let opts = WriteOptions::deterministic();
+        let mut w = TarWriter::new();
+        w.add_directory(&NewEntry::directory("dir", &opts), &opts)
+            .unwrap();
+        w.add_file(
+            &NewEntry::file("dir/hello.txt", &opts),
+            b"hello tar\n",
+            &opts,
+        )
+        .unwrap();
+        let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        w.add_file(&NewEntry::file("dir/big.bin", &opts), &big, &opts)
+            .unwrap();
+        let long = format!("dir/{}", "y".repeat(130));
+        w.add_file(&NewEntry::file(&long, &opts), b"long\n", &opts)
+            .unwrap();
+        w.add_symlink(&NewEntry::symlink("dir/link", "hello.txt", &opts), &opts)
+            .unwrap();
+        let bytes = w.finish_bytes().unwrap();
+
+        let mut reference = TarReader::from_bytes(&bytes).unwrap();
+        let ref_entries = reference.entries().unwrap();
+        let ref_bodies: Vec<Vec<u8>> = (0..ref_entries.len())
+            .map(|i| reference.read_entry(i).unwrap())
+            .collect();
+
+        for chunk in [1usize, 7, 512, 4096] {
+            let mut sr = TarStreamReader::new(ChunkedReader {
+                data: &bytes,
+                pos: 0,
+                chunk,
+            });
+            let mut got_entries = Vec::new();
+            let mut got_bodies = Vec::new();
+            while let Some(entry) = sr.next_entry().unwrap() {
+                let mut body = Vec::new();
+                std::io::Read::read_to_end(&mut sr, &mut body).unwrap();
+                got_entries.push(entry);
+                got_bodies.push(body);
+            }
+            assert_eq!(got_entries, ref_entries, "chunk {chunk}");
+            assert_eq!(got_bodies, ref_bodies, "chunk {chunk}");
+        }
+    }
+
+    #[test]
+    fn stream_reader_skips_unread_bodies() {
+        let opts = WriteOptions::deterministic();
+        let mut w = TarWriter::new();
+        w.add_file(
+            &NewEntry::file("first.bin", &opts),
+            &vec![0xAB; 5000],
+            &opts,
+        )
+        .unwrap();
+        w.add_file(&NewEntry::file("second.txt", &opts), b"second body", &opts)
+            .unwrap();
+        w.add_file(&NewEntry::file("third.txt", &opts), b"third body", &opts)
+            .unwrap();
+        let bytes = w.finish_bytes().unwrap();
+        let mut sr = TarStreamReader::new(ChunkedReader {
+            data: &bytes,
+            pos: 0,
+            chunk: 3,
+        });
+        let e1 = sr.next_entry().unwrap().unwrap();
+        assert_eq!(e1.name, "first.bin");
+        let e2 = sr.next_entry().unwrap().unwrap();
+        assert_eq!(e2.name, "second.txt");
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut sr, &mut body).unwrap();
+        assert_eq!(body, b"second body");
+        let e3 = sr.next_entry().unwrap().unwrap();
+        assert_eq!(e3.name, "third.txt");
+        assert!(sr.next_entry().unwrap().is_none());
+    }
+
+    #[test]
+    fn stream_reader_works_over_gzip_reader() {
+        let opts = WriteOptions::deterministic();
+        let mut w = TarWriter::new();
+        let data = b"gzipped tar payload\n".repeat(100);
+        w.add_file(&NewEntry::file("inner.txt", &opts), &data, &opts)
+            .unwrap();
+        let tar = w.finish_bytes().unwrap();
+        let gz = crate::archive_core::formats::gzip::compress(
+            &tar,
+            &crate::archive_core::formats::gzip::GzipOptions::default(),
+        )
+        .unwrap();
+        let mut sr = TarStreamReader::new(crate::archive_core::formats::gzip::gzip_reader(
+            std::io::Cursor::new(gz),
+        ));
+        let entry = sr.next_entry().unwrap().unwrap();
+        assert_eq!(entry.name, "inner.txt");
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut sr, &mut body).unwrap();
+        assert_eq!(body, data);
+    }
+
+    #[test]
+    fn stream_reader_reports_truncated_body() {
+        let opts = WriteOptions::deterministic();
+        let mut w = TarWriter::new();
+        w.add_file(&NewEntry::file("f.bin", &opts), &vec![0x42; 1000], &opts)
+            .unwrap();
+        let bytes = w.finish_bytes().unwrap();
+        let truncated = &bytes[..HEADER_SIZE + 3];
+        let mut sr = TarStreamReader::new(truncated);
+        assert!(sr.next_entry().unwrap().is_some());
+        let mut body = Vec::new();
+        assert!(std::io::Read::read_to_end(&mut sr, &mut body).is_err());
     }
 }
