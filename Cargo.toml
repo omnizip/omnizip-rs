@@ -23,7 +23,7 @@ exclude = [
 resolver = "2"
 
 [workspace.package]
-version = "0.21.143"
+version = "0.21.144"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT OR Apache-2.0"
