@@ -12,6 +12,6 @@ name = "regression"
 path = "regression.rs"
 
 [dev-dependencies]
-omnizip = { path = "../../omnizip", version = "0.21.143" }
+omnizip = { path = "../../omnizip", version = "0.21.144" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

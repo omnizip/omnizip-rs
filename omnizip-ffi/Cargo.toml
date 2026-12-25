@@ -20,6 +20,6 @@ categories = ["compression", "external-ffi-bindings"]
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-omnizip = { path = "../omnizip", version = "0.21.143" }
+omnizip = { path = "../omnizip", version = "0.21.144" }
 
 [dev-dependencies]
