@@ -169,12 +169,14 @@ fn parse_local_header_fields(
     let flags = u16::from_le_bytes([header[6], header[7]]);
     let name_len = u64::from(u16::from_le_bytes([header[26], header[27]]));
     let extra_len = u64::from(u16::from_le_bytes([header[28], header[29]]));
+    let local_csize = u64::from(u32::from_le_bytes(header[18..22].try_into().expect("4")));
     // Data-descriptor streams (flag bit 3) store sizes only in the
-    // descriptor; fall back to the central directory value.
-    let compressed_size = if flags & 0x0008 != 0 {
+    // descriptor, and ZIP64 local headers carry the 0xFFFFFFFF placeholder;
+    // the central directory holds the resolved value in both cases.
+    let compressed_size = if flags & 0x0008 != 0 || local_csize == u64::from(u32::MAX) {
         st.compressed_size
     } else {
-        u64::from(u32::from_le_bytes(header[18..22].try_into().expect("4")))
+        local_csize
     };
     let data_start = local_offset
         .checked_add(30)
@@ -468,6 +470,89 @@ mod tests {
         std::io::Read::read_to_end(&mut sr.open_entry(0).unwrap(), &mut data).unwrap();
         assert_eq!(data, payload);
         assert_eq!(sr.read_entry(0).unwrap(), payload);
+    }
+
+    /// One-entry STORE ZIP64 archive whose local header carries the
+    /// 0xFFFFFFFF placeholder sizes plus a ZIP64 extra field; the central
+    /// directory carries the resolved sizes.
+    fn zip64_placeholder_zip(payload: &[u8]) -> Vec<u8> {
+        let name = b"zipped64.txt";
+        let crc = crc32(payload);
+        let size = payload.len() as u64;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&LOCAL_SIG.to_le_bytes());
+        bytes.extend_from_slice(&45u16.to_le_bytes()); // version needed: ZIP64
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // flags
+        bytes.extend_from_slice(&METHOD_STORE.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // time
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // date
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // csize placeholder
+        bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // usize placeholder
+        bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&20u16.to_le_bytes()); // ZIP64 extra: 4 + 16
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(&ZIP64_EXTRA_TAG.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(&size.to_le_bytes()); // uncompressed
+        bytes.extend_from_slice(&size.to_le_bytes()); // compressed
+        bytes.extend_from_slice(payload);
+        let cd_offset = bytes.len() as u64;
+        bytes.extend_from_slice(&CENTRAL_SIG.to_le_bytes());
+        bytes.extend_from_slice(&45u16.to_le_bytes()); // version made by
+        bytes.extend_from_slice(&45u16.to_le_bytes()); // version needed
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // flags
+        bytes.extend_from_slice(&METHOD_STORE.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // time
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // date
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // csize placeholder
+        bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // usize placeholder
+        bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&20u16.to_le_bytes()); // ZIP64 extra: 4 + 16
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(&ZIP64_EXTRA_TAG.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes.extend_from_slice(&size.to_le_bytes());
+        let cd_size = bytes.len() as u64 - cd_offset;
+        bytes.extend_from_slice(&EOCD_SIG.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // disk
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // CD disk
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // entries on disk
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // total entries
+        bytes.extend_from_slice(&(cd_size as u32).to_le_bytes());
+        bytes.extend_from_slice(&(cd_offset as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        bytes
+    }
+
+    /// Regression: a ZIP64 entry's local header carries 0xFFFFFFFF size
+    /// placeholders; both readers must resolve the payload length from the
+    /// central directory instead of reading 4 GiB (issue #913).
+    #[test]
+    fn reads_zip64_entry_with_placeholder_local_sizes() {
+        let payload = b"zip64 placeholder payload\n".repeat(4);
+        let bytes = zip64_placeholder_zip(&payload);
+
+        let mut r = ZipReader::from_bytes(&bytes).unwrap();
+        let entries = r.entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "zipped64.txt");
+        assert_eq!(entries[0].size, Some(payload.len() as u64));
+        assert_eq!(r.read_entry(0).unwrap(), payload);
+
+        let mut sr = ZipStreamReader::new(std::io::Cursor::new(&bytes)).unwrap();
+        assert_eq!(sr.entries().len(), 1);
+        assert_eq!(sr.read_entry(0).unwrap(), payload);
+        let mut streamed = Vec::new();
+        std::io::Read::read_to_end(&mut sr.open_entry(0).unwrap(), &mut streamed).unwrap();
+        assert_eq!(streamed, payload);
     }
 }
 
