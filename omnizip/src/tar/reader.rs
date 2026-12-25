@@ -139,7 +139,8 @@ fn parse_pax_records(text: &str) -> Vec<(String, String)> {
         }
         let record = &rest[space + 1..len.min(rest.len())];
         if let Some(eq) = record.find('=') {
-            let value = record[..record.len().saturating_sub(1)].to_string(); // strip \n
+            let raw = &record[eq + 1..];
+            let value = raw.strip_suffix('\n').unwrap_or(raw).to_string();
             out.push((record[..eq].to_string(), value));
         }
         rest = &rest[len..];
@@ -601,5 +602,68 @@ mod tests {
         assert!(sr.next_entry().unwrap().is_some());
         let mut body = Vec::new();
         assert!(std::io::Read::read_to_end(&mut sr, &mut body).is_err());
+    }
+
+    fn pax_record(key: &str, value: &str) -> String {
+        let mut record = format!(" {key}={value}\n");
+        let mut len = record.len() + 1;
+        loop {
+            let candidate = format!("{len}{record}");
+            if candidate.len() == len {
+                return candidate;
+            }
+            len = candidate.len();
+        }
+    }
+
+    fn tar_header(name: &str, typeflag: u8, size: usize, linkname: &str) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..108].copy_from_slice(b"0000755\0"); // mode
+        h[108..116].copy_from_slice(b"0000000\0"); // uid
+        h[116..124].copy_from_slice(b"0000000\0"); // gid
+        h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0"); // mtime
+        h[148..156].copy_from_slice(b"        ");
+        h[156] = typeflag;
+        if !linkname.is_empty() {
+            h[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+        }
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        h
+    }
+
+    /// Regression: pax extended-header values must drop the `key=` prefix
+    /// and the trailing newline (`path=...` used to become the entry name)
+    /// (issue #914).
+    #[test]
+    fn pax_extended_header_strips_key_prefix() {
+        let path = format!("pax/{}", "p".repeat(120));
+        let link = format!("pax/{}", "l".repeat(120));
+        let mut records = pax_record("path", &path);
+        records.push_str(&pax_record("linkpath", &link));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&tar_header("pax", b'x', records.len(), ""));
+        bytes.extend_from_slice(records.as_bytes());
+        let pad = (512 - records.len() % 512) % 512;
+        bytes.extend_from_slice(&vec![0u8; pad]);
+        bytes.extend_from_slice(&tar_header("placeholder", b'2', 0, "shortlink"));
+        bytes.extend_from_slice(&[0u8; 1024]);
+
+        let mut r = TarReader::from_bytes(&bytes).unwrap();
+        let entries = r.entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, path);
+        assert_eq!(
+            entries[0].kind,
+            crate::archive_core::EntryKind::Symlink(link.clone())
+        );
+
+        let mut sr = TarStreamReader::new(std::io::Cursor::new(&bytes));
+        let entry = sr.next_entry().unwrap().unwrap();
+        assert_eq!(entry.name, path);
+        assert_eq!(entry.kind, crate::archive_core::EntryKind::Symlink(link));
+        assert!(sr.next_entry().unwrap().is_none());
     }
 }
