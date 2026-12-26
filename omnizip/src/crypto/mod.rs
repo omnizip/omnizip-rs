@@ -16,18 +16,21 @@ use digest::Digest;
 
 /// MD5 digest, raw 16 bytes (PAR2 ids, packet checksums).
 #[must_use]
+#[cfg(feature = "crypto-md5")]
 pub fn md5(data: &[u8]) -> [u8; 16] {
     md5::Md5::digest(data).into()
 }
 
 /// MD5 digest, hex-encoded lowercase (RPM `filedigests`, PAR2 packet ids).
 #[must_use]
+#[cfg(feature = "crypto-md5")]
 pub fn md5_hex(data: &[u8]) -> String {
     hex(&md5(data))
 }
 
 /// SHA-1 digest, raw bytes (WinZip AE-1 HMAC, PAR2 file ids).
 #[must_use]
+#[cfg(feature = "crypto-sha1")]
 pub fn sha1(data: &[u8]) -> [u8; 20] {
     sha1::Sha1::digest(data).into()
 }
@@ -69,6 +72,7 @@ impl Default for Sha256 {
     }
 }
 
+#[cfg(any(feature = "crypto-md5", test))]
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -79,17 +83,20 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// PBKDF2-HMAC-SHA1 (WinZip AES, 1000 iterations per the spec).
+#[cfg(feature = "crypto-aes")]
 pub fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
     pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, salt, iterations, out);
 }
 
 /// PBKDF2-HMAC-SHA256 (RAR5 KDF, 2^16+ iterations per spec).
+#[cfg(feature = "crypto-aes")]
 pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
     pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password, salt, iterations, out);
 }
 
 /// HMAC-SHA1 over `data` with `key` (WinZip AE-1 authentication).
 #[must_use]
+#[cfg(feature = "crypto-aes")]
 pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
     use hmac::Mac;
     let mut mac = <hmac::Hmac<sha1::Sha1> as Mac>::new_from_slice(key).expect("any key length");
@@ -100,6 +107,7 @@ pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
 
 /// HMAC-SHA256 over `data` with `key` (WinZip AE-2 authentication).
 #[must_use]
+#[cfg(feature = "crypto-aes")]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     use hmac::Mac;
     let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("any key length");
@@ -109,10 +117,12 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 
 /// AES-128/192/256 in CTR mode (no padding, stream-shaped) — the
 /// WinZip AES cipher. Keystream starts at counter 0/1 per spec usage.
+#[cfg(feature = "crypto-aes")]
 pub struct AesCtr {
     inner: AesCtrInner,
 }
 
+#[cfg(feature = "crypto-aes")]
 enum AesCtrInner {
     Aes128(ctr::Ctr128BE<aes::Aes128>),
     Aes192(ctr::Ctr128BE<aes::Aes192>),
@@ -124,16 +134,19 @@ enum AesCtrInner {
 /// integer starting at 1 (a spec quirk; verified against 7-Zip's
 /// WzAes). Implemented with the ctr crate's LE flavor from that
 /// initial nonce.
+#[cfg(feature = "crypto-aes")]
 pub struct AesCtrWinZip {
     inner: WinZipInner,
 }
 
+#[cfg(feature = "crypto-aes")]
 enum WinZipInner {
     Aes128(ctr::Ctr128LE<aes::Aes128>),
     Aes192(ctr::Ctr128LE<aes::Aes192>),
     Aes256(ctr::Ctr128LE<aes::Aes256>),
 }
 
+#[cfg(feature = "crypto-aes")]
 impl AesCtr {
     /// Build a 128-bit-key CTR stream.
     #[must_use]
@@ -219,12 +232,14 @@ impl AesCtr {
 /// AES-256-CBC with zero IV — the 7z encrypted-stream shape (task 06
 /// Phase C). Returns ciphertext with PKCS-style in-stream padding left
 /// to the caller (7z defines its own tail).
+#[cfg(feature = "crypto-aes")]
 pub struct AesCbc256 {
     encryptor: ecb_mode_encrypt_adapter::Aes256CbcEncrypt,
 }
 
 // RustCrypto cbc crate split; provide a minimal CBC wrapper over aes's
 // block cipher to avoid pulling the `cbc` crate's encryptor traits.
+#[cfg(feature = "crypto-aes")]
 mod ecb_mode_encrypt_adapter {
     use aes::cipher::BlockEncrypt;
 
@@ -258,6 +273,7 @@ mod ecb_mode_encrypt_adapter {
     }
 }
 
+#[cfg(feature = "crypto-aes")]
 impl AesCbc256 {
     #[must_use]
     pub fn new(key: &[u8; 32], iv: &[u8; 16]) -> Self {
@@ -272,11 +288,13 @@ impl AesCbc256 {
 }
 
 /// AES-256-CBC decryption (RAR5, 7z).
+#[cfg(feature = "crypto-aes")]
 pub struct AesCbc256Decrypt {
     cipher: aes::Aes256,
     prev: [u8; 16],
 }
 
+#[cfg(feature = "crypto-aes")]
 impl AesCbc256Decrypt {
     #[must_use]
     pub fn new(key: &[u8; 32], iv: &[u8; 16]) -> Self {
@@ -305,11 +323,13 @@ impl AesCbc256Decrypt {
 
 /// AES-128-CBC decryption (RAR3 file/header encryption). Chaining
 /// state persists across `decrypt` calls like unrar's Rijndael does.
+#[cfg(feature = "crypto-aes")]
 pub struct AesCbc128Decrypt {
     cipher: aes::Aes128,
     prev: [u8; 16],
 }
 
+#[cfg(feature = "crypto-aes")]
 impl AesCbc128Decrypt {
     #[must_use]
     pub fn new(key: &[u8; 16], iv: &[u8; 16]) -> Self {
@@ -344,6 +364,7 @@ impl AesCbc128Decrypt {
 /// [CTR enc key (key_len)][HMAC-SHA1 key (key_len)][verifier 2B]
 /// ```
 #[must_use]
+#[cfg(feature = "crypto-aes")]
 pub fn winzip_aes_keys(password: &[u8], salt: &[u8], key_len: usize) -> WinZipAesKeys {
     let mut derived = vec![0u8; 2 * key_len + 2];
     pbkdf2_hmac_sha1(password, salt, 1000, &mut derived);
@@ -358,6 +379,7 @@ pub fn winzip_aes_keys(password: &[u8], salt: &[u8], key_len: usize) -> WinZipAe
 }
 
 /// The WinZip AES derived key material.
+#[cfg(feature = "crypto-aes")]
 pub struct WinZipAesKeys {
     pub enc: Vec<u8>,
     pub auth: Vec<u8>,
@@ -368,6 +390,7 @@ pub struct WinZipAesKeys {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "crypto-md5")]
     #[test]
     fn md5_known_vector() {
         assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
@@ -375,17 +398,23 @@ mod tests {
     }
 
     #[test]
-    fn sha_known_vectors() {
+    fn sha256_known_vector() {
         assert_eq!(
             hex(&sha256(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[cfg(feature = "crypto-sha1")]
+    #[test]
+    fn sha1_known_vector() {
         assert_eq!(
             hex(&sha1(b"abc")),
             "a9993e364706816aba3e25717850c26c9cd0d89d"
         );
     }
 
+    #[cfg(feature = "crypto-aes")]
     #[test]
     fn pbkdf2_sha1_rfc6070_vector() {
         let mut out = [0u8; 20];
@@ -398,6 +427,7 @@ mod tests {
         assert_eq!(out, expected_full);
     }
 
+    #[cfg(feature = "crypto-aes")]
     #[test]
     fn aes_ctr_round_trip() {
         let key = [7u8; 32];
@@ -410,6 +440,7 @@ mod tests {
         assert_eq!(data, b"hello winzip aes");
     }
 
+    #[cfg(feature = "crypto-aes")]
     #[test]
     fn aes_cbc_round_trip() {
         let key = [3u8; 32];
@@ -423,6 +454,7 @@ mod tests {
         assert_eq!(back, plaintext);
     }
 
+    #[cfg(feature = "crypto-aes")]
     #[test]
     fn winzip_keys_shape() {
         let keys = winzip_aes_keys(b"secret", &[0xAA; 16], 32);
