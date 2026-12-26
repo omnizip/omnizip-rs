@@ -42,7 +42,9 @@ automatically):
   CHM, HLP, LIT, KWAJ, SZDD, OAB, InstallShield), `nested` (recursive
   nested-archive extraction over zip/tar/gzip/xz/cpio/rpm/xar/OLE/CAB/7z)
 - **infrastructure** — `codecs` (trait + registry), `filters` (BCJ, delta,
-  shuffle), `checksum`, `crypto`
+  shuffle), `checksum`, `crypto` (the sha2 base the xz container needs;
+  `crypto-sha1`, `crypto-aes` and `crypto-md5` add SHA-1, the AES/HMAC/PBKDF2
+  stack and MD5, and the containers that use them pull them in)
 - **optional accelerators** — `simd-lpc`, `fft-acf`, `simd-delta`,
   `simd-huffman` (off by default; each implies its module)
 
