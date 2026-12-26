@@ -15,6 +15,7 @@ nto = "nto"
 nd = "nd"
 lits = "lits"
 indx = "indx"
+flate = "flate"
 
 # Exclude binary dictionary files and generated tables
 [files]
