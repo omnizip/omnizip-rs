@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Gate flate2 and the container-crypto deps behind the features that use them by @[object]
+
+### Fixed
+
 - Strip the key prefix from pax extended-header values ([#914](https://github.com/omnizip/omnizip-rs/pull/914)) by @[object]
 - Resolve ZIP64 local-header placeholder sizes from the central directory ([#913](https://github.com/omnizip/omnizip-rs/pull/913)) by @[object]
 
