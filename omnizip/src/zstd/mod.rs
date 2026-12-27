@@ -37,6 +37,7 @@ pub mod incremental;
 pub mod literals;
 pub mod predef_tables;
 pub mod sequences;
+pub mod streaming;
 pub mod xxhash;
 
 use std::fmt;
@@ -59,6 +60,10 @@ pub use huffman::{HuffmanDecoder, HuffmanTable};
 pub use literals::decode_literals_section;
 pub use sequences::{
     decode_sequences_section, SeqTableState, Sequence, SequenceExecutor, SequencesSection,
+};
+pub use streaming::{
+    zstd_reader, zstd_reader_with_max_window, ZstdBlockStreamingDecoder, ZstdReader,
+    DEFAULT_MAX_WINDOW, OUTPUT_SOFT_LIMIT,
 };
 
 pub use encoder::match_finder::MatchState;

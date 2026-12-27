@@ -169,19 +169,23 @@ pub fn xxhash64_seeded(data: &[u8], seed: u64) -> u64 {
     }
 
     hash = hash.wrapping_add(len as u64);
+    xxh64_finalize(hash, &data[tail_start..])
+}
 
-    // Tail processing — matches C `XXH64_finalize`.
-    let mut i = tail_start;
+/// XXH64 finalize: 8/4/1-byte tail, then the avalanche.
+fn xxh64_finalize(mut hash: u64, tail: &[u8]) -> u64 {
+    let len = tail.len();
+    let mut i = 0;
     while i + 8 <= len {
         let word = u64::from_le_bytes([
-            data[i],
-            data[i + 1],
-            data[i + 2],
-            data[i + 3],
-            data[i + 4],
-            data[i + 5],
-            data[i + 6],
-            data[i + 7],
+            tail[i],
+            tail[i + 1],
+            tail[i + 2],
+            tail[i + 3],
+            tail[i + 4],
+            tail[i + 5],
+            tail[i + 6],
+            tail[i + 7],
         ]);
         let k1 = round64(0, word);
         hash ^= k1;
@@ -191,7 +195,7 @@ pub fn xxhash64_seeded(data: &[u8], seed: u64) -> u64 {
         i += 8;
     }
     if i + 4 <= len {
-        let word = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        let word = u32::from_le_bytes([tail[i], tail[i + 1], tail[i + 2], tail[i + 3]]);
         hash ^= u64::from(word).wrapping_mul(PRIME64_1);
         hash = rotl64(hash, 23)
             .wrapping_mul(PRIME64_2)
@@ -199,7 +203,7 @@ pub fn xxhash64_seeded(data: &[u8], seed: u64) -> u64 {
         i += 4;
     }
     while i < len {
-        hash ^= u64::from(data[i]).wrapping_mul(PRIME64_5);
+        hash ^= u64::from(tail[i]).wrapping_mul(PRIME64_5);
         hash = rotl64(hash, 11).wrapping_mul(PRIME64_1);
         i += 1;
     }
@@ -211,6 +215,103 @@ pub fn xxhash64_seeded(data: &[u8], seed: u64) -> u64 {
     hash = hash.wrapping_mul(PRIME64_3);
     hash ^= hash >> 32;
     hash
+}
+
+/// Streaming `XXHash64` (seed 0): fold chunks in with
+/// [`update`](Self::update), then take the digest with
+/// [`digest`](Self::digest). Equals [`xxhash64`] over the
+/// concatenation of every chunk, whatever their sizes.
+#[derive(Clone, Debug)]
+pub struct Xxh64 {
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    v4: u64,
+    /// Leading bytes of the next 32-byte stripe, not yet folded in.
+    buf: [u8; 32],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Xxh64 {
+    /// Fresh state (empty input).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            v1: PRIME64_1.wrapping_add(PRIME64_2),
+            v2: PRIME64_2,
+            v3: 0,
+            v4: 0u64.wrapping_sub(PRIME64_1),
+            buf: [0; 32],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    /// Fold another chunk into the state.
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len += data.len() as u64;
+        if self.buf_len > 0 {
+            let take = (32 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len < 32 {
+                // Still a partial stripe and the chunk is exhausted.
+                return;
+            }
+            let stripe = self.buf;
+            self.consume_stripe(&stripe);
+            self.buf_len = 0;
+        }
+        let mut stripes = data.chunks_exact(32);
+        for stripe in &mut stripes {
+            let bytes: [u8; 32] = stripe.try_into().expect("chunks_exact yields 32 bytes");
+            self.consume_stripe(&bytes);
+        }
+        let rest = stripes.remainder();
+        self.buf[..rest.len()].copy_from_slice(rest);
+        self.buf_len = rest.len();
+    }
+
+    fn consume_stripe(&mut self, stripe: &[u8; 32]) {
+        let word = |off: usize| {
+            u64::from_le_bytes(
+                stripe[off..off + 8]
+                    .try_into()
+                    .expect("8 bytes of a 32-byte stripe"),
+            )
+        };
+        self.v1 = round64(self.v1, word(0));
+        self.v2 = round64(self.v2, word(8));
+        self.v3 = round64(self.v3, word(16));
+        self.v4 = round64(self.v4, word(24));
+    }
+
+    /// The digest of everything fed so far; the state stays usable.
+    #[must_use]
+    pub fn digest(&self) -> u64 {
+        let mut hash = if self.total_len >= 32 {
+            let merged = rotl64(self.v1, 1)
+                .wrapping_add(rotl64(self.v2, 7))
+                .wrapping_add(rotl64(self.v3, 12))
+                .wrapping_add(rotl64(self.v4, 18));
+            let merged = merge_round64(merged, self.v1);
+            let merged = merge_round64(merged, self.v2);
+            let merged = merge_round64(merged, self.v3);
+            merge_round64(merged, self.v4)
+        } else {
+            PRIME64_5
+        };
+        hash = hash.wrapping_add(self.total_len);
+        xxh64_finalize(hash, &self.buf[..self.buf_len])
+    }
+}
+
+impl Default for Xxh64 {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Compute `XXHash64` with seed=0.
@@ -249,5 +350,42 @@ mod tests {
         assert_eq!(xxhash32(input), xxhash32(input));
         assert_eq!(xxhash64(input), xxhash64(input));
         assert_eq!(zstd_frame_checksum(input), zstd_frame_checksum(input));
+    }
+
+    #[test]
+    fn streaming_xxh64_matches_one_shot_across_chunk_sizes() {
+        let mut data = Vec::new();
+        for i in 0..5000u32 {
+            data.push((i * 7 + i / 3) as u8);
+        }
+        let inputs: [&[u8]; 4] = [b"", &data[..5], &data[..31], &data[..32]];
+        for input in &inputs {
+            let expected = xxhash64(input);
+            for chunk in [1usize, 3, 7, 31, 32, 33, 64, 1024] {
+                let mut state = Xxh64::new();
+                for piece in input.chunks(chunk) {
+                    state.update(piece);
+                }
+                assert_eq!(
+                    state.digest(),
+                    expected,
+                    "len {} chunk {chunk}",
+                    input.len()
+                );
+            }
+        }
+        // Empty input.
+        assert_eq!(Xxh64::new().digest(), xxhash64(b""));
+    }
+
+    #[test]
+    fn streaming_xxh64_matches_1mib_zeros_fixture() {
+        let mut state = Xxh64::new();
+        let zeros = vec![0u8; 100_000];
+        for _ in 0..10 {
+            state.update(&zeros);
+        }
+        state.update(&zeros[..48_576]);
+        assert_eq!(state.digest() as u32, 0xE116_3EF1);
     }
 }

@@ -28,7 +28,9 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::cast_possible_truncation)]
 
-use super::deflate_lz77::{collect_tokens_with, params_for_level, reverse_bits, Lz77Token};
+use super::deflate_lz77::{
+    collect_tokens_with, params_for_level, reverse_bits, Lz77Token, Lz77Tokenizer,
+};
 use crate::codecs::OmnizipError;
 
 /// Maximum Huffman code length for literal/length and distance codes
@@ -69,7 +71,7 @@ pub fn deflate_dynamic_huffman_at(
     input: &[u8],
     level: u8,
 ) -> Result<Option<Vec<u8>>, OmnizipError> {
-    if input.len() < 32 {
+    if input.len() < DYNAMIC_MIN_INPUT {
         return Ok(None);
     }
 
@@ -97,6 +99,108 @@ pub fn deflate_dynamic_huffman_from_tokens(
     }
     writer.flush_byte_aligned();
     Ok(Some(writer.finish()))
+}
+
+/// Inputs below this many bytes never reach the dynamic-Huffman path
+/// (see [`deflate_dynamic_huffman_at`]).
+const DYNAMIC_MIN_INPUT: usize = 32;
+
+/// Streaming dynamic-Huffman DEFLATE encoder (omnizip-rs #924).
+///
+/// Write plaintext chunks in any sizes, then [`finish`](Self::finish).
+/// The concatenation of every returned byte range equals what
+/// [`deflate_dynamic_huffman_at`] (level 6 by default) produces over the
+/// concatenated input — or the stored-block fallback
+/// [`deflate_dynamic_huffman`] leaves to its caller when the whole
+/// input is under 32 bytes — so chunk boundaries never change the
+/// output.
+///
+/// Blocks leave the encoder as soon as more than `BLOCK_SYMBOLS`
+/// tokens are queued; exactly one block stays buffered so the last one
+/// can carry `BFINAL=1` where the one-shot encoder puts it. Memory is
+/// bounded by the LZ77 window (see [`Lz77Tokenizer`]) plus two blocks
+/// of tokens.
+pub struct DeflateStreamingEncoder {
+    tokenizer: Lz77Tokenizer,
+    writer: BitWriter,
+    pending: Vec<Lz77Token>,
+    /// Holds the leading bytes until the input is long enough for the
+    /// dynamic path to apply.
+    small: Vec<u8>,
+    decided: bool,
+}
+
+impl DeflateStreamingEncoder {
+    /// Stream at the zlib level-6 tier ([`deflate_dynamic_huffman`]).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_level(6)
+    }
+
+    /// Stream at an explicit zlib level tier ([`deflate_dynamic_huffman_at`]).
+    #[must_use]
+    pub fn with_level(level: u8) -> Self {
+        Self {
+            tokenizer: Lz77Tokenizer::new(params_for_level(level)),
+            writer: BitWriter::new(),
+            pending: Vec::new(),
+            small: Vec::new(),
+            decided: false,
+        }
+    }
+
+    /// Feed plaintext; returns the DEFLATE bytes completed so far.
+    pub fn write(&mut self, input: &[u8]) -> Vec<u8> {
+        if !self.decided {
+            self.small.extend_from_slice(input);
+            if self.small.len() < DYNAMIC_MIN_INPUT {
+                return Vec::new();
+            }
+            self.decided = true;
+            let head = std::mem::take(&mut self.small);
+            let tokens = self.tokenizer.push(&head);
+            self.push_tokens(tokens);
+        } else {
+            let tokens = self.tokenizer.push(input);
+            self.push_tokens(tokens);
+        }
+        self.writer.take_bytes()
+    }
+
+    /// End of input: flush the remaining tokens as the final block and
+    /// pad the bit stream to a byte boundary.
+    ///
+    /// # Errors
+    ///
+    /// Only the stored-block fallback can fail, on internal arithmetic
+    /// overflow ([`OmnizipError::Corrupt`]).
+    pub fn finish(mut self) -> Result<Vec<u8>, OmnizipError> {
+        if !self.decided {
+            return super::deflate::deflate_stored(&self.small);
+        }
+        let tokens = self.tokenizer.finish();
+        self.push_tokens(tokens);
+        let last = std::mem::take(&mut self.pending);
+        if !last.is_empty() {
+            emit_dynamic_block(&mut self.writer, &last, true);
+        }
+        self.writer.flush_byte_aligned();
+        Ok(self.writer.finish())
+    }
+
+    fn push_tokens(&mut self, tokens: Vec<Lz77Token>) {
+        self.pending.extend_from_slice(&tokens);
+        while self.pending.len() > BLOCK_SYMBOLS {
+            emit_dynamic_block(&mut self.writer, &self.pending[..BLOCK_SYMBOLS], false);
+            self.pending.drain(..BLOCK_SYMBOLS);
+        }
+    }
+}
+
+impl Default for DeflateStreamingEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Emit one dynamic-Huffman block (header, tables, symbols, EOB).
@@ -539,6 +643,12 @@ impl BitWriter {
             self.bit_buf = 0;
             self.bit_count = 0;
         }
+    }
+
+    /// Hand off the completed bytes, keeping the partial byte buffered
+    /// so the bit stream continues across blocks.
+    fn take_bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.out)
     }
 
     fn finish(self) -> Vec<u8> {

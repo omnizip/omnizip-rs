@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub use crate::codecs::xxhash::{
-    xxhash32, xxhash32_seeded, xxhash64, xxhash64_seeded, zstd_frame_checksum,
+    xxhash32, xxhash32_seeded, xxhash64, xxhash64_seeded, zstd_frame_checksum, Xxh64,
 };
 
 #[cfg(test)]

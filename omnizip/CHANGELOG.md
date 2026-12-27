@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Streaming gzip encoder: `GzipStreamingEncoder` (chunk in, compressed bytes out) and `GzipWriter<W: std::io::Write>` emit a single member byte-identical to `compress` for any chunking, with an incremental CRC32 (`Crc32`) and ISIZE trailer; inputs under 32 bytes take the same stored-block fallback as `compress` ([#924](https://github.com/omnizip/omnizip-rs/issues/924)).
+- Bounded-memory block-level zstd decoder: `ZstdBlockStreamingDecoder` (implements `StreamingDecoder`) and `zstd_reader` / `zstd_reader_with_max_window` decode a single frame one block at a time, retaining only `min(Window_Size, max_window)` back-reference history (default 8 MiB), with incremental frame-checksum verification (`Xxh64`, also new) and named corrupt/truncated errors ([#923](https://github.com/omnizip/omnizip-rs/issues/923)).
+- `TarStreamReader::entry_data_offset()`, `entry_data_len()` and `stream_position()` expose the current entry's absolute data offset and length across GNU long names, pax extended headers, base-256 sizes and skipped bodies ([#925](https://github.com/omnizip/omnizip-rs/issues/925)).
+
 ### Other
 
 - Record that compress_with_options honours quality since 0.21.118 ([#919](https://github.com/omnizip/omnizip-rs/pull/919)) by @[object]

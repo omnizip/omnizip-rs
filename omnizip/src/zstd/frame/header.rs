@@ -138,6 +138,18 @@ impl FrameHeader {
     pub const fn has_checksum(&self) -> bool {
         self.checksum_flag
     }
+
+    /// Header length (descriptor byte included) implied by a
+    /// Frame_Header_Descriptor — lets a streaming decoder know how many
+    /// bytes to wait for before calling [`parse`](Self::parse).
+    #[must_use]
+    pub const fn len_from_descriptor(descriptor: u8) -> usize {
+        let single_segment = descriptor & 0x20 != 0;
+        let window = if single_segment { 0 } else { 1 };
+        let did = dictionary_id_size(descriptor & 0x03);
+        let fcs = content_size_size((descriptor >> 6) & 0x03, single_segment);
+        1 + window + did + fcs
+    }
 }
 
 /// Window-descriptor decode — RFC 8878 §3.1.1.1.2.
@@ -310,6 +322,25 @@ mod tests {
     fn strip_magic_rejects_bad_input() {
         assert!(strip_magic(&[0x00, 0x00, 0x00, 0x00]).is_none());
         assert!(strip_magic(&MAGIC_BYTES).is_some());
+    }
+
+    #[test]
+    fn header_len_from_descriptor_matches_parse() {
+        for descriptor in [0x00u8, 0x20, 0x04, 0x21, 0xA0, 0xE3, 0x63, 0x80] {
+            let body = vec![0x55u8; FrameHeader::len_from_descriptor(descriptor) - 1];
+            let mut bytes = Vec::new();
+            bytes.push(descriptor);
+            bytes.extend_from_slice(&body);
+            let (header, rest) = FrameHeader::parse(&bytes).expect("parse");
+            assert_eq!(
+                header.header_size,
+                bytes.len(),
+                "descriptor {descriptor:#04x}"
+            );
+            assert!(rest.is_empty());
+            // One byte short must still be a truncation error.
+            assert!(FrameHeader::parse(&bytes[..bytes.len() - 1]).is_err());
+        }
     }
 
     #[test]

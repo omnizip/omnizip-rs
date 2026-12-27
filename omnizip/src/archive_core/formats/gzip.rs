@@ -5,6 +5,7 @@
 
 use crate::archive_core::error::ArchiveError;
 use crate::codecs::{CodecId, DecoderReader, OmnizipError, StreamingDecoder};
+use crate::libdeflate::deflate_dynamic::DeflateStreamingEncoder;
 use crate::libdeflate::inflate::RawDeflateDecoder;
 pub const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
 pub const CM_DEFLATE: u8 = 8;
@@ -50,35 +51,71 @@ impl Default for GzipOptions {
 /// CRC-32 (IEEE, reflected) — the gzip trailer checksum.
 #[must_use]
 pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = Crc32::new();
+    crc.update(data);
+    crc.finalize()
+}
+
+/// CRC-32 (IEEE, reflected) lookup table.
+const CRC32_TABLE: [u32; 256] = build_crc32_table();
+
+const fn build_crc32_table() -> [u32; 256] {
     let mut table = [0u32; 256];
-    for (i, slot) in table.iter_mut().enumerate() {
+    let mut i = 0usize;
+    while i < 256 {
         let mut c = i as u32;
-        for _ in 0..8 {
+        let mut bit = 0;
+        while bit < 8 {
             c = if c & 1 != 0 {
                 0xEDB8_8320 ^ (c >> 1)
             } else {
                 c >> 1
             };
+            bit += 1;
         }
-        *slot = c;
+        table[i] = c;
+        i += 1;
     }
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = table[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    !crc
+    table
 }
 
-/// Compress `input` into a complete gzip member.
-///
-/// # Errors
-///
-/// Returns [`ArchiveError::InvalidArchive`] on internal deflate
-/// failure.
-pub fn compress(input: &[u8], options: &GzipOptions) -> Result<Vec<u8>, ArchiveError> {
-    let mut out = Vec::with_capacity(input.len() / 2 + 32);
+/// Incremental CRC-32 state for streaming writers.
+#[derive(Clone, Debug)]
+pub struct Crc32 {
+    state: u32,
+}
 
-    // Header: magic, CM=8, FLG, MTIME, XFL (level hint), OS.
+impl Crc32 {
+    /// Fresh state (empty input).
+    #[must_use]
+    pub fn new() -> Self {
+        Self { state: 0xFFFF_FFFF }
+    }
+
+    /// Fold another chunk of input into the checksum.
+    pub fn update(&mut self, data: &[u8]) {
+        let mut crc = self.state;
+        for &b in data {
+            crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+        }
+        self.state = crc;
+    }
+
+    /// The checksum of everything fed so far.
+    #[must_use]
+    pub fn finalize(&self) -> u32 {
+        !self.state
+    }
+}
+
+impl Default for Crc32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Emit the RFC 1952 member header (`MTIME`/`FNAME`/`XFL` per `options`).
+fn write_member_header(out: &mut Vec<u8>, options: &GzipOptions) {
     out.extend_from_slice(&GZIP_MAGIC);
     out.push(CM_DEFLATE);
     let mut flags = 0u8;
@@ -98,6 +135,17 @@ pub fn compress(input: &[u8], options: &GzipOptions) -> Result<Vec<u8>, ArchiveE
         out.extend_from_slice(name.as_bytes());
         out.push(0);
     }
+}
+
+/// Compress `input` into a complete gzip member.
+///
+/// # Errors
+///
+/// Returns [`ArchiveError::InvalidArchive`] on internal deflate
+/// failure.
+pub fn compress(input: &[u8], options: &GzipOptions) -> Result<Vec<u8>, ArchiveError> {
+    let mut out = Vec::with_capacity(input.len() / 2 + 32);
+    write_member_header(&mut out, options);
 
     // Raw DEFLATE body (dynamic-Huffman when it wins, stored as fallback).
     let body = crate::libdeflate::deflate_dynamic::deflate_dynamic_huffman(input)
@@ -573,6 +621,166 @@ pub fn gzip_reader<R: std::io::Read>(reader: R) -> GzipReader<R> {
     DecoderReader::new(reader, GzipStreamingDecoder::new())
 }
 
+/// Incremental RFC 1952 gzip encoder (omnizip-rs #924).
+///
+/// Feed plaintext chunks with [`write`](Self::write) — compressed bytes
+/// come back as blocks fill — then call [`finish`](Self::finish) for the
+/// final block and the CRC32/ISIZE trailer. The whole stream is one
+/// gzip member, and the bytes returned by every call concatenated are
+/// byte-identical to [`compress`] over the concatenated input: chunk
+/// boundaries never change the output.
+///
+/// `options.level` selects the XFL hint byte only, exactly as in
+/// [`compress`], whose body is always the level-6 dynamic-Huffman tier;
+/// use [`with_level`](Self::with_level) for an explicit LZ77 tier.
+pub struct GzipStreamingEncoder {
+    header: Vec<u8>,
+    deflate: DeflateStreamingEncoder,
+    crc: Crc32,
+    isize: u32,
+    wrote_header: bool,
+}
+
+impl GzipStreamingEncoder {
+    /// Stream with [`compress`]'s body tier and these member options.
+    #[must_use]
+    pub fn new(options: &GzipOptions) -> Self {
+        Self::with_deflate(options, DeflateStreamingEncoder::new())
+    }
+
+    /// Like [`new`](Self::new) but with an explicit zlib level tier for
+    /// the LZ77/deflate body (output then differs from [`compress`]).
+    #[must_use]
+    pub fn with_level(options: &GzipOptions, level: u8) -> Self {
+        Self::with_deflate(options, DeflateStreamingEncoder::with_level(level))
+    }
+
+    fn with_deflate(options: &GzipOptions, deflate: DeflateStreamingEncoder) -> Self {
+        let mut header = Vec::with_capacity(18);
+        write_member_header(&mut header, options);
+        Self {
+            header,
+            deflate,
+            crc: Crc32::new(),
+            isize: 0,
+            wrote_header: false,
+        }
+    }
+
+    /// Feed plaintext; returns the gzip bytes completed so far (the
+    /// member header on the first call). `input` may be any size.
+    pub fn write(&mut self, input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.wrote_header {
+            self.wrote_header = true;
+            out.extend_from_slice(&self.header);
+        }
+        if input.is_empty() {
+            return out;
+        }
+        self.crc.update(input);
+        self.isize = self.isize.wrapping_add(input.len() as u32);
+        out.extend_from_slice(&self.deflate.write(input));
+        out
+    }
+
+    /// End of input: flush the final block and the CRC32 + ISIZE
+    /// trailer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArchiveError::InvalidArchive`] on internal deflate
+    /// failure.
+    pub fn finish(self) -> Result<Vec<u8>, ArchiveError> {
+        let Self {
+            header,
+            deflate,
+            crc,
+            isize,
+            wrote_header,
+        } = self;
+        let mut out = Vec::new();
+        if !wrote_header {
+            out.extend_from_slice(&header);
+        }
+        out.extend_from_slice(
+            &deflate
+                .finish()
+                .map_err(|e| ArchiveError::InvalidArchive(format!("deflate: {e}")))?,
+        );
+        out.extend_from_slice(&crc.finalize().to_le_bytes());
+        out.extend_from_slice(&isize.to_le_bytes());
+        Ok(out)
+    }
+}
+
+/// [`std::io::Write`] adapter that gzip-compresses everything written
+/// into an inner writer (`flate2::write::GzEncoder` replacement for
+/// omnizip-rs #924).
+///
+/// Call [`finish`](Self::finish) to emit the final block and trailer and
+/// recover the inner writer; dropping without `finish` leaves the member
+/// truncated.
+pub struct GzipWriter<W: std::io::Write> {
+    inner: W,
+    encoder: GzipStreamingEncoder,
+}
+
+impl<W: std::io::Write> GzipWriter<W> {
+    /// Wrap `inner` with the member options of [`compress`].
+    #[must_use]
+    pub fn new(inner: W, options: &GzipOptions) -> Self {
+        Self {
+            inner,
+            encoder: GzipStreamingEncoder::new(options),
+        }
+    }
+
+    /// Like [`new`](Self::new) with an explicit zlib level tier.
+    #[must_use]
+    pub fn with_level(inner: W, options: &GzipOptions, level: u8) -> Self {
+        Self {
+            inner,
+            encoder: GzipStreamingEncoder::with_level(options, level),
+        }
+    }
+
+    /// Borrow the inner writer.
+    #[must_use]
+    pub fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
+    /// Emit the final block and trailer, flush, and return the inner
+    /// writer.
+    ///
+    /// # Errors
+    ///
+    /// Propagates inner-writer I/O errors.
+    pub fn finish(self) -> std::io::Result<W> {
+        let tail = self
+            .encoder
+            .finish()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        let mut inner = self.inner;
+        inner.write_all(&tail)?;
+        inner.flush()?;
+        Ok(inner)
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for GzipWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let out = self.encoder.write(buf);
+        self.inner.write_all(&out)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,5 +933,207 @@ mod tests {
         let mut out = Vec::new();
         r.read_to_end(&mut out).unwrap();
         assert_eq!(out, payload);
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn lcg_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut s = seed;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            out.push((s >> 33) as u8);
+        }
+        out
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn mixed_payload(len: usize) -> Vec<u8> {
+        let words: [&[u8]; 9] = [
+            b"the ",
+            b"quick ",
+            b"brown ",
+            b"fox ",
+            b"jumps ",
+            b"over ",
+            b"lazy ",
+            b"dog ",
+            b"0123456789 ",
+        ];
+        let mut out = Vec::with_capacity(len);
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        while out.len() < len {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let pick = ((s >> 33) as usize) % (words.len() + 1);
+            if pick == words.len() {
+                out.push((s >> 41) as u8);
+            } else {
+                out.extend_from_slice(words[pick]);
+            }
+        }
+        out.truncate(len);
+        out
+    }
+
+    fn streaming_compress(data: &[u8], options: &GzipOptions, chunk: usize) -> Vec<u8> {
+        let mut enc = GzipStreamingEncoder::new(options);
+        let mut out = Vec::new();
+        for piece in data.chunks(chunk.max(1)) {
+            out.extend_from_slice(&enc.write(piece));
+        }
+        out.extend_from_slice(&enc.finish().unwrap());
+        out
+    }
+
+    #[test]
+    fn streaming_encoder_matches_compress_byte_for_byte() {
+        let payloads = [
+            Vec::new(),
+            b"x".to_vec(),
+            b"tiny payload under 32 bytes".to_vec()[..20].to_vec(),
+            vec![b'a'; 31],
+            vec![b'a'; 32],
+            vec![b'a'; 33],
+            lcg_bytes(3, 1000),
+            mixed_payload(40_000),
+            lcg_bytes(5, 200_000),
+        ];
+        let option_sets = [
+            GzipOptions::default(),
+            GzipOptions {
+                level: 9,
+                original_name: Some("payload.txt".into()),
+                mtime: 0x1234_5678,
+            },
+            GzipOptions {
+                level: 1,
+                ..GzipOptions::default()
+            },
+        ];
+        for options in &option_sets {
+            for data in &payloads {
+                let expected = compress(data, options).unwrap();
+                for chunk in [1usize, 2, 7, 64, 4096, 200_000] {
+                    assert_eq!(
+                        streaming_compress(data, options, chunk),
+                        expected,
+                        "{} bytes, chunk {chunk}, level {}",
+                        data.len(),
+                        options.level
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_encoder_emits_bytes_before_finish() {
+        let data = mixed_payload(500_000);
+        let mut enc = GzipStreamingEncoder::new(&GzipOptions::default());
+        let mut produced = Vec::new();
+        let mut emitted_early = 0usize;
+        for piece in data.chunks(16 * 1024) {
+            let out = enc.write(piece);
+            if !out.is_empty() {
+                emitted_early += out.len();
+            }
+            produced.extend_from_slice(&out);
+        }
+        produced.extend_from_slice(&enc.finish().unwrap());
+        // Bounded latency: output flows while input is still arriving.
+        assert!(
+            emitted_early > 10_000,
+            "streaming encoder held back {emitted_early} bytes"
+        );
+        assert_eq!(produced, compress(&data, &GzipOptions::default()).unwrap());
+    }
+
+    #[test]
+    fn streaming_encoder_level_tiers_round_trip() {
+        let data = mixed_payload(120_000);
+        for level in [1u8, 3, 6, 9] {
+            let mut enc = GzipStreamingEncoder::with_level(&GzipOptions::default(), level);
+            let mut gz = Vec::new();
+            for piece in data.chunks(997) {
+                gz.extend_from_slice(&enc.write(piece));
+            }
+            gz.extend_from_slice(&enc.finish().unwrap());
+            assert_eq!(decompress(&gz).unwrap(), data, "level {level}");
+            assert_eq!(
+                decode_gzip_in_chunks(&gz, 4096).unwrap(),
+                data,
+                "level {level}"
+            );
+        }
+    }
+
+    #[test]
+    fn gzip_writer_streams_into_inner_writer() {
+        use std::io::{Read, Write};
+        let options = GzipOptions {
+            original_name: Some("streamed.bin".into()),
+            mtime: 42,
+            ..GzipOptions::default()
+        };
+        for (data, chunk) in [
+            (Vec::new(), 16usize),
+            (b"small".to_vec(), 2),
+            (mixed_payload(70_000), 4096),
+            (lcg_bytes(9, 90_000), 1000),
+        ] {
+            let mut writer = GzipWriter::new(Vec::new(), &options);
+            for piece in data.chunks(chunk) {
+                writer.write_all(piece).unwrap();
+            }
+            let gz = writer.finish().unwrap();
+            assert_eq!(gz, compress(&data, &options).unwrap());
+            let mut reader = gzip_reader(std::io::Cursor::new(&gz));
+            let mut back = Vec::new();
+            reader.read_to_end(&mut back).unwrap();
+            assert_eq!(back, data);
+        }
+    }
+
+    #[test]
+    fn streaming_encoder_round_trips_large_archive() {
+        // 100 MiB through the write-side adapter and back through the
+        // streaming reader, one 64 KiB block at a time: neither side
+        // ever holds the plaintext (or the compressed image, which is
+        // small because the payload repeats a 56-byte period).
+        use std::io::{Read, Write};
+        let period = b"the quick brown fox jumps over the lazy dog -- 0123456789\n";
+        let total = 100usize * 1024 * 1024;
+        let mut block = Vec::with_capacity(1 << 20);
+        while block.len() < (1 << 20) {
+            block.extend_from_slice(period);
+        }
+        let mut writer = GzipWriter::new(Vec::new(), &GzipOptions::default());
+        let mut left = total;
+        let mut written = 0usize;
+        while left > 0 {
+            let n = left.min(block.len());
+            writer.write_all(&block[..n]).unwrap();
+            written += n;
+            left -= n;
+        }
+        assert_eq!(written, total);
+        let gz = writer.finish().unwrap();
+        assert!(gz.len() < 1 << 20, "compressed {} bytes", gz.len());
+
+        let mut reader = gzip_reader(std::io::Cursor::new(&gz));
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut pos = 0usize;
+        loop {
+            let n = reader.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            for (j, &b) in buf[..n].iter().enumerate() {
+                assert_eq!(b, period[(pos + j) % period.len()], "offset {}", pos + j);
+            }
+            pos += n;
+        }
+        assert_eq!(pos, total);
     }
 }

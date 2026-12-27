@@ -161,6 +161,14 @@ pub struct TarStreamReader<R: Read> {
     pending_long_link: Option<String>,
     pending_pax_path: Option<String>,
     ended: bool,
+    /// Bytes consumed from the underlying source since `new`: the
+    /// absolute stream offset, counting header blocks (including GNU
+    /// long-name/link and pax extended headers), entry data and padding.
+    position: u64,
+    /// Absolute offset of the current entry's data (set by `next_entry`).
+    data_offset: Option<u64>,
+    /// Declared body length of the current entry (set by `next_entry`).
+    data_len: Option<u64>,
 }
 
 impl<R: Read> TarStreamReader<R> {
@@ -175,6 +183,9 @@ impl<R: Read> TarStreamReader<R> {
             pending_long_link: None,
             pending_pax_path: None,
             ended: false,
+            position: 0,
+            data_offset: None,
+            data_len: None,
         }
     }
 
@@ -197,6 +208,8 @@ impl<R: Read> TarStreamReader<R> {
     /// [`ArchiveError::InvalidArchive`] on checksum or structure errors, or
     /// IO errors from the underlying reader.
     pub fn next_entry(&mut self) -> Result<Option<ArchiveEntry>, ArchiveError> {
+        self.data_offset = None;
+        self.data_len = None;
         if self.ended {
             return Ok(None);
         }
@@ -264,10 +277,39 @@ impl<R: Read> TarStreamReader<R> {
                     }
                     self.body_remaining = data_len;
                     self.padding_remaining = padding;
+                    self.data_offset = Some(self.position);
+                    self.data_len = Some(data_len);
                     return Ok(Some(entry));
                 }
             }
         }
+    }
+
+    /// Absolute byte offset of the current entry's data within the
+    /// stream (from the start of the source), valid after
+    /// [`next_entry`](Self::next_entry) returned `Some` and until the
+    /// next call. Accounts for the 512-byte header block of the entry
+    /// and of any GNU long-name/link or pax extended headers that
+    /// preceded it — so a file-backed stream can seek straight to
+    /// `offset` and read `entry_data_len()` bytes.
+    #[must_use]
+    pub fn entry_data_offset(&self) -> Option<u64> {
+        self.data_offset
+    }
+
+    /// Declared body length of the current entry, valid after
+    /// [`next_entry`](Self::next_entry) returned `Some` (the header's
+    /// size field, base-256 included).
+    #[must_use]
+    pub fn entry_data_len(&self) -> Option<u64> {
+        self.data_len
+    }
+
+    /// Bytes consumed from the underlying source so far (the header
+    /// blocks, bodies and padding the reader has passed).
+    #[must_use]
+    pub fn stream_position(&self) -> u64 {
+        self.position
     }
 
     fn read_header_block(&mut self) -> Result<Option<[u8; HEADER_SIZE]>, ArchiveError> {
@@ -285,6 +327,7 @@ impl<R: Read> TarStreamReader<R> {
                 return Err(ArchiveError::InvalidArchive("truncated TAR header".into()));
             }
             filled += n;
+            self.position += n as u64;
         }
         Ok(Some(block))
     }
@@ -303,6 +346,7 @@ impl<R: Read> TarStreamReader<R> {
             }
             body.extend_from_slice(&chunk[..n]);
             remaining -= n as u64;
+            self.position += n as u64;
         }
         Ok(body)
     }
@@ -316,6 +360,7 @@ impl<R: Read> TarStreamReader<R> {
                 return Err(ArchiveError::InvalidArchive("truncated TAR archive".into()));
             }
             n -= read as u64;
+            self.position += read as u64;
         }
         Ok(())
     }
@@ -363,6 +408,7 @@ impl<R: Read> Read for TarStreamReader<R> {
             ));
         }
         self.body_remaining -= n as u64;
+        self.position += n as u64;
         Ok(n)
     }
 }
@@ -665,5 +711,127 @@ mod tests {
         assert_eq!(entry.name, path);
         assert_eq!(entry.kind, crate::archive_core::EntryKind::Symlink(link));
         assert!(sr.next_entry().unwrap().is_none());
+    }
+
+    /// GNU base-256 size field (the 0x80 high-bit form used for sizes
+    /// that do not fit the 11-octal-digit field).
+    fn tar_header_base256(name: &str, typeflag: u8, size: u64) -> [u8; 512] {
+        let mut h = tar_header(name, typeflag, 0, "");
+        let mut field = [0u8; 12];
+        field[0] = 0x80;
+        field[4..12].copy_from_slice(&size.to_be_bytes());
+        h[124..136].copy_from_slice(&field);
+        h[148..156].copy_from_slice(b"        ");
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        h
+    }
+
+    /// Issue #925: TarStreamReader exposes the absolute byte offset and
+    /// declared length of the current entry's data — locating the body
+    /// through GNU long names, pax extended headers (path/linkpath),
+    /// base-256 sizes and an unread skipped entry.
+    #[test]
+    fn stream_reader_exposes_entry_data_offset_and_len() {
+        let long_name = format!("gnu/{}", "g".repeat(120));
+        let pax_path = format!("pax/{}", "p".repeat(120));
+        let pax_link = format!("pax/{}", "l".repeat(120));
+        let gnu_body = b"gnu long-name body";
+        let pax_symlink_body = b"";
+        let base256_body = b"base-256 sized body";
+        let skipped_body = b"skip me entirely";
+        let tail_body = b"after the skipped entry";
+
+        let mut records = pax_record("path", &pax_path);
+        records.push_str(&pax_record("linkpath", &pax_link));
+        let mut bytes = Vec::new();
+        // pax extended header + symlink entry (size 0)
+        bytes.extend_from_slice(&tar_header("pax", b'x', records.len(), ""));
+        bytes.extend_from_slice(records.as_bytes());
+        let pad = (512 - records.len() % 512) % 512;
+        bytes.extend_from_slice(&vec![0u8; pad]);
+        bytes.extend_from_slice(&tar_header(
+            "placeholder",
+            b'2',
+            pax_symlink_body.len(),
+            "shortlink",
+        ));
+        // GNU long name header + entry
+        let mut lname = long_name.clone().into_bytes();
+        lname.push(0);
+        bytes.extend_from_slice(&tar_header("././@LongLink", b'L', lname.len(), ""));
+        bytes.extend_from_slice(&lname);
+        bytes.extend_from_slice(&vec![0u8; (512 - lname.len() % 512) % 512]);
+        bytes.extend_from_slice(&tar_header("placeholder", b'0', gnu_body.len(), ""));
+        bytes.extend_from_slice(gnu_body);
+        bytes.extend_from_slice(&vec![0u8; (512 - gnu_body.len() % 512) % 512]);
+        // base-256 size entry
+        bytes.extend_from_slice(&tar_header_base256(
+            "bin.dat",
+            b'0',
+            base256_body.len() as u64,
+        ));
+        bytes.extend_from_slice(base256_body);
+        bytes.extend_from_slice(&vec![0u8; (512 - base256_body.len() % 512) % 512]);
+        // entry skipped without reading
+        bytes.extend_from_slice(&tar_header("skipped.dat", b'0', skipped_body.len(), ""));
+        bytes.extend_from_slice(skipped_body);
+        bytes.extend_from_slice(&vec![0u8; (512 - skipped_body.len() % 512) % 512]);
+        // last entry after the skipped one
+        bytes.extend_from_slice(&tar_header("tail.txt", b'0', tail_body.len(), ""));
+        bytes.extend_from_slice(tail_body);
+        bytes.extend_from_slice(&vec![0u8; (512 - tail_body.len() % 512) % 512]);
+        bytes.extend_from_slice(&[0u8; 1024]);
+
+        let mut sr = TarStreamReader::new(std::io::Cursor::new(&bytes));
+
+        // pax symlink: offset points at its (empty) data, right after the headers
+        let e = sr.next_entry().unwrap().unwrap();
+        assert_eq!(e.name, pax_path);
+        assert_eq!(sr.entry_data_len(), Some(0));
+        let off = sr.entry_data_offset().unwrap() as usize;
+        assert_eq!(off, 512 + records.len() + pad + 512);
+        assert_eq!(sr.stream_position(), off as u64);
+
+        // GNU long name: 512-byte name block + 512 name payload + 512 name pad + 512 header
+        let e = sr.next_entry().unwrap().unwrap();
+        assert_eq!(e.name, long_name);
+        let off = sr.entry_data_offset().unwrap() as usize;
+        assert_eq!(sr.entry_data_len(), Some(gnu_body.len() as u64));
+        assert_eq!(&bytes[off..off + gnu_body.len()], gnu_body);
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut sr, &mut got).unwrap();
+        assert_eq!(got, gnu_body);
+
+        // base-256 size entry
+        let e = sr.next_entry().unwrap().unwrap();
+        assert_eq!(e.name, "bin.dat");
+        let off = sr.entry_data_offset().unwrap() as usize;
+        assert_eq!(sr.entry_data_len(), Some(base256_body.len() as u64));
+        assert_eq!(&bytes[off..off + base256_body.len()], base256_body);
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut sr, &mut got).unwrap();
+        assert_eq!(got, base256_body);
+
+        // skipped entry: leave the body unread; next_entry skips it
+        let e = sr.next_entry().unwrap().unwrap();
+        assert_eq!(e.name, "skipped.dat");
+        let off = sr.entry_data_offset().unwrap() as usize;
+        assert_eq!(sr.entry_data_len(), Some(skipped_body.len() as u64));
+        assert_eq!(&bytes[off..off + skipped_body.len()], skipped_body);
+
+        // entry after the skip still reports the right offset
+        let e = sr.next_entry().unwrap().unwrap();
+        assert_eq!(e.name, "tail.txt");
+        let off = sr.entry_data_offset().unwrap() as usize;
+        assert_eq!(sr.entry_data_len(), Some(tail_body.len() as u64));
+        assert_eq!(&bytes[off..off + tail_body.len()], tail_body);
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut sr, &mut got).unwrap();
+        assert_eq!(got, tail_body);
+
+        assert!(sr.next_entry().unwrap().is_none());
+        assert_eq!(sr.entry_data_offset(), None);
+        assert_eq!(sr.entry_data_len(), None);
     }
 }

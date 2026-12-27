@@ -265,6 +265,259 @@ pub fn collect_tokens_with(input: &[u8], params: &Lz77Params) -> Vec<Lz77Token> 
     out
 }
 
+/// Look-ahead the streaming tokenizer needs before it decides the
+/// token at a position: a match reads up to [`MAX_MATCH`] bytes forward
+/// and the covered-position inserts read three bytes past the match end.
+pub const STREAM_LOOKAHEAD: usize = MAX_MATCH + MIN_MATCH;
+
+/// Slots in the streaming hash-chain ring: a power of two larger than
+/// the window, so every in-window position owns a distinct slot.
+const STREAM_CHAIN_RING: u64 = 1 << 16;
+const NO_POS: u64 = u64::MAX;
+
+/// Streaming LZ77 tokenizer (omnizip-rs #924).
+///
+/// Feed plaintext chunks with [`push`](Self::push), then
+/// [`finish`](Self::finish) at end of input. The tokens produced for
+/// the concatenation of every chunk are identical to
+/// [`collect_tokens_with`] over the whole input — when the bytes
+/// arrive never changes the token stream. Memory is bounded by the
+/// 32 KiB window, [`STREAM_LOOKAHEAD`] bytes and the hash tables.
+///
+/// Positions are absolute stream offsets; the chain is a ring indexed
+/// by `position % STREAM_CHAIN_RING`, so entries older than the window
+/// are overwritten only after they can no longer be a candidate.
+pub struct Lz77Tokenizer {
+    params: Lz77Params,
+    /// `buf[0]` is absolute position `base`; history before the window
+    /// is dropped between pushes.
+    buf: Vec<u8>,
+    base: u64,
+    /// Absolute position of the first undecided input byte.
+    next: u64,
+    pending_match: Option<(usize, usize)>,
+    pending_byte: bool,
+    head: Vec<u64>,
+    chain: Vec<u64>,
+    done: bool,
+}
+
+impl Lz77Tokenizer {
+    /// Tokenize under the given zlib strategy tier.
+    #[must_use]
+    pub fn new(params: Lz77Params) -> Self {
+        Self {
+            params,
+            buf: Vec::new(),
+            base: 0,
+            next: 0,
+            pending_match: None,
+            pending_byte: false,
+            head: vec![NO_POS; HASH_SIZE],
+            chain: vec![NO_POS; STREAM_CHAIN_RING as usize],
+            done: false,
+        }
+    }
+
+    /// Total plaintext bytes seen so far.
+    #[must_use]
+    pub fn total_in(&self) -> u64 {
+        self.base + self.buf.len() as u64
+    }
+
+    fn end(&self) -> u64 {
+        self.base + self.buf.len() as u64
+    }
+
+    /// Feed plaintext; returns every token decidable from the bytes
+    /// seen so far.
+    pub fn push(&mut self, input: &[u8]) -> Vec<Lz77Token> {
+        let mut out = Vec::new();
+        if self.done {
+            return out;
+        }
+        self.buf.extend_from_slice(input);
+        let end = self.end();
+        while self.next + STREAM_LOOKAHEAD as u64 <= end {
+            self.step(&mut out);
+        }
+        self.trim();
+        out
+    }
+
+    /// End of input: decide every remaining position and flush the last
+    /// literal deferred by lazy matching. Later pushes yield nothing.
+    pub fn finish(&mut self) -> Vec<Lz77Token> {
+        let mut out = Vec::new();
+        if self.done {
+            return out;
+        }
+        let end = self.end();
+        while self.next < end {
+            self.step(&mut out);
+        }
+        if self.pending_byte {
+            let last = (end - 1 - self.base) as usize;
+            out.push(Lz77Token::Literal(self.buf[last]));
+            self.pending_byte = false;
+        }
+        self.done = true;
+        out
+    }
+
+    /// One iteration of the [`collect_tokens_with`] loop at `self.next`.
+    /// `end` (`self.end()`) stands in for the one-shot's `input.len()`;
+    /// callers guarantee the look-ahead that makes the two agree.
+    fn step(&mut self, out: &mut Vec<Lz77Token>) {
+        let end = self.end();
+        let pos = self.next;
+        if self.params.greedy {
+            let m = self.find_match(pos, self.params.max_chain, self.params.nice_len, 0, end);
+            self.insert(pos, end);
+            if let Some((dist, len)) = m {
+                out.push(Lz77Token::Match {
+                    length: len.min(u16::MAX as usize) as u16,
+                    distance: dist.min(u16::MAX as usize) as u16,
+                });
+                if len <= self.params.max_lazy {
+                    for k in (pos + 1)..(pos + len as u64) {
+                        if k < end {
+                            self.insert(k, end);
+                        }
+                    }
+                }
+                self.next += len as u64;
+            } else {
+                out.push(Lz77Token::Literal(self.buf[(pos - self.base) as usize]));
+                self.next += 1;
+            }
+            return;
+        }
+
+        let chain = if self.pending_match.map_or(0, |m| m.1) >= self.params.good_len {
+            self.params.max_chain / 4
+        } else {
+            self.params.max_chain
+        };
+        let min_len = self.pending_match.map_or(0, |m| m.1);
+        let cur = if min_len >= self.params.max_lazy {
+            None
+        } else {
+            self.find_match(pos, chain, self.params.nice_len, min_len, end)
+        };
+        self.insert(pos, end);
+
+        let prev_wins = self.pending_byte
+            && match (self.pending_match, cur) {
+                (Some((_, pl)), Some((_, cl))) => cl <= pl,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+        if let (true, Some((pd, pl))) = (prev_wins, self.pending_match) {
+            out.push(Lz77Token::Match {
+                length: pl.min(u16::MAX as usize) as u16,
+                distance: pd.min(u16::MAX as usize) as u16,
+            });
+            // Covered positions up to the match end (see the
+            // self-insert note in `collect_tokens_with`).
+            let match_end = pos - 1 + pl as u64;
+            for k in (pos + 1)..match_end.min(end) {
+                self.insert(k, end);
+            }
+            self.next = match_end;
+            self.pending_match = None;
+            self.pending_byte = false;
+        } else {
+            if self.pending_byte {
+                out.push(Lz77Token::Literal(self.buf[(pos - 1 - self.base) as usize]));
+            }
+            self.pending_match = cur;
+            self.pending_byte = true;
+            self.next += 1;
+        }
+    }
+
+    fn insert(&mut self, pos: u64, end: u64) {
+        if pos + MIN_MATCH as u64 > end {
+            return;
+        }
+        let idx = (pos - self.base) as usize;
+        let h = hash(&self.buf, idx);
+        let slot = (pos % STREAM_CHAIN_RING) as usize;
+        self.chain[slot] = self.head[h];
+        self.head[h] = pos;
+    }
+
+    /// [`MatchFinder::find_match`] over absolute positions; `end` plays
+    /// `input.len()`.
+    fn find_match(
+        &self,
+        pos: u64,
+        max_chain: usize,
+        nice_len: usize,
+        min_len: usize,
+        end: u64,
+    ) -> Option<(usize, usize)> {
+        if pos + MIN_MATCH as u64 > end {
+            return None;
+        }
+        let buf = &self.buf;
+        let pos_idx = (pos - self.base) as usize;
+        let h = hash(buf, pos_idx);
+        let mut candidate = self.head[h];
+        let mut best_len = min_len;
+        let mut best_dist = 0usize;
+        let max_len = (end - pos).min(MAX_MATCH as u64) as usize;
+
+        let mut attempts = max_chain;
+        while attempts > 0 && candidate != NO_POS {
+            // Candidates are listed newest first; the first one beyond
+            // the window ends the walk. dist == 0 cannot occur (inserts
+            // only lag `pos`); the reject is kept for parity with the
+            // one-shot finder.
+            let dist = pos.wrapping_sub(candidate);
+            if dist == 0 || dist > WINDOW_SIZE as u64 {
+                break;
+            }
+            let cand_idx = (candidate - self.base) as usize;
+            if buf[cand_idx..cand_idx + MIN_MATCH] == buf[pos_idx..pos_idx + MIN_MATCH] {
+                let len = MIN_MATCH
+                    + common_prefix_len(
+                        buf,
+                        cand_idx + MIN_MATCH,
+                        pos_idx + MIN_MATCH,
+                        max_len - MIN_MATCH,
+                    );
+                if len > best_len {
+                    best_len = len;
+                    best_dist = dist as usize;
+                }
+                if best_len >= nice_len {
+                    break;
+                }
+            }
+            candidate = self.chain[(candidate % STREAM_CHAIN_RING) as usize];
+            attempts -= 1;
+        }
+
+        if best_len >= MIN_MATCH && !(best_len == MIN_MATCH && best_dist > TOO_FAR) {
+            Some((best_dist, best_len))
+        } else {
+            None
+        }
+    }
+
+    /// Drop history before the window once it exceeds a window's worth.
+    fn trim(&mut self) {
+        let keep_from = self.next.saturating_sub(WINDOW_SIZE as u64);
+        let drop = keep_from.saturating_sub(self.base);
+        if drop >= WINDOW_SIZE as u64 {
+            self.buf.drain(..drop as usize);
+            self.base = keep_from;
+        }
+    }
+}
+
 /// Encode `input` as a single RFC 1951 fixed-Huffman block. The
 /// output is raw DEFLATE (no zlib wrapper).
 ///
@@ -856,5 +1109,101 @@ mod tests {
             huffman.len(),
             stored.len()
         );
+    }
+
+    fn lcg_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut s = seed;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            out.push((s >> 33) as u8);
+        }
+        out
+    }
+
+    fn mixed_payload(len: usize) -> Vec<u8> {
+        let words = [
+            b"the ".as_slice(),
+            b"quick ",
+            b"brown ",
+            b"fox ",
+            b"jumps ",
+            b"over ",
+            b"lazy ",
+            b"dog ",
+            b"0123456789 ",
+        ];
+        let mut out = Vec::with_capacity(len);
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        while out.len() < len {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let pick = ((s >> 33) as usize) % (words.len() + 1);
+            if pick == words.len() {
+                out.push((s >> 41) as u8);
+            } else {
+                out.extend_from_slice(words[pick]);
+            }
+        }
+        out.truncate(len);
+        out
+    }
+
+    fn streaming_tokens(input: &[u8], chunk: usize, level: u8) -> Vec<Lz77Token> {
+        let mut tok = Lz77Tokenizer::new(params_for_level(level));
+        let mut out = Vec::new();
+        for piece in input.chunks(chunk.max(1)) {
+            out.extend(tok.push(piece));
+        }
+        out.extend(tok.finish());
+        out
+    }
+
+    #[test]
+    fn streaming_tokenizer_matches_one_shot_across_chunk_sizes() {
+        let payloads = [
+            Vec::new(),
+            b"a".to_vec(),
+            b"abcabcabc".to_vec(),
+            vec![b'z'; 40_000],
+            lcg_bytes(7, 50_000),
+            mixed_payload(70_000),
+        ];
+        for payload in &payloads {
+            for level in [1u8, 3, 4, 6, 9] {
+                let expected = collect_tokens_with(payload, &params_for_level(level));
+                for chunk in [1usize, 2, 3, 7, 64, 4096, 70_000] {
+                    assert_eq!(
+                        streaming_tokens(payload, chunk, level),
+                        expected,
+                        "payload {} bytes, level {level}, chunk {chunk}",
+                        payload.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_tokenizer_spans_window_boundary() {
+        // Longer than the 32 KiB window so trimming and the chain ring
+        // are exercised; the tail repeats an early segment at maximum
+        // distance.
+        let mut payload = lcg_bytes(11, 100_000);
+        let head_start = 1000;
+        let dist = 32_768;
+        let copy = payload[head_start..head_start + 2000].to_vec();
+        payload[head_start + dist..head_start + dist + 2000].copy_from_slice(&copy);
+        for level in [1u8, 6, 9] {
+            let expected = collect_tokens_with(&payload, &params_for_level(level));
+            for chunk in [13usize, 1024, 40_000] {
+                assert_eq!(
+                    streaming_tokens(&payload, chunk, level),
+                    expected,
+                    "level {level}, chunk {chunk}"
+                );
+            }
+        }
     }
 }
