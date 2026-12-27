@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Streaming gzip encoder, bounded-memory zstd decoder, tar entry offsets by @[object]
+
 ### Added
 
 - Streaming gzip encoder: `GzipStreamingEncoder` (chunk in, compressed bytes out) and `GzipWriter<W: std::io::Write>` emit a single member byte-identical to `compress` for any chunking, with an incremental CRC32 (`Crc32`) and ISIZE trailer; inputs under 32 bytes take the same stored-block fallback as `compress` ([#924](https://github.com/omnizip/omnizip-rs/issues/924)).
