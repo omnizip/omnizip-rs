@@ -90,6 +90,8 @@ pub enum BrotliMode {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BrotliOptions<'a> {
     /// Quality 0..=11. `None` uses level from `CompressionLevel` (default 11).
+    /// `Some(1)` is the two-pass fast tier; `BROTLI_TP_BAND=1` extends the
+    /// fast q1-class band to q2–q9 (q1-class speed at q1-class ratio).
     pub quality: Option<i32>,
     /// Window size as `log2(bytes)` (10..=24). `None` defaults to 22 (4 MB).
     pub window_size: Option<u8>,

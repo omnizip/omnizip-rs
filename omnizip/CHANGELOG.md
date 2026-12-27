@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `BrotliCodec::compress_with_options` honours `quality` (since 0.21.118): q2–q11 follow the quality tiers again (q0–q1 the fast tiers, q2–q9 the greedy tier, q10–q11 the contest), so q5 output and encode time changed vs 0.21.117, where every quality silently produced the q1-class two-pass stream. Measured on 2.24 MB of text: q5 is 26% smaller (38,477 vs 50,495 B) and encodes at 79 MB/s (reference brotli q5: 84 MB/s); q1 encodes at 389 MB/s. Callers that need the old fast q1-class stream at q2–q9 can set `BROTLI_TP_BAND=1` (or pass `quality: Some(1)`).
+
 ### Fixed
 
 - Strip the key prefix from pax extended-header values ([#914](https://github.com/omnizip/omnizip-rs/pull/914)) by @[object]
