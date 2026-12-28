@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Move the RustCrypto stack to the 0.11 line and thiserror to 2 by @[object]
+
 ### Changed
 
 - The RustCrypto stack moved to the 0.11 generation — `sha2` 0.11, `sha1` 0.11, `md-5` 0.11, `hmac` 0.13, `pbkdf2` 0.13, `digest` 0.11, `aes` 0.9, `ctr` 0.10 (`cipher` 0.5) — and `thiserror` to 2, so a consumer such as LimniFS resolves one RustCrypto stack instead of two ([#928](https://github.com/omnizip/omnizip-rs/issues/928)). The declared MSRV follows the 0.11 floor: `rust-version` is 1.85; 1.85 toolchains need `aes 0.9.2`, `sha2 0.11.0` and `ctutils 0.4.2` in their lock (newer patches declare 1.87+).
