@@ -98,9 +98,9 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &m
 #[must_use]
 #[cfg(feature = "crypto-aes")]
 pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
-    use hmac::Mac;
-    let mut mac = <hmac::Hmac<sha1::Sha1> as Mac>::new_from_slice(key).expect("any key length");
-    mac.update(data);
+    use digest::{KeyInit, Mac};
+    let mut mac = <hmac::Hmac<sha1::Sha1> as KeyInit>::new_from_slice(key).expect("any key length");
+    Mac::update(&mut mac, data);
     let out: [u8; 20] = mac.finalize().into_bytes().into();
     out
 }
@@ -109,9 +109,10 @@ pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
 #[must_use]
 #[cfg(feature = "crypto-aes")]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    use hmac::Mac;
-    let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("any key length");
-    mac.update(data);
+    use digest::{KeyInit, Mac};
+    let mut mac =
+        <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).expect("any key length");
+    Mac::update(&mut mac, data);
     mac.finalize().into_bytes().into()
 }
 
@@ -151,7 +152,7 @@ impl AesCtr {
     /// Build a 128-bit-key CTR stream.
     #[must_use]
     pub fn new_aes128(key: &[u8; 16], nonce: &[u8; 16]) -> Self {
-        use aes::cipher::{InnerIvInit, KeyInit};
+        use aes::cipher::{InnerIvInit, KeyInit as _};
         let enc = aes::Aes128::new(key.into());
         let core = ctr::CtrCore::<_, ctr::flavors::Ctr128BE>::inner_iv_init(enc, nonce.into());
         Self {
@@ -162,7 +163,7 @@ impl AesCtr {
     /// Build a 192-bit-key CTR stream.
     #[must_use]
     pub fn new_aes192(key: &[u8; 24], nonce: &[u8; 16]) -> Self {
-        use aes::cipher::{InnerIvInit, KeyInit};
+        use aes::cipher::{InnerIvInit, KeyInit as _};
         let enc = aes::Aes192::new(key.into());
         let core = ctr::CtrCore::<_, ctr::flavors::Ctr128BE>::inner_iv_init(enc, nonce.into());
         Self {
@@ -173,7 +174,7 @@ impl AesCtr {
     /// Build a 256-bit-key CTR stream.
     #[must_use]
     pub fn new_aes256(key: &[u8; 32], nonce: &[u8; 16]) -> Self {
-        use aes::cipher::{InnerIvInit, KeyInit};
+        use aes::cipher::{InnerIvInit, KeyInit as _};
         let enc = aes::Aes256::new(key.into());
         let core = ctr::CtrCore::<_, ctr::flavors::Ctr128BE>::inner_iv_init(enc, nonce.into());
         Self {
@@ -184,7 +185,7 @@ impl AesCtr {
     /// WinZip AES CTR stream (LE counter from 1) at 128/192/256 bits.
     #[must_use]
     pub fn new_winzip(key: &[u8], nonce: &[u8; 16]) -> Self {
-        use aes::cipher::{InnerIvInit, KeyInit};
+        use aes::cipher::{InnerIvInit, KeyInit as _};
         let mut n = [0u8; 16];
         n[0] = 1; // little-endian counter starting at 1
         let _ = nonce;
@@ -241,7 +242,7 @@ pub struct AesCbc256 {
 // block cipher to avoid pulling the `cbc` crate's encryptor traits.
 #[cfg(feature = "crypto-aes")]
 mod ecb_mode_encrypt_adapter {
-    use aes::cipher::BlockEncrypt;
+    use aes::cipher::{BlockCipherEncrypt, KeyInit};
 
     /// CBC encryption over 16-byte blocks, IV prepended by the caller.
     pub struct Aes256CbcEncrypt {
@@ -251,7 +252,6 @@ mod ecb_mode_encrypt_adapter {
 
     impl Aes256CbcEncrypt {
         pub fn new(key: &[u8; 32], iv: &[u8; 16]) -> Self {
-            use aes::cipher::KeyInit;
             Self {
                 cipher: aes::Aes256::new(key.into()),
                 prev: *iv,
@@ -298,7 +298,7 @@ pub struct AesCbc256Decrypt {
 impl AesCbc256Decrypt {
     #[must_use]
     pub fn new(key: &[u8; 32], iv: &[u8; 16]) -> Self {
-        use aes::cipher::KeyInit;
+        use aes::cipher::KeyInit as _;
         Self {
             cipher: aes::Aes256::new(key.into()),
             prev: *iv,
@@ -307,7 +307,7 @@ impl AesCbc256Decrypt {
 
     /// Decrypt whole blocks in place (len must be a multiple of 16).
     pub fn decrypt(&mut self, data: &mut [u8]) {
-        use aes::cipher::BlockDecrypt;
+        use aes::cipher::BlockCipherDecrypt;
         assert_eq!(data.len() % 16, 0, "CBC input must be block-aligned");
         for chunk in data.chunks_exact_mut(16) {
             let cipher_block: [u8; 16] = chunk.try_into().expect("16 bytes");
@@ -333,7 +333,7 @@ pub struct AesCbc128Decrypt {
 impl AesCbc128Decrypt {
     #[must_use]
     pub fn new(key: &[u8; 16], iv: &[u8; 16]) -> Self {
-        use aes::cipher::KeyInit;
+        use aes::cipher::KeyInit as _;
         Self {
             cipher: aes::Aes128::new(key.into()),
             prev: *iv,
@@ -342,7 +342,7 @@ impl AesCbc128Decrypt {
 
     /// Decrypt whole blocks in place (len must be a multiple of 16).
     pub fn decrypt(&mut self, data: &mut [u8]) {
-        use aes::cipher::BlockDecrypt;
+        use aes::cipher::BlockCipherDecrypt;
         assert_eq!(data.len() % 16, 0, "CBC input must be block-aligned");
         for chunk in data.chunks_exact_mut(16) {
             let cipher_block: [u8; 16] = chunk.try_into().expect("16 bytes");

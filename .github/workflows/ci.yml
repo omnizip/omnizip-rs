@@ -370,51 +370,56 @@ jobs:
         run: cross build --workspace --target ${{ matrix.target }} --tests --exclude fuzz-smoke
 
   # ============================================================================
-  # MSRV — the declared rust-version (workspace 1.75) must stay true.
+  # MSRV — the declared rust-version (workspace 1.85) must stay true.
   # Issue #638: the floor was violated by post-1.75 language features
   # (inline-const in statics, is_none_or) and only surfaced as a
   # downstream MSRV-CI failure. Issue #715: an x86_64-only leg is blind
   # to target-gated deps — aes 0.9's aarch64-gated cpubits
   # (edition2024) shipped silently and broke every 1.75 consumer on
-  # aarch64 hosts. The single omnizip crate is checked at the declared
+  # aarch64 hosts. Issue #928 moved the RustCrypto stack to the 0.11
+  # generation (digest 0.11 / cipher 0.5), whose crates declare 1.85, so
+  # the floor is 1.85; the newest aes (0.9.3+) and sha2 (0.11.1+) patches
+  # declare 1.88/1.89 and ctutils 0.4.3+ declares 1.87, so the lockfile
+  # must resolve through MSRV-aware fallback (aes 0.9.2 / sha2 0.11.0 /
+  # ctutils 0.4.2). The single omnizip crate is checked at the declared
   # floor on BOTH the host target and aarch64-unknown-linux-gnu
   # (cross-resolve catches cfg-gated edition2024 edges). The
   # bench/harness crates remain out of scope: their closures
   # (ureq→idna_adapter, clap_lex) carry edition2024.
   # ============================================================================
   msrv:
-    name: MSRV (1.75)
+    name: MSRV (1.85)
     runs-on: ubuntu-latest
     needs: [preflight]
     if: needs.preflight.outputs.should_run == 'true'
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust 1.75
-        uses: dtolnay/rust-toolchain@1.75.0
+      - name: Install Rust 1.85
+        uses: dtolnay/rust-toolchain@1.85.0
         with:
           targets: aarch64-unknown-linux-gnu
 
-      # Cargo 1.75's resolver predates MSRV-aware resolution: generating the
-      # lockfile with it picks latest transitive crates (edition 2024) that
-      # it cannot even parse. Resolve on stable with rust-version fallback,
-      # then check the floor with the 1.75 toolchain.
+      # Generating the lockfile with the 1.85 toolchain picks latest
+      # transitive crates whose declared rust-version is above the floor.
+      # Resolve on stable with rust-version fallback, then check the floor
+      # with the 1.85 toolchain.
       - name: Install stable toolchain (MSRV-aware lockfile)
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: msrv-1.75
+          key: msrv-1.85
 
       - name: Generate an MSRV-compatible lockfile
         run: cargo +stable generate-lockfile --config 'resolver.incompatible-rust-versions="fallback"'
 
       - name: Check the omnizip crate at the declared floor (host)
-        run: cargo +1.75.0 check --locked --lib --tests -p omnizip
+        run: cargo +1.85.0 check --locked --lib --tests -p omnizip
 
       - name: Check the omnizip crate cross-target aarch64 (cfg-gated dep edges)
-        run: cargo +1.75.0 check --locked --lib --tests --target aarch64-unknown-linux-gnu -p omnizip
+        run: cargo +1.85.0 check --locked --lib --tests --target aarch64-unknown-linux-gnu -p omnizip
 
   # ============================================================================
   # Semver Compatibility Check

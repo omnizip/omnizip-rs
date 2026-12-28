@@ -64,26 +64,27 @@ simd-delta = ["dep:wide", "ricepp"]
 simd-huffman = ["dep:wide", "zstd"]
 
 [dependencies]
-thiserror = "1"
+thiserror = "2"
 # Only nested-archive extraction (nested/walker.rs, gzip members) needs a
 # deflate implementation; an lzma-only build must not pull flate2 and its
 # rust_backend closure (miniz_oxide, adler2, crc32fast, simd-adler32).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 
 # RustCrypto primitives for container formats (WinZip AES, RPM digests,
-# PAR2). Same floors as the former omnizip-crypto crate. Optional and
+# PAR2), on the 0.11 generation (digest 0.11 / cipher 0.5) so a consumer
+# such as LimniFS resolves one RustCrypto stack, not two. Optional and
 # grouped by use: the `crypto` feature is the sha2 base the xz container
 # needs; `crypto-aes` adds AES-CTR/CBC + HMAC/PBKDF2 (zip, rar, sevenzip);
 # `crypto-md5` the MD5 digests (par2, rpm); `crypto-sha1` SHA-1 (xar, and
 # the rar3/zip writers).
-digest = { version = "0.10", optional = true }
-md5 = { package = "md-5", version = "0.10", optional = true }
-sha1 = { version = "0.10", optional = true }
-sha2 = { version = "0.10", optional = true }
-hmac = { version = "0.12", optional = true }
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
-aes = { version = "0.8", optional = true }
-ctr = { version = "0.9", optional = true }
+digest = { version = "0.11", optional = true }
+md5 = { package = "md-5", version = "0.11", optional = true }
+sha1 = { version = "0.11", optional = true }
+sha2 = { version = "0.11", optional = true }
+hmac = { version = "0.13", optional = true }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"], optional = true }
+aes = { version = "0.9", optional = true }
+ctr = { version = "0.10", optional = true }
 
 
 wide = { version = "1.5", optional = true }

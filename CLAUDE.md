@@ -38,7 +38,7 @@ cargo clippy --workspace --all-targets -- -A clippy::pedantic
 cargo fmt --all -- --check
 ```
 
-Toolchain: stable Rust ≥ 1.75 (per `Cargo.toml` `rust-version`); edition 2021;
+Toolchain: stable Rust ≥ 1.85 (per `Cargo.toml` `rust-version` — the RustCrypto 0.11 floor, #928); edition 2021;
 `resolver = "2"`.
 
 ## Workspace architecture

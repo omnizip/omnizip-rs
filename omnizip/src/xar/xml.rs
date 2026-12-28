@@ -2,7 +2,7 @@
 //!
 //! XAR TOCs are a small, fixed XML vocabulary, so the crate carries its
 //! own zero-dependency scanner instead of pulling in an XML crate. This
-//! keeps the crate's dependency closure at the declared Rust 1.75 MSRV.
+//! keeps the crate's dependency closure at the declared MSRV.
 
 use std::fmt;
 
