@@ -33,7 +33,11 @@ echo "==> adapting LimniFS to the single omnizip crate ($WORKSPACE/omnizip)"
 # LimniFS still names the old per-module crates (omnizip-lzma, ...) and
 # imports them as omnizip_lzma::. Point every manifest at the workspace's
 # single omnizip crate and rewrite those module imports in its sources;
-# the clone stays disposable, nothing is pushed back.
+# the clone stays disposable, nothing is pushed back. Downstream is
+# mid-migration, so a manifest may name both the per-module crates and
+# the consolidated `omnizip` crate (a multi-line entry): every omnizip
+# dependency entry is dropped and replaced by one path dependency, and
+# feature-array `dep:omnizip-*` entries are removed.
 python3 - "$CLONE" "$WORKSPACE" <<'PY'
 import os, re, sys
 
@@ -47,29 +51,86 @@ modules = {
 }
 path = os.path.join(workspace, "omnizip").replace('"', '\\"')
 pat = re.compile(r"\bomnizip_(" + "|".join(sorted(modules)) + r")::")
-dep = re.compile(r"^omnizip-[a-z0-9-]+\s*=")
+# A dependency entry for either the consolidated crate or any per-module
+# crate (inline tables can span lines, e.g. `features = [\n ... ]`).
+dep = re.compile(r"^omnizip(?:-[a-z0-9-]+)?\s*=")
+dep_ref_head = re.compile(r'"dep:omnizip-[a-z0-9-]+"\s*,\s*')
+dep_ref_tail = re.compile(r',\s*"dep:omnizip-[a-z0-9-]+"')
+dep_ref_only = re.compile(r'"dep:omnizip-[a-z0-9-]+"')
+dep_ref_slash = re.compile(r'"omnizip-[a-z0-9-]+/')
+
+
+def entry_end(lines, start):
+    """Return the index of the last line of the `key = value` entry."""
+    depth = 0
+    in_str = False
+    i = start
+    while i < len(lines):
+        line = lines[i]
+        j = 0
+        while j < len(line):
+            ch = line[j]
+            if in_str:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+            elif ch == "#":
+                break
+            j += 1
+        if depth <= 0 and not in_str:
+            return i
+        i += 1
+    return len(lines) - 1
+
+
+def drop_dep_refs(line):
+    """Feature arrays no longer name per-module optional deps."""
+    while True:
+        before = line
+        line = dep_ref_head.sub("", line)
+        line = dep_ref_tail.sub("", line)
+        line = dep_ref_only.sub("", line)
+        line = dep_ref_slash.sub('"omnizip/', line)
+        if line == before:
+            return line
+
 
 for root, dirs, files in os.walk(clone):
     dirs[:] = [d for d in dirs if d != ".git" and d != "target"]
     for name in files:
         p = os.path.join(root, name)
         if name == "Cargo.toml":
-            src = open(p).read()
-            out, added = [], False
-            for line in src.splitlines(True):
-                if dep.match(line):
+            with open(p) as f:
+                lines = f.read().splitlines(True)
+            out, added, i = [], False, 0
+            while i < len(lines):
+                if dep.match(lines[i]):
+                    last = entry_end(lines, i)
                     if not added:
                         out.append(f'omnizip = {{ path = "{path}" }}\n')
                         added = True
+                    i = last + 1
                     continue
-                out.append(line)
+                out.append(drop_dep_refs(lines[i]))
+                i += 1
             if added:
-                open(p, "w").write("".join(out))
+                with open(p, "w") as f:
+                    f.write("".join(out))
         elif name.endswith(".rs"):
-            src = open(p).read()
+            with open(p) as f:
+                src = f.read()
             dst = pat.sub(lambda m: "omnizip::" + m.group(1) + "::", src)
             if dst != src:
-                open(p, "w").write(dst)
+                with open(p, "w") as f:
+                    f.write(dst)
 PY
 
 echo "==> running the LimniFS suite (release, full workspace)"
