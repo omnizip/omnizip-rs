@@ -35,8 +35,13 @@ use crate::zstd::constants::{MAGIC_NUMBER, SKIPPABLE_MAGIC_BASE, SKIPPABLE_MAGIC
 use crate::zstd::frame::{BlockHeader, FrameHeader};
 use crate::zstd::huffman::HuffmanTable;
 use crate::zstd::literals::decode_literals_section;
-use crate::zstd::sequences::{decode_sequences_section, SeqTableState, SequenceExecutor};
+use crate::zstd::sequences::{
+    decode_sequences_section, SeqTableState, SequenceExecutor, COPY_SLACK,
+};
 use crate::zstd::ZstdError;
+
+/// Most output space reserved up front on a frame header's word.
+const MAX_RESERVE: usize = 64 * 1024 * 1024;
 
 /// Pure-Rust ZSTD decoder. Construct once, call [`Self::decode_stream`]
 /// per input. State is reset between calls.
@@ -131,7 +136,11 @@ impl ZstdDecoder {
             // Borrow `self` mutably for the duration of one frame, then
             // release before the next loop iteration rebinds `remaining`.
             let (frame_output, rest) = self.decode_frame_with_prefix(after_magic, prefix)?;
-            output.extend_from_slice(&frame_output);
+            if output.is_empty() {
+                output = frame_output;
+            } else {
+                output.extend_from_slice(&frame_output);
+            }
             remaining = rest;
         }
         Ok(output)
@@ -199,7 +208,14 @@ impl ZstdDecoder {
         // is stripped from the returned value and excluded from the
         // checksum.
         let prefix_len = prefix.len();
-        let mut output: Vec<u8> = prefix.to_vec();
+        // Reserve the declared size, but never more than the blocks that
+        // fit in the input can produce, nor more than MAX_RESERVE: the
+        // header is untrusted.
+        let declared = usize::try_from(header.content_size.unwrap_or(0)).unwrap_or(usize::MAX);
+        let reachable = (after_header.len() / 4 + 1).saturating_mul(self.block_max_size);
+        let mut output: Vec<u8> =
+            Vec::with_capacity(prefix_len + declared.min(reachable).min(MAX_RESERVE) + COPY_SLACK);
+        output.extend_from_slice(prefix);
         let mut remaining = after_header;
 
         loop {
@@ -240,7 +256,10 @@ impl ZstdDecoder {
         }
 
         // Strip the dictionary prefix from the returned output.
-        Ok((output[prefix_len..].to_vec(), remaining))
+        if prefix_len > 0 {
+            output.drain(..prefix_len);
+        }
+        Ok((output, remaining))
     }
 
     /// Decode one block from the head of `input`, appending its
@@ -322,7 +341,7 @@ impl ZstdDecoder {
             &mut self.previous_fse_tables,
             &mut self.executor,
         )?;
-        if std::env::var_os("ZSTD_SEC_DUMP").is_some() {
+        if crate::zstd::debug_flag!("ZSTD_SEC_DUMP") {
             eprintln!(
                 "SEC block={} lit_bytes={} lit_type={} lit_regen={} n_seq={} seq_start={:02X} modes={:08b}",
                 block.block_size,
@@ -345,7 +364,7 @@ impl ZstdDecoder {
             output,
             self.block_max_size,
         )?;
-        if std::env::var_os("ZSTD_SEC_DUMP").is_some() {
+        if crate::zstd::debug_flag!("ZSTD_SEC_DUMP") {
             eprintln!("SECOUT block={} out_end={}", block.block_size, output.len());
         }
 

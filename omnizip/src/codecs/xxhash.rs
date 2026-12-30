@@ -52,6 +52,13 @@ fn merge_round64(acc: u64, val: u64) -> u64 {
     acc.wrapping_mul(PRIME64_1).wrapping_add(PRIME64_4)
 }
 
+/// Little-endian word at `off`. On a `chunks_exact(32)` stripe the
+/// bounds check folds away.
+#[inline(always)]
+fn le64(stripe: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(stripe[off..off + 8].try_into().expect("8-byte slice"))
+}
+
 /// Compute XXH32 of `data` with the given seed.
 #[must_use]
 pub fn xxhash32_seeded(data: &[u8], seed: u32) -> u32 {
@@ -133,25 +140,11 @@ pub fn xxhash64_seeded(data: &[u8], seed: u64) -> u64 {
         let mut v3 = seed;
         let mut v4 = seed.wrapping_sub(PRIME64_1);
 
-        let mut i = 0;
-        while i + 32 <= len {
-            let r = |off: usize| {
-                u64::from_le_bytes([
-                    data[i + off],
-                    data[i + off + 1],
-                    data[i + off + 2],
-                    data[i + off + 3],
-                    data[i + off + 4],
-                    data[i + off + 5],
-                    data[i + off + 6],
-                    data[i + off + 7],
-                ])
-            };
-            v1 = round64(v1, r(0));
-            v2 = round64(v2, r(8));
-            v3 = round64(v3, r(16));
-            v4 = round64(v4, r(24));
-            i += 32;
+        for stripe in data.chunks_exact(32) {
+            v1 = round64(v1, le64(stripe, 0));
+            v2 = round64(v2, le64(stripe, 8));
+            v3 = round64(v3, le64(stripe, 16));
+            v4 = round64(v4, le64(stripe, 24));
         }
 
         hash = rotl64(v1, 1)
@@ -265,10 +258,14 @@ impl Xxh64 {
             self.buf_len = 0;
         }
         let mut stripes = data.chunks_exact(32);
+        let (mut v1, mut v2, mut v3, mut v4) = (self.v1, self.v2, self.v3, self.v4);
         for stripe in &mut stripes {
-            let bytes: [u8; 32] = stripe.try_into().expect("chunks_exact yields 32 bytes");
-            self.consume_stripe(&bytes);
+            v1 = round64(v1, le64(stripe, 0));
+            v2 = round64(v2, le64(stripe, 8));
+            v3 = round64(v3, le64(stripe, 16));
+            v4 = round64(v4, le64(stripe, 24));
         }
+        (self.v1, self.v2, self.v3, self.v4) = (v1, v2, v3, v4);
         let rest = stripes.remainder();
         self.buf[..rest.len()].copy_from_slice(rest);
         self.buf_len = rest.len();

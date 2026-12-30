@@ -135,7 +135,7 @@ pub fn decode_sequences_section(
     let ml_mode = (modes >> 2) & 0x03;
     let mut cursor = &after_count[1..];
 
-    // 3. Per-mode table.
+    // 3. Per-mode table, built in place so Repeat_Mode costs nothing.
     let ll_tbl = get_table(
         ll_mode,
         &LL_PREDEF,
@@ -170,11 +170,11 @@ pub fn decode_sequences_section(
     // 5. Init FSE states in C source order: LL, OF, ML
     //    (zstd_decompress_block.c:1527-1529). Each init reads bits
     //    and reloads the container, matching ZSTD_initFseState.
-    let mut ll_state = init_state(&ll_tbl, &mut bs);
+    let mut ll_state = bs.read_bits(u32::from(ll_tbl.log));
     bs.reload();
-    let mut of_state = init_state(&of_tbl, &mut bs);
+    let mut of_state = bs.read_bits(u32::from(of_tbl.log));
     bs.reload();
-    let mut ml_state = init_state(&ml_tbl, &mut bs);
+    let mut ml_state = bs.read_bits(u32::from(ml_tbl.log));
     bs.reload();
 
     // 6. Decode sequences following ZSTD_decodeSequence exactly.
@@ -183,9 +183,9 @@ pub fn decode_sequences_section(
         let is_last = seq_idx == num_sequences - 1;
 
         // (a) Symbol lookups — no bits consumed.
-        let ll_e = lookup(&ll_tbl, ll_state);
-        let of_e = lookup(&of_tbl, of_state);
-        let ml_e = lookup(&ml_tbl, ml_state);
+        let ll_e = ll_tbl.entries[ll_state as usize & SEQ_TABLE_MASK];
+        let of_e = of_tbl.entries[of_state as usize & SEQ_TABLE_MASK];
+        let ml_e = ml_tbl.entries[ml_state as usize & SEQ_TABLE_MASK];
 
         // (b) Resolve the offset using the C reference's ofBits/ll0 logic.
         //     This may read 0, 1, or `nb_add_bits` extra bits from the
@@ -226,7 +226,7 @@ pub fn decode_sequences_section(
         });
     }
 
-    if std::env::var("ZSTD_SEQ_STATS").is_ok() {
+    if crate::zstd::debug_flag!("ZSTD_SEQ_STATS") {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
         static LITS: AtomicU64 = AtomicU64::new(0);
@@ -269,15 +269,25 @@ pub fn decode_sequences_section(
     })
 }
 
-/// Table type for sequence decoding — either a reference to a
-/// predefined table, an RLE single-entry table, or a dynamically
-/// built FSE table.
+/// Slots in a sequence decode table: the largest accuracy log is 9, so
+/// every table fits and a masked state needs no bounds check.
+const SEQ_TABLE_SIZE: usize = 1 << crate::zstd::constants::FSE_MAX_ACCURACY_LOG;
+const SEQ_TABLE_MASK: usize = SEQ_TABLE_SIZE - 1;
+
+/// Sequence decode table. Predefined and custom FSE tables fill the
+/// first `1 << log` slots; an RLE table is one entry with `log == 0`.
 #[derive(Clone, Debug)]
-enum SeqTable {
-    Predefined(&'static [PredefEntry], u8),
-    Owned(Vec<PredefEntry>, u8),
-    Rle(PredefEntry),
+struct SeqTable {
+    entries: [PredefEntry; SEQ_TABLE_SIZE],
+    log: u8,
 }
+
+const EMPTY_ENTRY: PredefEntry = PredefEntry {
+    next_state: 0,
+    nb_add_bits: 0,
+    nb_bits: 0,
+    base_val: 0,
+};
 
 /// Per-frame sequence-table state for `Repeat_Mode` (RFC 8878
 /// §3.1.1.3.2): the last table each symbol type used in a compressed
@@ -286,24 +296,39 @@ enum SeqTable {
 /// no dictionary support, so a first-block `Repeat_Mode` is corrupt.
 #[derive(Debug, Clone, Default)]
 pub struct SeqTableState {
-    ll: Option<SeqTable>,
-    of: Option<SeqTable>,
-    ml: Option<SeqTable>,
+    ll: Option<Box<SeqTable>>,
+    of: Option<Box<SeqTable>>,
+    ml: Option<Box<SeqTable>>,
 }
 
 /// Build a table for the given mode, recording it in `previous` for
 /// a later `MODE_REPEAT`.
-fn get_table(
+#[allow(clippy::too_many_arguments)]
+fn get_table<'t>(
     mode: u8,
-    predef: &'static [PredefEntry],
+    predef: &[PredefEntry],
     accuracy_log: u8,
     cursor: &mut &[u8],
     base_table: &[u32],
     bits_table: &[u8],
-    previous: &mut Option<SeqTable>,
-) -> Result<SeqTable, ZstdError> {
-    let table = match mode {
-        MODE_PREDEFINED => SeqTable::Predefined(predef, accuracy_log),
+    previous: &'t mut Option<Box<SeqTable>>,
+) -> Result<&'t SeqTable, ZstdError> {
+    if mode == MODE_REPEAT {
+        return previous.as_deref().ok_or_else(|| ZstdError::Corrupt {
+            reason: "repeat mode without a previous sequence table".into(),
+        });
+    }
+    let table = previous.get_or_insert_with(|| {
+        Box::new(SeqTable {
+            entries: [EMPTY_ENTRY; SEQ_TABLE_SIZE],
+            log: 0,
+        })
+    });
+    match mode {
+        MODE_PREDEFINED => {
+            table.entries[..predef.len()].copy_from_slice(predef);
+            table.log = accuracy_log;
+        }
         MODE_RLE => {
             if cursor.is_empty() {
                 return Err(ZstdError::Corrupt {
@@ -320,17 +345,18 @@ fn get_table(
                     reason: format!("RLE mode: symbol {symbol} out of range"),
                 });
             }
-            SeqTable::Rle(PredefEntry {
+            table.entries[0] = PredefEntry {
                 next_state: 0,
                 nb_add_bits: bits_table[symbol as usize],
                 nb_bits: 0,
                 base_val: base_table[symbol as usize],
-            })
+            };
+            table.log = 0;
         }
         MODE_FSE => {
             // Read the custom FSE table from the bitstream.
             let (dtable, consumed) = crate::zstd::fse::read_fse_table(cursor)?;
-            if std::env::var_os("ZSTD_FSE_DUMP").is_some() {
+            if crate::zstd::debug_flag!("ZSTD_FSE_DUMP") {
                 let mut sym_cells = vec![0u32; 256];
                 for i in 0..dtable.size() {
                     sym_cells[usize::from(dtable.state(i).symbol)] += 1;
@@ -350,8 +376,7 @@ fn get_table(
             // sequence symbol entries. For each state, the FSE
             // `symbol` maps to a code whose base/bits come from
             // the code tables.
-            let mut entries = Vec::with_capacity(dtable.size());
-            for i in 0..dtable.size() {
+            for (i, slot) in table.entries.iter_mut().enumerate().take(dtable.size()) {
                 let fs = dtable.state(i);
                 let sym = usize::from(fs.symbol);
                 let base_val = if sym < base_table.len() {
@@ -364,56 +389,22 @@ fn get_table(
                 } else {
                     0
                 };
-                entries.push(PredefEntry {
+                *slot = PredefEntry {
                     next_state: fs.baseline as u16,
                     nb_add_bits,
                     nb_bits: fs.num_bits,
                     base_val,
-                });
+                };
             }
-            SeqTable::Owned(entries, dtable.accuracy_log())
-        }
-        MODE_REPEAT => {
-            return match previous.clone() {
-                Some(table) => Ok(table),
-                None => Err(ZstdError::Corrupt {
-                    reason: "repeat mode without a previous sequence table".into(),
-                }),
-            };
+            table.log = dtable.accuracy_log();
         }
         _ => {
             return Err(ZstdError::Corrupt {
                 reason: format!("invalid sequence table mode: {mode}"),
             });
         }
-    };
-    *previous = Some(table.clone());
-    Ok(table)
-}
-
-/// Read `accuracy_log` bits to initialise the FSE state.
-fn init_state(tbl: &SeqTable, bs: &mut BitStream<'_>) -> u32 {
-    let log = match tbl {
-        SeqTable::Predefined(_, log) => *log,
-        SeqTable::Owned(_, log) => *log,
-        SeqTable::Rle(_) => 0,
-    };
-    bs.read_bits(u32::from(log))
-}
-
-/// Look up a table entry at the given state.
-fn lookup(tbl: &SeqTable, state: u32) -> PredefEntry {
-    match tbl {
-        SeqTable::Predefined(entries, _) => {
-            let idx = (state as usize).min(entries.len() - 1);
-            entries[idx]
-        }
-        SeqTable::Owned(entries, _) => {
-            let idx = (state as usize).min(entries.len() - 1);
-            entries[idx]
-        }
-        SeqTable::Rle(entry) => *entry,
     }
+    Ok(table)
 }
 
 /// Decode the sequence count (1-3 bytes per RFC §3.1.1.3.2.1).
@@ -491,6 +482,7 @@ impl SequenceExecutor {
     ///   sequence emits no literals before the match).
     /// - `bs`: the FSE bitstream, used when `of_bits > 0`.
     #[allow(clippy::similar_names)]
+    #[inline(always)]
     pub fn resolve_offset(
         &mut self,
         of_base: u32,
@@ -568,95 +560,163 @@ impl SequenceExecutor {
         output: &mut Vec<u8>,
         max_new_bytes: usize,
     ) -> Result<usize, ZstdError> {
+        // The block's size is known before any copy: every literal once,
+        // plus every match. Work in a slice of exactly that size plus
+        // slack for fixed-size copies.
         let start_len = output.len();
-        let mut lit_pos = 0usize;
+        let match_bytes: u64 = sequences.iter().map(|s| u64::from(s.match_length)).sum();
+        let new_bytes = usize::try_from(match_bytes)
+            .ok()
+            .and_then(|m| m.checked_add(literals.len()))
+            .filter(|&n| n <= max_new_bytes);
+        if let Some(new_bytes) = new_bytes {
+            let end = start_len + new_bytes;
+            output.resize(end + COPY_SLACK, 0);
+            if copy_sequences(literals, sequences, output, start_len).is_some() {
+                output.truncate(end);
+                return Ok(new_bytes);
+            }
+            output.truncate(start_len);
+        }
+        append_sequences(literals, sequences, output, max_new_bytes)
+    }
+}
 
-        let dump = std::env::var_os("ZSTD_SEQ_DUMP").is_some();
-        for seq in sequences {
-            if dump {
-                eprintln!(
-                    "S {} {} {} {}",
-                    output.len(),
-                    seq.literal_length,
-                    seq.match_length,
-                    seq.offset
-                );
-            }
-            // 1. Copy literal_length bytes from literals into output.
-            let ll = seq.literal_length as usize;
-            if ll > 0 {
-                let take = ll.min(literals.len().saturating_sub(lit_pos));
-                output.extend_from_slice(&literals[lit_pos..lit_pos + take]);
-                lit_pos += take;
-            }
+/// The plain form of [`SequenceExecutor::execute_limited`], for a block
+/// that is corrupt or too long: it finds the error, and leaves in
+/// `output` what came before it.
+#[cold]
+fn append_sequences(
+    mut literals: &[u8],
+    sequences: &[Sequence],
+    output: &mut Vec<u8>,
+    max_new_bytes: usize,
+) -> Result<usize, ZstdError> {
+    let start_len = output.len();
+    let too_long = || ZstdError::Corrupt {
+        reason: format!("block output exceeds Block_Maximum_Size ({max_new_bytes})"),
+    };
+    for seq in sequences {
+        let (run, rest) = literals.split_at(literals.len().min(seq.literal_length as usize));
+        output.extend_from_slice(run);
+        literals = rest;
+        let room = max_new_bytes
+            .checked_sub(output.len() - start_len)
+            .ok_or_else(too_long)?;
 
-            if output.len() - start_len > max_new_bytes {
-                return Err(ZstdError::Corrupt {
-                    reason: format!("block output exceeds Block_Maximum_Size ({max_new_bytes})"),
-                });
-            }
-
-            // 2. Validate the resolved offset against the current output.
-            let distance = seq.offset;
-            if distance == 0 || distance == u32::MAX {
-                return Err(ZstdError::Corrupt {
-                    reason: format!("invalid match distance {distance}"),
-                });
-            }
-            let distance_us = usize::try_from(distance).map_err(|_| ZstdError::Corrupt {
-                reason: format!("match distance {distance} exceeds usize"),
-            })?;
-            if distance_us > output.len() {
-                return Err(ZstdError::Corrupt {
+        let distance = seq.offset;
+        if distance == 0 || distance == u32::MAX {
+            return Err(ZstdError::Corrupt {
+                reason: format!("invalid match distance {distance}"),
+            });
+        }
+        let from =
+            output
+                .len()
+                .checked_sub(distance as usize)
+                .ok_or_else(|| ZstdError::Corrupt {
                     reason: format!(
                         "match distance {distance} exceeds output length {}",
                         output.len()
                     ),
-                });
-            }
-
-            // 3. Copy match_length bytes from `distance` back. May
-            //    overlap (RLE-style).
-            let ml = seq.match_length as usize;
-            if ml > max_new_bytes.saturating_sub(output.len() - start_len) {
-                return Err(ZstdError::Corrupt {
-                    reason: format!("block output exceeds Block_Maximum_Size ({max_new_bytes})"),
-                });
-            }
-            let src_start = output.len() - distance_us;
-            output.reserve(ml);
-            if distance_us >= ml {
-                // Non-overlapping: one bulk copy.
-                output.extend_from_within(src_start..src_start + ml);
-            } else {
-                // Overlapping (RLE-style): copy the `distance`-byte
-                // period once, then double the produced run by copying
-                // it onto itself until `ml` bytes are filled. Every
-                // copy source lies entirely before the destination, so
-                // each step is a plain forward memcpy.
-                let dst_start = output.len();
-                output.extend_from_within(src_start..dst_start);
-                let mut produced = distance_us;
-                while produced < ml {
-                    let take = produced.min(ml - produced);
-                    output.extend_from_within(dst_start..dst_start + take);
-                    produced += take;
-                }
-            }
+                })?;
+        if seq.match_length as usize > room {
+            return Err(too_long());
         }
-
-        // 4. Append remaining literals (the last sequence has no match).
-        if lit_pos < literals.len() {
-            output.extend_from_slice(&literals[lit_pos..]);
+        for i in from..from + seq.match_length as usize {
+            output.push(output[i]);
         }
-        if output.len() - start_len > max_new_bytes {
-            return Err(ZstdError::Corrupt {
-                reason: format!("block output exceeds Block_Maximum_Size ({max_new_bytes})"),
-            });
-        }
-
-        Ok(output.len() - start_len)
     }
+    output.extend_from_slice(literals);
+    let new_bytes = output.len() - start_len;
+    if new_bytes > max_new_bytes {
+        return Err(too_long());
+    }
+    Ok(new_bytes)
+}
+
+/// Bytes past a block's end that the fixed-size copies may touch; they
+/// are cut off again when the block is done.
+pub(crate) const COPY_SLACK: usize = 32;
+
+/// Copy 16 bytes within `buf`.
+#[inline(always)]
+fn copy16(buf: &mut [u8], from: usize, to: usize) {
+    let chunk: [u8; 16] = buf[from..from + 16].try_into().expect("16-byte slice");
+    buf[to..to + 16].copy_from_slice(&chunk);
+}
+
+/// The copy loop of [`SequenceExecutor::execute_limited`]. `buf` ends
+/// [`COPY_SLACK`] bytes after the block's last byte, so a 16-byte copy
+/// that starts inside the block stays in bounds. `None` on a match that
+/// starts before the output.
+fn copy_sequences(
+    literals: &[u8],
+    sequences: &[Sequence],
+    buf: &mut [u8],
+    start: usize,
+) -> Option<()> {
+    let dump = crate::zstd::debug_flag!("ZSTD_SEQ_DUMP");
+    let mut at = start;
+    let mut lit_pos = 0usize;
+    for seq in sequences {
+        if dump {
+            eprintln!(
+                "S {at} {} {} {}",
+                seq.literal_length, seq.match_length, seq.offset
+            );
+        }
+        // 1. Literals. Short runs are one fixed 16-byte copy.
+        let ll = seq.literal_length as usize;
+        if ll <= 16 && lit_pos + 16 <= literals.len() {
+            buf[at..at + 16].copy_from_slice(&literals[lit_pos..lit_pos + 16]);
+            at += ll;
+            lit_pos += ll;
+        } else {
+            let take = ll.min(literals.len() - lit_pos);
+            buf[at..at + take].copy_from_slice(&literals[lit_pos..lit_pos + take]);
+            at += take;
+            lit_pos += take;
+        }
+
+        // 2. Validate the resolved offset against the output so far.
+        let distance = seq.offset as usize;
+        if distance == 0 || distance > at {
+            return None;
+        }
+
+        // 3. Match. A source at least 16 bytes back never overlaps its
+        //    own 16-byte copy.
+        let ml = seq.match_length as usize;
+        let from = at - distance;
+        if distance >= 16 && ml <= 64 {
+            copy16(buf, from, at);
+            let mut done = 16;
+            while done < ml {
+                // `done < ml` keeps the start inside the block.
+                copy16(buf, from + done, at + done);
+                done += 16;
+            }
+        } else if distance >= ml {
+            buf.copy_within(from..from + ml, at);
+        } else {
+            // Overlapping: copy the period once, then double the run.
+            // Every source lies entirely before its destination.
+            let mut done = distance;
+            buf.copy_within(from..at, at);
+            while done < ml {
+                let take = done.min(ml - done);
+                buf.copy_within(at..at + take, at + done);
+                done += take;
+            }
+        }
+        at += ml;
+    }
+
+    // 4. Remaining literals (the last sequence has no match).
+    let rest = &literals[lit_pos..];
+    buf[at..at + rest.len()].copy_from_slice(rest);
+    Some(())
 }
 
 #[cfg(test)]
