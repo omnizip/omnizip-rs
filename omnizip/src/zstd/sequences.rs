@@ -177,11 +177,10 @@ pub fn decode_sequences_section(
     let mut ml_state = bs.read_bits(u32::from(ml_tbl.log));
     bs.reload();
 
-    // 6. Decode sequences following ZSTD_decodeSequence exactly.
-    let mut sequences = Vec::with_capacity(num_sequences as usize);
-    for seq_idx in 0..num_sequences {
-        let is_last = seq_idx == num_sequences - 1;
-
+    // 6. Decode sequences following ZSTD_decodeSequence exactly. The
+    //    repeat offsets live in a local copy so they stay in registers.
+    let mut local = executor.clone();
+    let mut step = |is_last: bool| {
         // (a) Symbol lookups — no bits consumed.
         let ll_e = ll_tbl.entries[ll_state as usize & SEQ_TABLE_MASK];
         let of_e = of_tbl.entries[of_state as usize & SEQ_TABLE_MASK];
@@ -191,7 +190,7 @@ pub fn decode_sequences_section(
         //     This may read 0, 1, or `nb_add_bits` extra bits from the
         //     bitstream and updates the executor's repeat-offset slots.
         let ll0 = ll_e.base_val == 0;
-        let offset = executor.resolve_offset(of_e.base_val, of_e.nb_add_bits, ll0, &mut bs);
+        let offset = local.resolve_offset(of_e.base_val, of_e.nb_add_bits, ll0, &mut bs);
 
         // (c) Read ML extra bits, then LL extra bits (C: mlBits before llBits).
         let match_length = ml_e.base_val + bs.read_bits(u32::from(ml_e.nb_add_bits));
@@ -219,12 +218,16 @@ pub fn decode_sequences_section(
             bs.reload();
         }
 
-        sequences.push(Sequence {
+        Sequence {
             literal_length,
             match_length,
             offset,
-        });
-    }
+        }
+    };
+    let mut sequences = Vec::with_capacity(num_sequences as usize);
+    sequences.extend((1..num_sequences).map(|_| step(false)));
+    sequences.push(step(true));
+    *executor = local;
 
     if crate::zstd::debug_flag!("ZSTD_SEQ_STATS") {
         use std::sync::atomic::{AtomicU64, Ordering};
