@@ -91,12 +91,8 @@ impl Codec for Lz4HcCodec {
     fn name(&self) -> &'static str {
         "lz4-hc"
     }
-    fn compress(
-        &self,
-        plaintext: &[u8],
-        _level: CompressionLevel,
-    ) -> Result<Vec<u8>, OmnizipError> {
-        let compressed = hc::compress(plaintext);
+    fn compress(&self, plaintext: &[u8], level: CompressionLevel) -> Result<Vec<u8>, OmnizipError> {
+        let compressed = hc::compress_with_level(plaintext, level.as_u8());
         let mut out = Vec::with_capacity(4 + compressed.len());
         out.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
         out.extend_from_slice(&compressed);

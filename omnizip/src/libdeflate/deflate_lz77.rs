@@ -1027,6 +1027,457 @@ static DIST_TABLE: [(u32, u32); 30] = [
     (24577, 13),
 ];
 
+/// Search-tier parameters for the libdeflate lazy / lazy2 parsers:
+/// libdeflate's level table for levels 5–9. Higher levels clamp to the
+/// level-9 tier (the near-optimal parser libdeflate uses for levels
+/// 10–12 is not ported).
+#[derive(Clone, Copy, Debug)]
+pub struct DeflateParams {
+    /// Maximum hash-chain nodes examined per position.
+    pub max_search_depth: usize,
+    /// Stop the chain walk once a match of this length is found.
+    pub nice_match_length: usize,
+    /// Look two positions ahead instead of one (`lazy2`).
+    pub lazy2: bool,
+}
+
+/// Parameters for the libdeflate lazy / lazy2 parse at a zlib level.
+#[must_use]
+pub const fn libdeflate_params_for_level(level: u8) -> DeflateParams {
+    match level {
+        0..=5 => DeflateParams {
+            max_search_depth: 16,
+            nice_match_length: 30,
+            lazy2: false,
+        },
+        6 => DeflateParams {
+            max_search_depth: 35,
+            nice_match_length: 65,
+            lazy2: false,
+        },
+        7 => DeflateParams {
+            max_search_depth: 100,
+            nice_match_length: 130,
+            lazy2: false,
+        },
+        8 => DeflateParams {
+            max_search_depth: 300,
+            nice_match_length: MAX_MATCH,
+            lazy2: true,
+        },
+        _ => DeflateParams {
+            max_search_depth: 600,
+            nice_match_length: MAX_MATCH,
+            lazy2: true,
+        },
+    }
+}
+
+/// Run the libdeflate lazy / lazy2 LZ77 parser (levels 5–9 of its level
+/// table) and return the token stream.
+///
+/// The match finder is a port of libdeflate's `hc_matchfinder`: a
+/// single-entry hash table for length-3 matches plus hash chains over
+/// 4-byte sequences, so every chain node is a real 4-byte candidate.
+/// The parser defers a match when a sufficiently better one starts at
+/// the next position (lazy) or two positions ahead (lazy2), scoring the
+/// trade-off by length gain against offset magnitude exactly as
+/// libdeflate does.
+#[must_use]
+pub fn collect_tokens_libdeflate(input: &[u8], params: &DeflateParams) -> Vec<Lz77Token> {
+    let n = input.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut mf = HcMatchFinder::new(n);
+    let mut out = Vec::with_capacity(n / 2);
+    let min_len = calculate_min_match_len(input, params.max_search_depth);
+    let mut in_next = 0usize;
+
+    while in_next < n {
+        let max_len = MAX_MATCH.min(n - in_next);
+        let nice_len = params.nice_match_length.min(max_len);
+        let (mut cur_len, mut cur_off) = mf.longest_match(
+            input,
+            in_next,
+            min_len - 1,
+            max_len,
+            nice_len,
+            params.max_search_depth,
+        );
+        if cur_len < min_len || (cur_len == MIN_MATCH && cur_off > 8192) {
+            // No match found.  Choose a literal.
+            out.push(Lz77Token::Literal(input[in_next]));
+            in_next += 1;
+            continue;
+        }
+        in_next += 1;
+
+        // We have a match starting at `in_next - 1`.
+        loop {
+            let match_start = in_next - 1;
+            let max_len = MAX_MATCH.min(n - match_start);
+            let nice_len = params.nice_match_length.min(max_len);
+            if cur_len >= nice_len {
+                // Very long match: choose it immediately.
+                out.push(match_token(cur_len, cur_off));
+                mf.skip_bytes(input, in_next, cur_len - 1);
+                in_next += cur_len - 1;
+                break;
+            }
+
+            // Try to find a better match at the next position, with
+            // half the search depth.
+            let next_max = MAX_MATCH.min(n - in_next);
+            let next_nice = params.nice_match_length.min(next_max);
+            let (next_len, next_off) = mf.longest_match(
+                input,
+                in_next,
+                cur_len - 1,
+                next_max,
+                next_nice,
+                params.max_search_depth / 2,
+            );
+            in_next += 1;
+            if next_len >= cur_len
+                && 4 * (next_len - cur_len) as i64 + i64::from(bsr32(cur_off))
+                    - i64::from(bsr32(next_off))
+                    > 2
+            {
+                // Much better match at the next position: output a
+                // literal, then the next match becomes the current one.
+                out.push(Lz77Token::Literal(input[in_next - 2]));
+                cur_len = next_len;
+                cur_off = next_off;
+                continue;
+            }
+
+            if params.lazy2 {
+                // Look ahead another position, with a quarter of the
+                // search depth.
+                let next2_max = MAX_MATCH.min(n - in_next);
+                let next2_nice = params.nice_match_length.min(next2_max);
+                let (next2_len, next2_off) = mf.longest_match(
+                    input,
+                    in_next,
+                    cur_len - 1,
+                    next2_max,
+                    next2_nice,
+                    params.max_search_depth / 4,
+                );
+                in_next += 1;
+                if next2_len >= cur_len
+                    && 4 * (next2_len - cur_len) as i64 + i64::from(bsr32(cur_off))
+                        - i64::from(bsr32(next2_off))
+                        > 6
+                {
+                    // Much better match two positions ahead: two literals.
+                    out.push(Lz77Token::Literal(input[in_next - 3]));
+                    out.push(Lz77Token::Literal(input[in_next - 2]));
+                    cur_len = next2_len;
+                    cur_off = next2_off;
+                    continue;
+                }
+                // No better match at either of the next two positions.
+                out.push(match_token(cur_len, cur_off));
+                if cur_len > 3 {
+                    mf.skip_bytes(input, in_next, cur_len - 3);
+                    in_next += cur_len - 3;
+                }
+                break;
+            }
+
+            // No better match at the next position.
+            out.push(match_token(cur_len, cur_off));
+            mf.skip_bytes(input, in_next, cur_len - 2);
+            in_next += cur_len - 2;
+            break;
+        }
+    }
+    out
+}
+
+fn match_token(len: usize, off: usize) -> Lz77Token {
+    Lz77Token::Match {
+        length: len as u16,
+        distance: off as u16,
+    }
+}
+
+/// libdeflate's `choose_min_match_len`: make the minimum match length
+/// depend on how many distinct literals the data uses (cheap literals
+/// make short matches worthless), and on the search depth.
+fn choose_min_match_len(num_used_literals: usize, max_search_depth: usize) -> usize {
+    const MIN_LENS: [u8; 80] = [
+        9, 9, 9, 9, 9, 9, 8, 8, 7, 7, 6, 6, 6, 6, 6, 6, //
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, //
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, //
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, //
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, //
+    ];
+    let mut min_len = if num_used_literals >= MIN_LENS.len() {
+        3
+    } else {
+        usize::from(MIN_LENS[num_used_literals])
+    };
+    // With a low max_search_depth it may be too hard to find long matches.
+    if max_search_depth < 16 {
+        if max_search_depth < 5 {
+            min_len = min_len.min(4);
+        } else if max_search_depth < 10 {
+            min_len = min_len.min(5);
+        } else {
+            min_len = min_len.min(7);
+        }
+    }
+    min_len
+}
+
+/// libdeflate's `calculate_min_match_len`: scan the first 4 KiB (or the
+/// whole input if shorter) for distinct literals.
+fn calculate_min_match_len(input: &[u8], max_search_depth: usize) -> usize {
+    if input.len() < 512 {
+        return MIN_MATCH;
+    }
+    let scan = &input[..input.len().min(4096)];
+    let mut used = [false; 256];
+    let mut num_used = 0usize;
+    for &b in scan {
+        let slot = usize::from(b);
+        if !used[slot] {
+            used[slot] = true;
+            num_used += 1;
+        }
+    }
+    choose_min_match_len(num_used, max_search_depth)
+}
+
+/// Index of the highest set bit (`bsr32`).
+fn bsr32(v: usize) -> u32 {
+    if v == 0 {
+        0
+    } else {
+        usize::BITS - 1 - v.leading_zeros()
+    }
+}
+
+/// libdeflate's hash: the top `num_bits` bits of a multiplicative hash.
+#[inline]
+fn lz_hash(seq: u32, num_bits: u32) -> usize {
+    (seq.wrapping_mul(0x1E35_A7BD) >> (32 - num_bits)) as usize
+}
+
+#[inline]
+fn read_u32_at(input: &[u8], pos: usize) -> u32 {
+    u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]])
+}
+
+/// libdeflate's `lz_extend`: length of the common prefix of
+/// `input[a..a + max_len]` and `input[b..]`, starting from `start_len`.
+#[inline]
+fn lz_extend(input: &[u8], a: usize, b: usize, start_len: usize, max_len: usize) -> usize {
+    let mut len = start_len;
+    while len + 8 <= max_len {
+        let wa = u64::from_le_bytes(input[a + len..a + len + 8].try_into().expect("8 bytes"));
+        let wb = u64::from_le_bytes(input[b + len..b + len + 8].try_into().expect("8 bytes"));
+        let diff = wa ^ wb;
+        if diff != 0 {
+            return len + ((diff.trailing_zeros() as usize) >> 3);
+        }
+        len += 8;
+    }
+    while len + 4 <= max_len {
+        let wa = u32::from_le_bytes(input[a + len..a + len + 4].try_into().expect("4 bytes"));
+        let wb = u32::from_le_bytes(input[b + len..b + len + 4].try_into().expect("4 bytes"));
+        let diff = wa ^ wb;
+        if diff != 0 {
+            return len + ((diff.trailing_zeros() as usize) >> 3);
+        }
+        len += 4;
+    }
+    while len < max_len && input[a + len] == input[b + len] {
+        len += 1;
+    }
+    len
+}
+
+const HC_HASH3_ORDER: u32 = 15;
+const HC_HASH4_ORDER: u32 = 16;
+/// Positions further back than this are unreachable.
+const HC_WINDOW: usize = 32_768;
+const HC_NO_POS: u32 = u32::MAX;
+
+/// Port of libdeflate's `hc_matchfinder`: a single-entry hash table for
+/// length-3 matches plus hash chains over 4-byte sequences.
+struct HcMatchFinder {
+    hash3_tab: Vec<u32>,
+    hash4_tab: Vec<u32>,
+    /// `next_tab[pos]` = previous position with the same 4-byte hash.
+    next_tab: Vec<u32>,
+}
+
+impl HcMatchFinder {
+    fn new(input_len: usize) -> Self {
+        Self {
+            hash3_tab: vec![HC_NO_POS; 1 << HC_HASH3_ORDER],
+            hash4_tab: vec![HC_NO_POS; 1 << HC_HASH4_ORDER],
+            next_tab: vec![HC_NO_POS; input_len],
+        }
+    }
+
+    /// Insert `pos` into both tables.
+    fn insert(&mut self, input: &[u8], pos: usize) {
+        let seq = read_u32_at(input, pos);
+        self.hash3_tab[lz_hash(seq & 0x00FF_FFFF, HC_HASH3_ORDER)] = pos as u32;
+        let h4 = lz_hash(seq, HC_HASH4_ORDER);
+        self.next_tab[pos] = self.hash4_tab[h4];
+        self.hash4_tab[h4] = pos as u32;
+    }
+
+    /// libdeflate's `hc_matchfinder_skip_bytes`: advance the matchfinder
+    /// over `count` positions without searching. Near the end of the
+    /// input (fewer than `count + 5` bytes left) nothing is inserted,
+    /// matching the reference.
+    fn skip_bytes(&mut self, input: &[u8], pos: usize, count: usize) {
+        if pos >= input.len() || count + 5 > input.len() - pos {
+            return;
+        }
+        for p in pos..pos + count {
+            self.insert(input, p);
+        }
+    }
+
+    /// libdeflate's `hc_matchfinder_longest_match`: find the longest
+    /// match at `pos` longer than `best_len`, walking at most
+    /// `max_search_depth` chain nodes. Returns `(length, offset)`; the
+    /// length equals `best_len` when nothing longer was found.
+    fn longest_match(
+        &mut self,
+        input: &[u8],
+        pos: usize,
+        best_len: usize,
+        max_len: usize,
+        nice_len: usize,
+        max_search_depth: usize,
+    ) -> (usize, usize) {
+        if max_len < 5 {
+            return (best_len, 0);
+        }
+        let seq4 = read_u32_at(input, pos);
+        let node3 = self.hash3_tab[lz_hash(seq4 & 0x00FF_FFFF, HC_HASH3_ORDER)];
+        let h4 = lz_hash(seq4, HC_HASH4_ORDER);
+        let mut node4 = self.hash4_tab[h4];
+
+        // Update for length 3 matches (single entry) and length 4+
+        // matches (prepend to the chain).
+        self.hash3_tab[lz_hash(seq4 & 0x00FF_FFFF, HC_HASH3_ORDER)] = pos as u32;
+        self.next_tab[pos] = node4;
+        self.hash4_tab[h4] = pos as u32;
+
+        let cutoff = pos as isize - HC_WINDOW as isize;
+        let valid = |node: u32| node != HC_NO_POS && (node as isize) > cutoff;
+
+        let mut best_len = best_len;
+        let mut best_pos = pos;
+        let mut depth = max_search_depth;
+
+        // Guarded form of the reference's "last 4 bytes and first 4
+        // bytes" pre-check for a longer match.
+        let fast_check = |input: &[u8], mp: usize, best_len: usize| -> bool {
+            if mp + best_len + 1 <= input.len() && pos + best_len + 1 <= input.len() {
+                read_u32_at(input, mp + best_len - 3) == read_u32_at(input, pos + best_len - 3)
+                    && read_u32_at(input, mp) == seq4
+            } else {
+                input[mp + best_len] == input[pos + best_len]
+            }
+        };
+
+        if best_len < 4 {
+            // No match of length >= 4 found yet: check for a length 3
+            // match, then a length 4 match.
+            if !valid(node3) {
+                return (best_len, pos - best_pos);
+            }
+            if best_len < 3
+                && read_u32_at(input, node3 as usize) & 0x00FF_FFFF == seq4 & 0x00FF_FFFF
+            {
+                best_len = 3;
+                best_pos = node3 as usize;
+            }
+
+            if !valid(node4) {
+                return (best_len, pos - best_pos);
+            }
+            loop {
+                let mp = node4 as usize;
+                if read_u32_at(input, mp) == seq4 {
+                    best_pos = mp;
+                    break;
+                }
+                node4 = self.next_tab[mp];
+                if !valid(node4) {
+                    return (best_len, pos - best_pos);
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return (best_len, pos - best_pos);
+                }
+            }
+            // Found a match of length >= 4.  Extend it to its full length.
+            best_len = lz_extend(input, pos, best_pos, 4, max_len);
+            if best_len >= nice_len {
+                return (best_len, pos - best_pos);
+            }
+            node4 = self.next_tab[best_pos];
+            if !valid(node4) {
+                return (best_len, pos - best_pos);
+            }
+            depth -= 1;
+            if depth == 0 {
+                return (best_len, pos - best_pos);
+            }
+        } else if !valid(node4) || best_len >= nice_len {
+            return (best_len, pos - best_pos);
+        }
+
+        // Check for matches of length >= 5.
+        loop {
+            let mp;
+            loop {
+                let cand = node4 as usize;
+                if fast_check(input, cand, best_len) {
+                    mp = cand;
+                    break;
+                }
+                node4 = self.next_tab[cand];
+                if !valid(node4) {
+                    return (best_len, pos - best_pos);
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return (best_len, pos - best_pos);
+                }
+            }
+            let len = lz_extend(input, pos, mp, 4, max_len);
+            if len > best_len {
+                best_len = len;
+                best_pos = mp;
+                if best_len >= nice_len {
+                    return (best_len, pos - best_pos);
+                }
+            }
+            node4 = self.next_tab[mp];
+            if !valid(node4) {
+                return (best_len, pos - best_pos);
+            }
+            depth -= 1;
+            if depth == 0 {
+                return (best_len, pos - best_pos);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1205,5 +1656,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn libdeflate_parser_emits_valid_tokens_at_every_level() {
+        let payloads = [
+            lcg_bytes(5, 40_000),
+            mixed_payload(70_000),
+            b"abcabcabc".repeat(4000),
+        ];
+        for payload in &payloads {
+            for level in 5u8..=9 {
+                let params = libdeflate_params_for_level(level);
+                let tokens = collect_tokens_libdeflate(payload, &params);
+                let covered: usize = tokens
+                    .iter()
+                    .map(|t| match *t {
+                        Lz77Token::Literal(_) => 1,
+                        Lz77Token::Match { length, .. } => usize::from(length),
+                    })
+                    .sum();
+                assert_eq!(covered, payload.len(), "level {level}");
+                for tok in &tokens {
+                    if let Lz77Token::Match { length, distance } = *tok {
+                        assert!((length as usize) >= MIN_MATCH && (length as usize) <= MAX_MATCH);
+                        assert!(distance >= 1 && usize::from(distance) <= WINDOW_SIZE);
+                    }
+                }
+                let wire = deflate_fixed_huffman_from_tokens(payload.len(), &tokens).unwrap();
+                let decoded = crate::libdeflate::inflate::inflate(&wire, payload.len()).unwrap();
+                assert_eq!(&decoded, payload, "level {level}");
+            }
+        }
+    }
+
+    #[test]
+    fn min_match_len_heuristic_matches_libdeflate_table() {
+        assert_eq!(choose_min_match_len(0, 600), 9);
+        assert_eq!(choose_min_match_len(6, 600), 8);
+        assert_eq!(choose_min_match_len(16, 600), 5);
+        assert_eq!(choose_min_match_len(45, 600), 4);
+        assert_eq!(choose_min_match_len(80, 600), 3);
+        // Low search depths cap the heuristic.
+        assert_eq!(choose_min_match_len(0, 4), 4);
+        assert_eq!(choose_min_match_len(0, 8), 5);
+        assert_eq!(choose_min_match_len(0, 12), 7);
     }
 }

@@ -50,6 +50,150 @@ const CL_ORDER: [usize; 19] = [
 /// far half of the file on every near-half symbol.
 const BLOCK_SYMBOLS: usize = 16_383;
 
+/// libdeflate's adaptive block-splitting constants.
+const SOFT_MAX_BLOCK_LENGTH: usize = 300_000;
+const MIN_BLOCK_LENGTH: usize = 5_000;
+const MAX_BLOCK_SEQUENCES: usize = 50_000;
+const NUM_LITERAL_OBSERVATION_TYPES: usize = 8;
+const NUM_OBSERVATION_TYPES: usize = 10;
+const NUM_OBSERVATIONS_PER_BLOCK_CHECK: u64 = 512;
+
+/// libdeflate's block split statistics: a coarse 10-bucket histogram
+/// (8 literal classes from the top 2 literal bits + low bit, plus short
+/// and long matches) compared between the block so far and the recent
+/// window. When the distributions diverge enough, a new block starts so
+/// each half gets its own Huffman tables.
+struct BlockSplitStats {
+    new_observations: [u64; NUM_OBSERVATION_TYPES],
+    observations: [u64; NUM_OBSERVATION_TYPES],
+    num_new_observations: u64,
+    num_observations: u64,
+}
+
+impl BlockSplitStats {
+    fn new() -> Self {
+        Self {
+            new_observations: [0; NUM_OBSERVATION_TYPES],
+            observations: [0; NUM_OBSERVATION_TYPES],
+            num_new_observations: 0,
+            num_observations: 0,
+        }
+    }
+
+    fn observe_literal(&mut self, lit: u8) {
+        let bucket = usize::from(((lit >> 5) & 0x6) | (lit & 1));
+        self.new_observations[bucket] += 1;
+        self.num_new_observations += 1;
+    }
+
+    fn observe_match(&mut self, length: usize) {
+        let bucket = NUM_LITERAL_OBSERVATION_TYPES + usize::from(length >= 9);
+        self.new_observations[bucket] += 1;
+        self.num_new_observations += 1;
+    }
+
+    fn merge_new_observations(&mut self) {
+        for (obs, new) in self
+            .observations
+            .iter_mut()
+            .zip(self.new_observations.iter_mut())
+        {
+            *obs += *new;
+            *new = 0;
+        }
+        self.num_observations += self.num_new_observations;
+        self.num_new_observations = 0;
+    }
+
+    /// libdeflate's `do_end_block_check`: compare the probability
+    /// distributions of the block so far and the recent window, scaled
+    /// to avoid division. Merges the new observations when no split is
+    /// warranted.
+    fn do_end_block_check(&mut self, block_length: usize) -> bool {
+        if self.num_observations > 0 {
+            let mut total_delta = 0u64;
+            for i in 0..NUM_OBSERVATION_TYPES {
+                let expected = self.observations[i] * self.num_new_observations;
+                let actual = self.new_observations[i] * self.num_observations;
+                total_delta += expected.abs_diff(actual);
+            }
+            let num_items = self.num_observations + self.num_new_observations;
+            let mut cutoff = self.num_new_observations * 200 / 512 * self.num_observations;
+            if block_length < 10_000 && num_items < 8192 {
+                cutoff += cutoff * (8192 - num_items) / 8192;
+            }
+            let block_penalty = (block_length as u64 / 4096) * self.num_observations;
+            if total_delta + block_penalty >= cutoff {
+                return true;
+            }
+        }
+        self.merge_new_observations();
+        false
+    }
+}
+
+/// Split a token stream into dynamic blocks with libdeflate's heuristic:
+/// a new block starts when the literal/match distribution shifts, when
+/// the block reaches `SOFT_MAX_BLOCK_LENGTH` bytes, or when it fills
+/// `MAX_BLOCK_SEQUENCES`.
+fn plan_blocks(tokens: &[Lz77Token]) -> Vec<usize> {
+    let mut ends = Vec::new();
+    if tokens.is_empty() {
+        return ends;
+    }
+    let total_bytes: usize = tokens
+        .iter()
+        .map(|t| match *t {
+            Lz77Token::Literal(_) => 1,
+            Lz77Token::Match { length, .. } => usize::from(length),
+        })
+        .sum();
+    let mut stats = BlockSplitStats::new();
+    let mut block_start_byte = 0usize;
+    let mut block_bytes = 0usize;
+    let mut sequences = 0usize;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        match *tok {
+            Lz77Token::Literal(byte) => {
+                stats.observe_literal(byte);
+                block_bytes += 1;
+            }
+            Lz77Token::Match { length, .. } => {
+                stats.observe_match(usize::from(length));
+                block_bytes += usize::from(length);
+                sequences += 1;
+            }
+        }
+        let end_idx = idx + 1;
+        if end_idx == tokens.len() {
+            break;
+        }
+        let pos = block_start_byte + block_bytes;
+        let remaining_from_start = total_bytes - block_start_byte;
+        let soft_end = if remaining_from_start < SOFT_MAX_BLOCK_LENGTH + MIN_BLOCK_LENGTH {
+            total_bytes
+        } else {
+            block_start_byte + SOFT_MAX_BLOCK_LENGTH
+        };
+        let forced = pos >= soft_end || sequences >= MAX_BLOCK_SEQUENCES;
+        let adaptive = !forced
+            && stats.num_new_observations >= NUM_OBSERVATIONS_PER_BLOCK_CHECK
+            && block_bytes >= MIN_BLOCK_LENGTH
+            && total_bytes - pos >= MIN_BLOCK_LENGTH
+            && stats.do_end_block_check(block_bytes);
+        if forced || adaptive {
+            ends.push(end_idx);
+            stats = BlockSplitStats::new();
+            block_start_byte = pos;
+            block_bytes = 0;
+            sequences = 0;
+        }
+    }
+    ends.push(tokens.len());
+    ends
+}
+
 /// Encode `input` as RFC 1951 dynamic-Huffman blocks.
 ///
 /// Returns the raw DEFLATE bytes (no zlib wrapper). The last block
@@ -79,8 +223,9 @@ pub fn deflate_dynamic_huffman_at(
     deflate_dynamic_huffman_from_tokens(&tokens)
 }
 
-/// Encode a precomputed token stream as dynamic-Huffman blocks. Lets
-/// callers reuse one LZ77 pass for the fixed and dynamic candidates.
+/// Encode a precomputed token stream as dynamic-Huffman blocks, split
+/// by the libdeflate block-splitting heuristic. Lets callers reuse one
+/// LZ77 pass for the fixed and dynamic candidates.
 ///
 /// # Errors
 ///
@@ -93,9 +238,11 @@ pub fn deflate_dynamic_huffman_from_tokens(
     }
 
     let mut writer = BitWriter::new();
-    let n_blocks = tokens.len().div_ceil(BLOCK_SYMBOLS);
-    for (block, chunk) in tokens.chunks(BLOCK_SYMBOLS).enumerate() {
-        emit_dynamic_block(&mut writer, chunk, block + 1 == n_blocks);
+    let ends = plan_blocks(tokens);
+    let mut start = 0usize;
+    for (block, &end) in ends.iter().enumerate() {
+        emit_dynamic_block(&mut writer, &tokens[start..end], block + 1 == ends.len());
+        start = end;
     }
     writer.flush_byte_aligned();
     Ok(Some(writer.finish()))
@@ -850,5 +997,44 @@ mod tests {
                 assert_eq!(super::reverse_bits(v, n), naive(v, n), "v={v} n={n}");
             }
         }
+    }
+
+    #[test]
+    fn plan_blocks_splits_heterogeneous_stream_at_distribution_shift() {
+        // 12 KiB of one literal class followed by 12 KiB of another:
+        // the split heuristic should cut near the transition.
+        let mut tokens = Vec::new();
+        tokens.extend(std::iter::repeat(Lz77Token::Literal(b'a')).take(12_000));
+        tokens.extend(std::iter::repeat(Lz77Token::Literal(0xFF)).take(12_000));
+        let ends = plan_blocks(&tokens);
+        assert!(ends.len() >= 2, "expected a split, got {ends:?}");
+        assert_eq!(*ends.last().unwrap(), tokens.len());
+        assert!(ends[0] > 8_000 && ends[0] < 16_000, "split at {}", ends[0]);
+    }
+
+    #[test]
+    fn plan_blocks_keeps_homogeneous_stream_in_one_block() {
+        let tokens: Vec<Lz77Token> = std::iter::repeat(Lz77Token::Literal(b'x'))
+            .take(40_000)
+            .collect();
+        let ends = plan_blocks(&tokens);
+        assert_eq!(ends, vec![tokens.len()]);
+    }
+
+    #[test]
+    fn adaptive_blocks_round_trip_through_inflate() {
+        let mut input = Vec::new();
+        for i in 0..80_000u32 {
+            input.push(b'a' + (i % 3) as u8);
+        }
+        for i in 0..80_000u32 {
+            input.push((i.wrapping_mul(2_654_435_761) >> 24) as u8);
+        }
+        let tokens = collect_tokens_with(&input, &params_for_level(9));
+        let wire = deflate_dynamic_huffman_from_tokens(&tokens)
+            .expect("encode")
+            .expect("dynamic block");
+        let decoded = crate::libdeflate::inflate::inflate(&wire, input.len()).unwrap();
+        assert_eq!(decoded, input);
     }
 }

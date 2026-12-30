@@ -163,16 +163,28 @@ pub fn compress_block(input: &[u8]) -> Vec<u8> {
                 break 'main;
             }
 
-            // Fill table for ip-2 (a position skipped over by the match).
-            let h = hash5(input, ip - 2);
-            table[h] = (ip - 2) as u32;
-
-            // Test next position.
+            // Fill table and test next position (lz4 v1.11 `_resume`,
+            // byU32 path): first prefer the position after the previous
+            // occurrence of ip-1 when it matches 8+ bytes, which breaks
+            // chains of short matches the hash table alone can produce
+            // on periodic data.
             let h = hash5(input, ip);
             let current = ip;
-            let match_index = table[h] as usize;
+            let h_prev = hash5(input, ip - 1);
+            let prev_index = table[h_prev] as usize;
+            table[h_prev] = (ip - 1) as u32;
+            let ctx_index = prev_index + 1;
+            let match_index = if ctx_index < current
+                && ctx_index + DISTANCE_MAX >= current
+                && input[ctx_index..ctx_index + 8] == input[ip..ip + 8]
+            {
+                ctx_index
+            } else {
+                table[h] as usize
+            };
             table[h] = current as u32;
-            if match_index + DISTANCE_MAX >= current
+            if match_index < current
+                && match_index + DISTANCE_MAX >= current
                 && input[match_index..match_index + MIN_MATCH] == input[ip..ip + MIN_MATCH]
             {
                 m_pos = match_index;

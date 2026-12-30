@@ -173,10 +173,12 @@ fn strip_zlib_wrapper(data: &[u8]) -> &[u8] {
 /// Wrap a raw DEFLATE stream in a zlib header + adler32 trailer
 /// (RFC 1950). The result is decodable by `gzip -d`, Python's
 /// `zlib.decompress`, and any other zlib-aware tool.
-/// The raw RFC 1951 wire pick shared by every entry point: LZ77 tier
-/// follows zlib's level table (1-3 greedy, 4-9 lazy); the smallest of
-/// dynamic / fixed / stored emission wins, mirroring what gzip does
-/// per block.
+/// The raw RFC 1951 wire pick shared by every entry point: levels 1-4
+/// use the zlib-style greedy/lazy tiers, levels 5-9 use libdeflate's
+/// lazy / lazy2 parser (hash3 singleton + hash4 chains, per-block
+/// minimum match length); the dynamic writer splits blocks with
+/// libdeflate's observation-based heuristic. The smallest of dynamic /
+/// fixed / stored emission wins.
 fn deflate_wire(plaintext: &[u8], level: u8) -> Result<Vec<u8>, OmnizipError> {
     let tier = level.min(9);
     let mut best: Option<Vec<u8>> = None;
@@ -192,7 +194,14 @@ fn deflate_wire(plaintext: &[u8], level: u8) -> Result<Vec<u8>, OmnizipError> {
     // One LZ77 parse feeds both the dynamic- and fixed-Huffman
     // candidates (previously each re-ran the match finder).
     let tokens = if plaintext.len() >= 32 {
-        deflate_lz77::collect_tokens_with(plaintext, &deflate_lz77::params_for_level(tier))
+        if tier >= 5 {
+            deflate_lz77::collect_tokens_libdeflate(
+                plaintext,
+                &deflate_lz77::libdeflate_params_for_level(tier),
+            )
+        } else {
+            deflate_lz77::collect_tokens_with(plaintext, &deflate_lz77::params_for_level(tier))
+        }
     } else {
         Vec::new()
     };
