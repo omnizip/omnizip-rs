@@ -166,7 +166,16 @@ fn encode_frame_into(
     // 50 KB while the same fixture's L6 (no LDM) beat it. Gate on the
     // fraction of 128 KiB chunks whose halves diverge, the same
     // signal the block splitter uses.
-    let ldm_enabled = should_enable_ldm(params, plaintext.len()) && {
+    // The optimal parsers never read the LDM table (see below), so do
+    // not build it for them.
+    let uses_opt = matches!(
+        params.strategy,
+        crate::zstd::encoder::cparams::Strategy::Btlazy2
+            | crate::zstd::encoder::cparams::Strategy::Btopt
+            | crate::zstd::encoder::cparams::Strategy::Btultra
+            | crate::zstd::encoder::cparams::Strategy::Btultra2
+    );
+    let ldm_enabled = !uses_opt && should_enable_ldm(params, plaintext.len()) && {
         let mut total = 0usize;
         let mut divergent = 0usize;
         for off in (0..plaintext.len()).step_by(BLOCK_MAX_SIZE) {
@@ -210,13 +219,6 @@ fn encode_frame_into(
     // select it) runs the reference-shaped two-hash parser
     // (encoder::double_fast). Btlazy2 (L13-15) still shares the opt DP:
     // its reference parse shape is not ported yet.
-    let uses_opt = matches!(
-        params.strategy,
-        crate::zstd::encoder::cparams::Strategy::Btlazy2
-            | crate::zstd::encoder::cparams::Strategy::Btopt
-            | crate::zstd::encoder::cparams::Strategy::Btultra
-            | crate::zstd::encoder::cparams::Strategy::Btultra2
-    );
     if matches!(
         params.strategy,
         crate::zstd::encoder::cparams::Strategy::DoubleFast
@@ -237,7 +239,6 @@ fn encode_frame_into(
             match_state.enable_hc(params.chain_log);
         }
     }
-    let ldm_enabled = ldm_enabled && !uses_opt;
     let mut opt_state = uses_opt.then(|| {
         // All opt strategies use the ultra price model (optLevel 2).
         // The reference's btopt (level 0) handicaps offsets >= 2^20 to
@@ -288,7 +289,16 @@ fn encode_frame_into(
         // encode for a 17% size win — I 13.6 with it vs 4.6 without,
         // v7 board). ZSTD_SUBSPLIT_ALL restores it everywhere for
         // measurement.
-        let divergent = chunk_size >= 32 * 1024 && {
+        let split_all = crate::zstd::debug_flag!("ZSTD_SUBSPLIT_ALL");
+        let may_split = split_all
+            || matches!(
+                params.strategy,
+                crate::zstd::encoder::cparams::Strategy::Fast
+                    | crate::zstd::encoder::cparams::Strategy::Btopt
+                    | crate::zstd::encoder::cparams::Strategy::Btultra
+                    | crate::zstd::encoder::cparams::Strategy::Btultra2
+            );
+        let divergent = may_split && chunk_size >= 32 * 1024 && {
             let mid = chunk_size / 2;
             halves_diverge(
                 &plaintext[offset..offset + mid],
@@ -301,8 +311,8 @@ fn encode_frame_into(
                 crate::zstd::encoder::cparams::Strategy::Btopt
                     | crate::zstd::encoder::cparams::Strategy::Btultra
                     | crate::zstd::encoder::cparams::Strategy::Btultra2
-            ) || std::env::var_os("ZSTD_SUBSPLIT_ALL").is_some())
-            && !std::env::var_os("ZSTD_NO_SUBSPLIT").is_some();
+            ) || split_all)
+            && !crate::zstd::debug_flag!("ZSTD_NO_SUBSPLIT");
         // Fast-tier half-split: the reference's L1/L2 emit 64 KiB
         // blocks on heterogeneous content (fits ref stream: first
         // block 128 KiB then 64 KiB blocks throughout — decoder-side
@@ -319,7 +329,7 @@ fn encode_frame_into(
                 params.strategy,
                 crate::zstd::encoder::cparams::Strategy::Fast
             )
-            && std::env::var_os("ZSTD_NO_HALFSPLIT").is_none();
+            && !crate::zstd::debug_flag!("ZSTD_NO_HALFSPLIT");
         let step = if sub_split {
             16 * 1024
         } else if half_split {

@@ -10,6 +10,7 @@
 //! model (1..3 = repcode, `offset + 3` = real offset) is resolved to
 //! real offsets at store time.
 
+use super::lazy::count_against;
 use super::match_finder::{rotate_reps, RawSequence, SeqStore};
 use super::sequences::{ll_code, ml_code, LL_BITS, ML_BITS};
 
@@ -62,13 +63,10 @@ fn weight(stat: u32, opt_level: i32) -> i32 {
 macro_rules! prices_of {
     ($st:expr) => {
         Prices {
-            lit_freq: &$st.lit_freq,
+            weights: &$st.weights,
             lit_sum_base_price: $st.lit_sum_base_price,
-            lit_length_freq: &$st.lit_length_freq,
             lit_length_sum_base_price: $st.lit_length_sum_base_price,
-            match_length_freq: &$st.match_length_freq,
             match_length_sum_base_price: $st.match_length_sum_base_price,
-            off_code_freq: &$st.off_code_freq,
             off_code_sum_base_price: $st.off_code_sum_base_price,
             price_type_predef: $st.price_type_predef,
             opt_level: $st.opt_level,
@@ -79,13 +77,10 @@ macro_rules! prices_of {
 /// Immutable snapshot of the price model, so the DP loops can hold
 /// `&mut price_table` + `&match_table` at the same time.
 struct Prices<'a> {
-    lit_freq: &'a [u32; 256],
+    weights: &'a Weights,
     lit_sum_base_price: i32,
-    lit_length_freq: &'a [u32; 36],
     lit_length_sum_base_price: i32,
-    match_length_freq: &'a [u32; 53],
     match_length_sum_base_price: i32,
-    off_code_freq: &'a [u32; 32],
     off_code_sum_base_price: i32,
     price_type_predef: bool,
     opt_level: i32,
@@ -103,7 +98,7 @@ impl Prices<'_> {
         let mut price = self.lit_sum_base_price * lit_length as i32;
         let lit_price_max = self.lit_sum_base_price - BITCOST_MULTIPLIER;
         for &lit in literals {
-            let mut lit_price = weight(self.lit_freq[lit as usize], self.opt_level);
+            let mut lit_price = self.weights.lit[lit as usize];
             if lit_price > lit_price_max {
                 lit_price = lit_price_max;
             }
@@ -122,25 +117,44 @@ impl Prices<'_> {
         }
         let ll_code_idx = ll_code_fast(lit_length);
         ((LL_BITS[ll_code_idx as usize] as i32) << 8) + self.lit_length_sum_base_price
-            - weight(self.lit_length_freq[ll_code_idx as usize], self.opt_level)
+            - self.weights.lit_length[ll_code_idx as usize]
     }
 
-    fn get_match_price(&self, off_base: u32, match_length: u32) -> i32 {
+    /// The part of a match's price that depends only on its offset.
+    /// Constant while the DP walks the match's lengths.
+    #[inline(always)]
+    fn offset_price(&self, off_base: u32) -> i32 {
         let off_code = highbit32(off_base);
         if self.price_type_predef {
-            let ml_base = match_length - 3;
-            return weight(ml_base, self.opt_level) + ((16 + off_code as i32) << 8);
+            return (16 + off_code as i32) << 8;
         }
         let mut price = ((off_code as i32) << 8) + self.off_code_sum_base_price
-            - weight(self.off_code_freq[off_code as usize], self.opt_level);
+            - self.weights.off_code[off_code as usize];
         if self.opt_level < 2 && off_code >= 20 {
             price += ((off_code as i32 - 19) * 2) << 8;
         }
-        let ml_code_idx = ml_code_fast(match_length);
-        price += ((ML_BITS[ml_code_idx as usize] as i32) << 8) + self.match_length_sum_base_price
-            - weight(self.match_length_freq[ml_code_idx as usize], self.opt_level);
-        price + (BITCOST_MULTIPLIER / 5)
+        price + self.match_length_sum_base_price + (BITCOST_MULTIPLIER / 5)
     }
+
+    /// The part that depends only on the length. The match price is
+    /// `offset_price + length_price`.
+    #[inline(always)]
+    fn length_price(&self, match_length: u32) -> i32 {
+        if self.price_type_predef {
+            return weight(match_length - 3, self.opt_level);
+        }
+        let ml_code_idx = ml_code_fast(match_length) as usize;
+        ((ML_BITS[ml_code_idx] as i32) << 8) - self.weights.match_length[ml_code_idx]
+    }
+}
+
+/// `weight()` of every frequency counter, refreshed when a counter
+/// changes. The DP reads weights far more often than counters change.
+struct Weights {
+    lit: [i32; 256],
+    lit_length: [i32; 36],
+    match_length: [i32; 53],
+    off_code: [i32; 32],
 }
 
 /// O(1) LL code (C `ZSTD_LLcode`); the sequences.rs `ll_code` scans
@@ -225,6 +239,7 @@ pub struct OptState {
     off_code_sum: u32,
     off_code_sum_base_price: i32,
     price_type_predef: bool,
+    weights: Weights,
 
     // Scratch tables.
     price_table: Vec<Optimal>,
@@ -289,12 +304,19 @@ impl OptState {
             off_code_sum: 0,
             off_code_sum_base_price: 0,
             price_type_predef: false,
+            weights: Weights {
+                lit: [0; 256],
+                lit_length: [0; 36],
+                match_length: [0; 53],
+                off_code: [0; 32],
+            },
             price_table: vec![Optimal::default(); OPT_SIZE],
             match_table: vec![OptMatch::default(); OPT_SIZE],
             mf: BtFinder {
                 hash_table: vec![0; 1usize << hash_log],
                 hash_log,
-                bt: vec![0; 2 * (1usize << bt_log)],
+                // One extra slot takes the writes a finished branch would make.
+                bt: vec![0; 2 * (1usize << bt_log) + 1],
                 bt_log,
                 next_to_update: 0,
                 // u32::MAX sentinel: index 0 is a REAL position (the C's
@@ -314,6 +336,19 @@ impl OptState {
             opt_level,
             two_pass_seeded: false,
         }
+    }
+
+    fn refresh_weights(&mut self) {
+        let level = self.opt_level;
+        let fill = |weights: &mut [i32], freqs: &[u32]| {
+            for (w, &f) in weights.iter_mut().zip(freqs) {
+                *w = weight(f, level);
+            }
+        };
+        fill(&mut self.weights.lit, &self.lit_freq);
+        fill(&mut self.weights.lit_length, &self.lit_length_freq);
+        fill(&mut self.weights.match_length, &self.match_length_freq);
+        fill(&mut self.weights.off_code, &self.off_code_freq);
     }
 
     fn set_base_prices(&mut self) {
@@ -371,26 +406,35 @@ impl OptState {
             self.match_length_sum = Self::scale_stats(&mut self.match_length_freq, 11);
             self.off_code_sum = Self::scale_stats(&mut self.off_code_freq, 11);
         }
+        self.refresh_weights();
         self.set_base_prices();
     }
 
     /// `ZSTD_updateStats` after a stored sequence.
     fn update_stats(&mut self, literals: &[u8], off_base: u32, match_length: u32) {
         for &lit in literals {
-            self.lit_freq[lit as usize] += LITFREQ_ADD;
+            let freq = &mut self.lit_freq[lit as usize];
+            *freq += LITFREQ_ADD;
+            self.weights.lit[lit as usize] = weight(*freq, self.opt_level);
         }
         self.lit_sum += (literals.len() as u32) * LITFREQ_ADD;
 
         let (ll_code_idx, _) = ll_code(literals.len() as u32);
-        self.lit_length_freq[ll_code_idx as usize] += 1;
+        let freq = &mut self.lit_length_freq[ll_code_idx as usize];
+        *freq += 1;
+        self.weights.lit_length[ll_code_idx as usize] = weight(*freq, self.opt_level);
         self.lit_length_sum += 1;
 
         let off_code = highbit32(off_base);
-        self.off_code_freq[off_code as usize] += 1;
+        let freq = &mut self.off_code_freq[off_code as usize];
+        *freq += 1;
+        self.weights.off_code[off_code as usize] = weight(*freq, self.opt_level);
         self.off_code_sum += 1;
 
         let (ml_code_idx, _) = ml_code(match_length);
-        self.match_length_freq[ml_code_idx as usize] += 1;
+        let freq = &mut self.match_length_freq[ml_code_idx as usize];
+        *freq += 1;
+        self.weights.match_length[ml_code_idx as usize] = weight(*freq, self.opt_level);
         self.match_length_sum += 1;
     }
 }
@@ -435,30 +479,10 @@ impl BtFinder {
 
 /// Count matching bytes between `src[a + k]` and `src[b + k]`, up to
 /// `limit` bytes (positions are absolute in `src`). `a > b`.
+#[inline(always)]
 fn count_abs(src: &[u8], a: usize, b: usize, limit: usize) -> usize {
-    let mut len = 0usize;
     let max = limit.min(src.len() - a);
-    while len + 8 <= max {
-        let wa = u64::from_le_bytes(src[a + len..a + len + 8].try_into().unwrap());
-        let wb = u64::from_le_bytes(src[b + len..b + len + 8].try_into().unwrap());
-        let diff = wa ^ wb;
-        if diff != 0 {
-            return len + (diff.trailing_zeros() as usize / 8);
-        }
-        len += 8;
-    }
-    if len + 4 <= max {
-        let wa = u32::from_le_bytes(src[a + len..a + len + 4].try_into().unwrap());
-        let wb = u32::from_le_bytes(src[b + len..b + len + 4].try_into().unwrap());
-        if wa != wb {
-            return len + ((wa ^ wb).trailing_zeros() as usize / 8);
-        }
-        len += 4;
-    }
-    while len < max && src[a + len] == src[b + len] {
-        len += 1;
-    }
-    len
+    count_against(&src[a..a + max], &src[b..b + max])
 }
 
 /// Read `min_match` (3 or 4) bytes at `pos` as a comparable value.
@@ -490,8 +514,10 @@ fn insert_bt1(mf: &mut BtFinder, src: &[u8], pos: usize, target: usize) -> u32 {
     let curr = pos;
     let bt_floor = if bt_mask >= curr { 0 } else { curr - bt_mask };
     let window_low = curr.saturating_sub(1usize << mf.window_log).max(1);
-    let mut smaller_ptr: Option<usize> = Some(2 * (curr & bt_mask));
-    let mut larger_ptr: Option<usize> = Some(2 * (curr & bt_mask) + 1);
+    let bt = &mut mf.bt[..];
+    let dummy = bt.len() - 1;
+    let mut smaller_ptr = 2 * (curr & bt_mask);
+    let mut larger_ptr = smaller_ptr + 1;
     let mut common_length_smaller = 0usize;
     let mut common_length_larger = 0usize;
     let mut match_end_idx = curr + 9;
@@ -531,36 +557,28 @@ fn insert_bt1(mf: &mut BtFinder, src: &[u8], pos: usize, target: usize) -> u32 {
         let mismatch_b = src[pos + match_length];
         if mismatch_a < mismatch_b {
             // match is smaller than current.
-            if let Some(sp) = smaller_ptr {
-                mf.bt[sp] = match_index as u32;
-            }
+            bt[smaller_ptr] = match_index as u32;
             common_length_smaller = match_length;
             if match_index <= bt_floor {
-                smaller_ptr = None;
+                smaller_ptr = dummy;
                 break;
             }
-            smaller_ptr = Some(next_large);
-            match_index = mf.bt[next_large] as usize;
+            smaller_ptr = next_large;
+            match_index = bt[next_large] as usize;
         } else {
-            if let Some(lp) = larger_ptr {
-                mf.bt[lp] = match_index as u32;
-            }
+            bt[larger_ptr] = match_index as u32;
             common_length_larger = match_length;
             if match_index <= bt_floor {
-                larger_ptr = None;
+                larger_ptr = dummy;
                 break;
             }
-            larger_ptr = Some(next_small);
-            match_index = mf.bt[next_small] as usize;
+            larger_ptr = next_small;
+            match_index = bt[next_small] as usize;
         }
     }
 
-    if let Some(sp) = smaller_ptr {
-        mf.bt[sp] = 0;
-    }
-    if let Some(lp) = larger_ptr {
-        mf.bt[lp] = 0;
-    }
+    bt[smaller_ptr] = 0;
+    bt[larger_ptr] = 0;
     let positions = if best_length > 384 {
         192usize.min(best_length - 384)
     } else {
@@ -703,8 +721,10 @@ fn insert_bt_and_get_all_matches(
     let mut match_index = mf.hash_table[h] as usize;
     mf.hash_table[h] = ip as u32;
 
-    let mut smaller_ptr: Option<usize> = Some(2 * (curr & bt_mask));
-    let mut larger_ptr: Option<usize> = Some(2 * (curr & bt_mask) + 1);
+    let bt = &mut mf.bt[..];
+    let dummy = bt.len() - 1;
+    let mut smaller_ptr = 2 * (curr & bt_mask);
+    let mut larger_ptr = smaller_ptr + 1;
     let mut common_length_smaller = 0usize;
     let mut common_length_larger = 0usize;
 
@@ -741,36 +761,28 @@ fn insert_bt_and_get_all_matches(
         let mismatch_a = src[match_index + match_length];
         let mismatch_b = src[ip + match_length];
         if mismatch_a < mismatch_b {
-            if let Some(sp) = smaller_ptr {
-                mf.bt[sp] = match_index as u32;
-            }
+            bt[smaller_ptr] = match_index as u32;
             common_length_smaller = match_length;
             if match_index <= bt_floor {
-                smaller_ptr = None;
+                smaller_ptr = dummy;
                 break;
             }
-            smaller_ptr = Some(next_large);
-            match_index = mf.bt[next_large] as usize;
+            smaller_ptr = next_large;
+            match_index = bt[next_large] as usize;
         } else {
-            if let Some(lp) = larger_ptr {
-                mf.bt[lp] = match_index as u32;
-            }
+            bt[larger_ptr] = match_index as u32;
             common_length_larger = match_length;
             if match_index <= bt_floor {
-                larger_ptr = None;
+                larger_ptr = dummy;
                 break;
             }
-            larger_ptr = Some(next_small);
-            match_index = mf.bt[next_small] as usize;
+            larger_ptr = next_small;
+            match_index = bt[next_small] as usize;
         }
     }
 
-    if let Some(sp) = smaller_ptr {
-        mf.bt[sp] = 0;
-    }
-    if let Some(lp) = larger_ptr {
-        mf.bt[lp] = 0;
-    }
+    bt[smaller_ptr] = 0;
+    bt[larger_ptr] = 0;
 
     mf.next_to_update = (match_end_idx - 8) as u32;
     if opt_dump_enabled() && (310..=330).contains(&(curr as u32)) {
@@ -913,13 +925,13 @@ pub fn compress_block_opt_with_prefix(
             for match_nb in 0..nb_matches {
                 let off_base = st.match_table[match_nb].off;
                 let end = st.match_table[match_nb].len as usize;
+                let offset_price =
+                    opt[0].price + pr.offset_price(off_base) + pr.lit_length_price(0);
                 while pos <= end {
-                    let match_price = pr.get_match_price(off_base, pos as u32);
-                    let sequence_price = opt[0].price + match_price;
                     opt[pos].mlen = pos as u32;
                     opt[pos].off = off_base;
                     opt[pos].litlen = 0;
-                    opt[pos].price = sequence_price + pr.lit_length_price(0);
+                    opt[pos].price = offset_price + pr.length_price(pos as u32);
                     pos += 1;
                 }
             }
@@ -1070,10 +1082,11 @@ pub fn compress_block_opt_with_prefix(
                     } else {
                         min_match as u32
                     };
+                    let offset_price = base_price + pr.offset_price(offset);
                     let mut mlen = last_ml;
                     while mlen >= start_ml {
                         let pos = cur as usize + mlen as usize;
-                        let price = base_price + pr.get_match_price(offset, mlen);
+                        let price = offset_price + pr.length_price(mlen);
                         if pos as u32 > last_pos || price < opt[pos].price {
                             while last_pos < pos as u32 {
                                 last_pos += 1;
