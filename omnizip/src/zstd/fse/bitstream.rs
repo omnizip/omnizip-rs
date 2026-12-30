@@ -50,7 +50,7 @@ pub use self::ReloadStatus::{Completed, EndOfBuffer, Overflow, Unfinished};
 ///   zero bits in byte[N-1]).
 /// - As bits are consumed, `ptr` decrements to load earlier bytes
 ///   into the container.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BitStream<'a> {
     data: &'a [u8],
     /// Index of byte at bits 0-7 of container (LOW end, LE order).
@@ -105,18 +105,20 @@ impl<'a> BitStream<'a> {
     /// Reload the container after enough bits have been consumed.
     /// Matches C's `BIT_reloadDStream` exactly, including the 4-branch
     /// logic for different ptr positions relative to limitPtr and start.
+    #[inline(always)]
     pub fn reload(&mut self) {
-        if self.bits_consumed < 8 {
-            return;
-        }
-        // limitPtr = start + sizeof(container) = 8.
-        let limit = 8usize;
-        if self.ptr >= limit {
-            // Path 2: ptr >= limitPtr. Full reload via internal.
-            let bytes_consumed = (self.bits_consumed >> 3) as usize;
-            self.ptr = self.ptr.saturating_sub(bytes_consumed);
+        // Common case: at least 8 unread bytes below the container.
+        if self.ptr >= 8 {
+            self.ptr = self.ptr.saturating_sub((self.bits_consumed >> 3) as usize);
             self.bits_consumed &= 7;
             self.load_container();
+        } else {
+            self.reload_near_start();
+        }
+    }
+
+    fn reload_near_start(&mut self) {
+        if self.bits_consumed < 8 {
             return;
         }
         if self.ptr == 0 {
@@ -133,19 +135,11 @@ impl<'a> BitStream<'a> {
     }
 
     /// Load 8 bytes from `self.ptr` into the container (LE).
+    #[inline(always)]
     fn load_container(&mut self) {
         let p = self.ptr;
-        if p + 8 <= self.data.len() {
-            self.container = u64::from_le_bytes([
-                self.data[p],
-                self.data[p + 1],
-                self.data[p + 2],
-                self.data[p + 3],
-                self.data[p + 4],
-                self.data[p + 5],
-                self.data[p + 6],
-                self.data[p + 7],
-            ]);
+        if let Some(bytes) = self.data.get(p..p + 8) {
+            self.container = u64::from_le_bytes(bytes.try_into().expect("8-byte slice"));
         } else {
             let mut c: u64 = 0;
             for i in 0..(self.data.len() - p) {
@@ -164,43 +158,57 @@ impl<'a> BitStream<'a> {
     /// fix up).
     #[inline]
     pub fn read_bits(&mut self, count: u32) -> u32 {
-        if count == 0 {
-            return 0;
-        }
-        let shift_left = self.bits_consumed & 63;
-        let shift_right = (64u32 - count) & 63;
-        let result = if shift_left >= shift_right {
-            (self.container << shift_left) >> shift_right
-        } else {
-            // shift_left < shift_right means the left shift would lose
-            // high bits that the right shift needs. C's unsigned shift
-            // still works because the high bits were already consumed;
-            // the result effectively reads bits from the container's
-            // high-to-low order, wrapping through the bottom.
-            (self.container << shift_left) >> shift_right
-        };
+        let value = self.peek_at(count);
         self.bits_consumed += count;
-        // Mask to `count` bits (C doesn't mask, but the shifts already
-        // isolate the bits when count <= 64).
-        let mask = if count >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << count) - 1
-        };
-        (result & mask) as u32
+        value
+    }
+
+    /// The next `count` (0..=63) bits. The split right shift makes
+    /// `count == 0` yield 0 without a branch.
+    #[inline(always)]
+    fn peek_at(&self, count: u32) -> u32 {
+        (((self.container << (self.bits_consumed & 63)) >> 1) >> (63 - (count & 63))) as u32
     }
 
     /// Peek `count` bits without advancing.
     #[inline]
     pub fn peek_bits(&mut self, count: u32) -> u32 {
-        let saved_bc = self.bits_consumed;
-        let saved_ptr = self.ptr;
-        let saved_c = self.container;
-        let result = self.read_bits(count);
-        self.bits_consumed = saved_bc;
-        self.ptr = saved_ptr;
-        self.container = saved_c;
-        result
+        self.peek_at(count)
+    }
+
+    /// How many times [`Self::refill_fast`] may run, each followed by at
+    /// most 55 consumed bits, before the stream nears its start.
+    #[inline]
+    pub(crate) fn fast_refills(&self) -> usize {
+        // A refill moves back at most 7 bytes when at most 63 bits are
+        // consumed; the first one must meet that precondition too.
+        if self.bits_consumed < 64 {
+            self.ptr / 7
+        } else {
+            0
+        }
+    }
+
+    /// Refill without the near-the-start cases. The caller bounds the
+    /// number of calls with [`Self::fast_refills`]; past that bound the
+    /// slice index panics rather than reading elsewhere.
+    #[inline(always)]
+    pub(crate) fn refill_fast(&mut self) {
+        self.ptr -= (self.bits_consumed >> 3) as usize;
+        self.bits_consumed &= 7;
+        let bytes = &self.data[self.ptr..self.ptr + 8];
+        self.container = u64::from_le_bytes(bytes.try_into().expect("8-byte slice"));
+    }
+
+    /// Next 11 bits as a table index (always below 2048).
+    #[inline(always)]
+    pub(crate) fn peek11(&self) -> usize {
+        ((self.container << (self.bits_consumed & 63)) >> 53) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn skip(&mut self, count: u32) {
+        self.bits_consumed += count;
     }
 
     /// Total bits in the stream (raw, including the end mark).

@@ -24,6 +24,16 @@
     clippy::cast_lossless
 )]
 
+/// Whether a debug environment variable is set, looked up once per
+/// process: `var_os` per block takes the environment lock every time.
+macro_rules! debug_flag {
+    ($name:literal) => {{
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os($name).is_some())
+    }};
+}
+pub(crate) use debug_flag;
+
 pub mod codec;
 pub mod constants;
 pub mod decoder;

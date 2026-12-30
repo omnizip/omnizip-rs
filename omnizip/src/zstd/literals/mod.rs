@@ -261,27 +261,19 @@ fn decode_compressed<'t>(
     // Read the Huffman table (or reuse the previous one for Treeless).
     // C reference: set_compressed reads a new table; set_repeat (=Treeless)
     // reuses dctx->HUFptr.
-    let local_table;
-    let table: &HuffmanTable = if is_repeat {
+    let (new_table, table_bytes) = if is_repeat {
+        (None, 0)
+    } else {
+        let (t, consumed) = crate::zstd::huffman::weights::read_huffman_table(compressed)?;
+        (Some(t), consumed)
+    };
+    let table: &HuffmanTable = match &new_table {
+        Some(t) => t,
         // Treeless: previous_table must be Some (checked above).
-        previous_table.expect("treeless block without previous table")
-    } else {
-        let (t, _) = crate::zstd::huffman::weights::read_huffman_table(compressed)?;
-        local_table = t;
-        &local_table
+        None => previous_table.expect("treeless block without previous table"),
     };
 
-    // The Huffman table bytes are part of `compressed`. The C reference
-    // returns iSize+1 from HUF_readStats (1 header byte + iSize). Then
-    // the literal bitstream starts after that.
-    let table_bytes = if is_repeat {
-        0
-    } else {
-        // Read again just to get the consumed count.
-        crate::zstd::huffman::weights::read_huffman_table(compressed)?.1
-    };
-
-    if std::env::var_os("ZSTD_LIT_DUMP").is_some() {
+    if crate::zstd::debug_flag!("ZSTD_LIT_DUMP") {
         eprintln!(
             "LIT tree_bytes={table_bytes} streams={} data_bytes={}",
             if single_stream { 1 } else { 4 },
@@ -298,7 +290,7 @@ fn decode_compressed<'t>(
 
     Ok(LiteralsSection {
         literals,
-        huffman_table: if is_repeat { None } else { Some(table.clone()) },
+        huffman_table: new_table,
         consumed: needed,
         _phantom: std::marker::PhantomData,
     })
@@ -353,30 +345,21 @@ fn decode_four_stream(table: &HuffmanTable, src: &[u8], out: &mut [u8]) -> Resul
     let seg3 = &streams_data[length1 + length2..length1 + length2 + length3];
     let seg4 = &streams_data[length1 + length2 + length3..];
 
-    let mut bs1 = BitStream::new(seg1);
-    let mut bs2 = BitStream::new(seg2);
-    let mut bs3 = BitStream::new(seg3);
-    let mut bs4 = BitStream::new(seg4);
-
-    // C reference: segmentSize = (dstSize+3)/4.
+    // C reference: segmentSize = (dstSize+3)/4. For tiny outputs the
+    // later segments can be empty.
     let segment_size = out.len().div_ceil(4);
-    let mut boundaries = [0usize; 5];
-    for i in 1..4 {
-        boundaries[i] = segment_size * i;
-    }
-    boundaries[4] = out.len();
-
-    // Decode each stream into its segment, reloading between symbols.
-    let mut bitstreams: [&mut BitStream<'_>; 4] = [&mut bs1, &mut bs2, &mut bs3, &mut bs4];
-    for (i, bs) in bitstreams.iter_mut().enumerate() {
-        let start = boundaries[i];
-        let end = boundaries[i + 1];
-        for j in start..end {
-            out[j] = table.decode(bs)?;
-            bs.reload();
-        }
-    }
-    Ok(())
+    let (out1, rest) = out.split_at_mut(segment_size.min(out.len()));
+    let (out2, rest) = rest.split_at_mut(segment_size.min(rest.len()));
+    let (out3, out4) = rest.split_at_mut(segment_size.min(rest.len()));
+    table.decode_four_streams(
+        [
+            BitStream::new(seg1),
+            BitStream::new(seg2),
+            BitStream::new(seg3),
+            BitStream::new(seg4),
+        ],
+        [out1, out2, out3, out4],
+    )
 }
 
 #[cfg(test)]

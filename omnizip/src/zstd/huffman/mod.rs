@@ -32,13 +32,19 @@ pub mod simd;
 pub mod weights;
 
 use crate::zstd::constants::HUFFMAN_MAX_BITS;
-use crate::zstd::fse::bitstream::ReloadStatus;
 use crate::zstd::fse::BitStream;
 use crate::zstd::ZstdError;
 
 /// Maximum code length ZSTD permits, in bits. Constant alias for
 /// readability.
 const MAX_BITS: u8 = HUFFMAN_MAX_BITS;
+
+/// Slots in the single-level lookup table.
+const LOOKUP_SIZE: usize = 1 << MAX_BITS;
+
+/// Symbols decoded per refill in the batched loop: five codes of up to
+/// 11 bits are 55 bits, and a refill leaves at least 57.
+const BATCH: usize = 5;
 
 /// One decode-table slot: the symbol the code maps to, and how many
 /// bits the code actually occupies in the bitstream (≤ `MAX_BITS`).
@@ -56,7 +62,9 @@ pub struct HuffmanTable {
     /// Entries for codes shorter than `MAX_BITS` are duplicated to
     /// fill every extension with trailing zeros — that's how the
     /// single-level lookup handles short codes.
-    lookup: Vec<DecodeEntry>,
+    lookup: Box<[DecodeEntry; LOOKUP_SIZE]>,
+    /// Every slot holds a code, so the batched loop needs no miss check.
+    complete: bool,
     /// The original weights, retained for diagnostics and for the
     /// upcoming encoder port.
     weights: Vec<u8>,
@@ -86,8 +94,10 @@ impl HuffmanTable {
     pub fn from_weights(weights: &[u8]) -> Result<Self, ZstdError> {
         let table_log = compute_table_log(weights)?;
         let lookup = build_zstd_lookup(weights, table_log);
+        let complete = lookup.iter().all(|e| e.length > 0);
         Ok(Self {
             lookup,
+            complete,
             weights: weights.to_vec(),
         })
     }
@@ -102,7 +112,8 @@ impl HuffmanTable {
             length: 0,
         };
         Self {
-            lookup: vec![entry; 1usize << MAX_BITS],
+            lookup: Box::new([entry; LOOKUP_SIZE]),
+            complete: false,
             weights: Vec::new(),
         }
     }
@@ -193,6 +204,107 @@ impl HuffmanTable {
         Ok(entry.symbol)
     }
 
+    /// Decode one batch: refill, then [`BATCH`] symbols.
+    #[inline(always)]
+    fn decode_batch(&self, bs: &mut BitStream<'_>, out: &mut [u8; BATCH]) {
+        bs.refill_fast();
+        for slot in out {
+            let entry = self.lookup[bs.peek11()];
+            bs.skip(u32::from(entry.length));
+            *slot = entry.symbol;
+        }
+    }
+
+    /// Fill `out` from one stream.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::decode`].
+    pub(crate) fn decode_stream(
+        &self,
+        bs: &mut BitStream<'_>,
+        out: &mut [u8],
+    ) -> Result<(), ZstdError> {
+        let mut done = 0;
+        if self.complete {
+            let batches = bs.fast_refills().min(out.len() / BATCH);
+            let mut local = bs.clone();
+            for chunk in out.as_chunks_mut_compat().take(batches) {
+                self.decode_batch(&mut local, chunk);
+            }
+            *bs = local;
+            done = batches * BATCH;
+            bs.reload();
+        }
+        for slot in &mut out[done..] {
+            *slot = self.decode(bs)?;
+            bs.reload();
+        }
+        Ok(())
+    }
+
+    /// Fill four segments from four streams, interleaved so the four
+    /// independent dependency chains overlap in the pipeline.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::decode`].
+    pub(crate) fn decode_four_streams(
+        &self,
+        streams: [BitStream<'_>; 4],
+        out: [&mut [u8]; 4],
+    ) -> Result<(), ZstdError> {
+        let [mut s1, mut s2, mut s3, mut s4] = streams;
+        let [o1, o2, o3, o4] = out;
+        let mut done = 0;
+        if self.complete {
+            let batches = [
+                s1.fast_refills(),
+                s2.fast_refills(),
+                s3.fast_refills(),
+                s4.fast_refills(),
+                o1.len().min(o2.len()).min(o3.len()).min(o4.len()) / BATCH,
+            ]
+            .into_iter()
+            .min()
+            .unwrap_or(0);
+            let chunks = o1
+                .as_chunks_mut_compat()
+                .zip(o2.as_chunks_mut_compat())
+                .zip(o3.as_chunks_mut_compat().zip(o4.as_chunks_mut_compat()))
+                .take(batches);
+            for ((c1, c2), (c3, c4)) in chunks {
+                s1.refill_fast();
+                s2.refill_fast();
+                s3.refill_fast();
+                s4.refill_fast();
+                for i in 0..BATCH {
+                    let e1 = self.lookup[s1.peek11()];
+                    let e2 = self.lookup[s2.peek11()];
+                    let e3 = self.lookup[s3.peek11()];
+                    let e4 = self.lookup[s4.peek11()];
+                    s1.skip(u32::from(e1.length));
+                    s2.skip(u32::from(e2.length));
+                    s3.skip(u32::from(e3.length));
+                    s4.skip(u32::from(e4.length));
+                    c1[i] = e1.symbol;
+                    c2[i] = e2.symbol;
+                    c3[i] = e3.symbol;
+                    c4[i] = e4.symbol;
+                }
+            }
+            done = batches * BATCH;
+            s1.reload();
+            s2.reload();
+            s3.reload();
+            s4.reload();
+        }
+        self.decode_stream(&mut s1, &mut o1[done..])?;
+        self.decode_stream(&mut s2, &mut o2[done..])?;
+        self.decode_stream(&mut s3, &mut o3[done..])?;
+        self.decode_stream(&mut s4, &mut o4[done..])
+    }
+
     /// Number of distinct symbols in the source alphabet.
     #[must_use]
     pub fn symbol_count(&self) -> usize {
@@ -203,7 +315,20 @@ impl HuffmanTable {
     #[doc(hidden)]
     #[must_use]
     pub fn lookup_for_test(&self) -> &[DecodeEntry] {
-        &self.lookup
+        &self.lookup[..]
+    }
+}
+
+/// `chunks_exact_mut` with array items, so indexing needs no checks.
+trait AsChunksMut {
+    fn as_chunks_mut_compat(&mut self) -> impl Iterator<Item = &mut [u8; BATCH]>;
+}
+
+impl AsChunksMut for [u8] {
+    #[inline(always)]
+    fn as_chunks_mut_compat(&mut self) -> impl Iterator<Item = &mut [u8; BATCH]> {
+        self.chunks_exact_mut(BATCH)
+            .map(|c| c.try_into().expect("exact chunk"))
     }
 }
 
@@ -279,38 +404,9 @@ impl<'t, 'b> HuffmanDecoder<'t, 'b> {
             }
         }
 
-        // Scalar batching fallback (TODO 102 Phase 1). Matches C
-        // `HUF_decodeStreamX1`: decode at most FOUR symbols between
-        // reloads, and only while `reload` reports Unfinished. An
-        // unfinished reload leaves `bits_consumed <= 7`, so at least
-        // 57 fresh bits remain in the 64-bit container — enough for
-        // 4 codes of up to MAX_BITS each. Batching 8 (an earlier
-        // optimisation) over-consumed the container whenever the code
-        // lengths summed past 57: `read_bits`'s shifts then wrapped
-        // and the last symbol of the batch peeked stale bits,
-        // mis-decoding it (issue #315 residual: one wrong literal on
-        // a 163-byte all-literal block).
-        let mut i = if cfg!(feature = "simd-huffman") {
-            // SIMD path already processed the aligned 8-symbol groups;
-            // fall through to the tail loop below.
-            (out.len() / 8) * 8
-        } else {
-            0
-        };
-        if !cfg!(feature = "simd-huffman") {
-            while i + 4 <= out.len() && self.bitstream.reload_status() == ReloadStatus::Unfinished {
-                out[i] = self.table.decode(&mut self.bitstream)?;
-                out[i + 1] = self.table.decode(&mut self.bitstream)?;
-                out[i + 2] = self.table.decode(&mut self.bitstream)?;
-                out[i + 3] = self.table.decode(&mut self.bitstream)?;
-                i += 4;
-            }
-        }
-        while i < out.len() {
-            out[i] = self.decode_one()?;
-            i += 1;
-        }
-        Ok(())
+        #[cfg(feature = "simd-huffman")]
+        let out = &mut out[i..];
+        self.table.decode_stream(&mut self.bitstream, out)
     }
 }
 
@@ -396,7 +492,7 @@ fn compute_table_log(weights: &[u8]) -> Result<u8, ZstdError> {
 /// 3. The `DTable` has `1 << table_log` entries. Expand each to fill the
 ///    `1 << MAX_BITS` lookup (replicate each entry `1 << (MAX_BITS -
 ///    table_log)` times).
-fn build_zstd_lookup(weights: &[u8], table_log: u8) -> Vec<DecodeEntry> {
+fn build_zstd_lookup(weights: &[u8], table_log: u8) -> Box<[DecodeEntry; LOOKUP_SIZE]> {
     let table_log_u = u32::from(table_log);
     let table_size = 1usize << table_log_u;
     let max_weight = weights.iter().copied().max().unwrap_or(0);
@@ -432,20 +528,14 @@ fn build_zstd_lookup(weights: &[u8], table_log: u8) -> Vec<DecodeEntry> {
     // Expand to the full `1 << MAX_BITS` lookup. Each DTable entry at
     // index `i` maps to lookup indices `[i * expand, (i+1) * expand)`.
     let expand = 1usize << (u32::from(MAX_BITS) - table_log_u);
-    let lookup_size = 1usize << u32::from(MAX_BITS);
-    let mut lookup = Vec::with_capacity(lookup_size);
-    for i in 0..table_size {
-        for _ in 0..expand {
-            lookup.push(dtable[i]);
-        }
-    }
-    // Handle the case where table_size * expand < lookup_size (shouldn't
-    // happen for valid tables, but guard against underflow).
-    while lookup.len() < lookup_size {
-        lookup.push(DecodeEntry {
+    let mut lookup = Box::new(
+        [DecodeEntry {
             symbol: 0,
             length: 0,
-        });
+        }; LOOKUP_SIZE],
+    );
+    for (slots, entry) in lookup.chunks_exact_mut(expand).zip(&dtable) {
+        slots.fill(*entry);
     }
     lookup
 }
