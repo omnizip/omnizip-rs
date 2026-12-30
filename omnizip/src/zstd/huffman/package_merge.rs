@@ -66,78 +66,59 @@ pub fn package_merge(freqs: &[u32], max_len: u8, lengths: &mut [u8]) {
     // package-merge with capacity bound = 2 * (m - 1).
     let bound = 2 * (m - 1);
 
-    // Coins are (weight, arena range): the symbol-index set of each
-    // coin lives in one shared `arena` buffer instead of a per-coin
-    // Vec, so packaging copies ranges instead of allocating. The
-    // merge order, sort key, and truncation are byte-for-byte the
-    // same sequence as the per-coin-Vec form, so lengths are
-    // identical.
+    // A coin is a leaf (`pair == LEAF`, `sym` its symbol) or a package
+    // of two neighbours of the previous level's list (`pair` their
+    // index / 2). Only the links are kept; the symbols are counted by
+    // walking them down once at the end. The weights, the sort and the
+    // truncation are unchanged, so ties fall the same way.
+    const LEAF: u32 = u32::MAX;
     #[derive(Clone, Copy)]
     struct Coin {
         weight: u64,
-        start: u32,
-        len: u32,
+        pair: u32,
+        sym: u32,
     }
-    let mut arena: Vec<u32> = Vec::with_capacity(m * usize::from(max_len));
-    // Append one symbol value; returns the (start, len) of the written
-    // slot.
-    fn push_val(arena: &mut Vec<u32>, v: u32) -> (u32, u32) {
-        let start = arena.len() as u32;
-        arena.push(v);
-        (start, 1)
-    }
-    // Copy the arena range [src, src+len) to the end; returns the
-    // (start, len) of the written region.
-    fn copy_range(arena: &mut Vec<u32>, src: u32, len: u32) -> (u32, u32) {
-        let start = arena.len() as u32;
-        for k in 0..len {
-            let v = arena[(src + k) as usize];
-            arena.push(v);
-        }
-        (start, len)
-    }
-
-    // Previous level's packaged coins (empty for level 0).
-    let mut prev_packaged: Vec<Coin> = Vec::new();
-
+    let mut levels: Vec<Coin> = Vec::with_capacity(bound * usize::from(max_len));
+    let mut starts: Vec<usize> = Vec::with_capacity(usize::from(max_len));
+    let mut merged: Vec<Coin> = Vec::with_capacity(m + bound / 2);
     for _level in 1..=max_len {
-        // Package: pair up prev_packaged. Each package's weight is
-        // the sum of its pair; the symbol set is the concatenation of
-        // both halves (contiguous in the arena: copied back to back).
-        let mut packaged: Vec<Coin> = Vec::with_capacity(prev_packaged.len() / 2);
-        for chunk in prev_packaged.chunks_exact(2) {
-            let (start, len) = copy_range(&mut arena, chunk[0].start, chunk[0].len);
-            let (_, len2) = copy_range(&mut arena, chunk[1].start, chunk[1].len);
-            packaged.push(Coin {
-                weight: chunk[0].weight + chunk[1].weight,
-                start,
-                len: len + len2,
-            });
-        }
-
-        // Merge original symbols (sorted) with packaged, then sort.
-        let mut merged: Vec<Coin> = Vec::with_capacity(m + packaged.len());
-        for &(f, i) in &present {
-            let (start, len) = push_val(&mut arena, i as u32);
-            merged.push(Coin {
-                weight: u64::from(f),
-                start,
-                len,
-            });
-        }
-        merged.extend_from_slice(&packaged);
+        let prev = starts.last().map_or(&[][..], |&s| &levels[s..]);
+        merged.clear();
+        // Merge original symbols (sorted) with the packages, then sort.
+        merged.extend(present.iter().map(|&(f, i)| Coin {
+            weight: u64::from(f),
+            pair: LEAF,
+            sym: i as u32,
+        }));
+        merged.extend(prev.chunks_exact(2).enumerate().map(|(k, two)| Coin {
+            weight: two[0].weight + two[1].weight,
+            pair: k as u32,
+            sym: 0,
+        }));
         merged.sort_unstable_by_key(|c| c.weight);
 
         // Keep only the `bound` lightest.
         merged.truncate(bound);
-        prev_packaged = merged;
+        starts.push(levels.len());
+        levels.extend_from_slice(&merged);
     }
 
-    // Count occurrences of each symbol across all coins.
-    for coin in &prev_packaged {
-        for &s in &arena[coin.start as usize..(coin.start + coin.len) as usize] {
-            lengths[s as usize] += 1;
+    // Every coin of the last list counts, and with it the coins it
+    // packages: those are always a run at the start of the level below,
+    // but follow the links rather than rely on it.
+    let mut used = vec![true; levels.len() - starts[starts.len() - 1]];
+    for l in (0..starts.len()).rev() {
+        let end = starts.get(l + 1).copied().unwrap_or(levels.len());
+        let mut below = vec![false; if l > 0 { starts[l] - starts[l - 1] } else { 0 }];
+        for (coin, _) in levels[starts[l]..end].iter().zip(&used).filter(|(_, &u)| u) {
+            if coin.pair == LEAF {
+                lengths[coin.sym as usize] += 1;
+            } else {
+                below[2 * coin.pair as usize] = true;
+                below[2 * coin.pair as usize + 1] = true;
+            }
         }
+        used = below;
     }
 
     // Sanity: lengths should be in 0..=max_len.

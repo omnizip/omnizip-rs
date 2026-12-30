@@ -5,7 +5,6 @@
 
 #![forbid(unsafe_code)]
 
-use crate::zstd::huffman::HuffmanTable;
 use crate::zstd::ZstdError;
 
 /// Build a per-byte frequency table from `literals`.
@@ -109,12 +108,14 @@ fn unlimited_huffman_lengths(symbols: &[(u8, u32)]) -> Option<Vec<u8>> {
     if m == 2 {
         return Some(vec![1, 1]);
     }
-    let mut order: Vec<u16> = (0..m as u16).collect();
-    order.sort_unstable_by(|&a, &b| {
-        let fa = u64::from(symbols[usize::from(a)].1);
-        let fb = u64::from(symbols[usize::from(b)].1);
-        fb.cmp(&fa).then(a.cmp(&b))
-    });
+    // Count descending, then symbol ascending, as one integer key.
+    let mut keys: Vec<u64> = symbols
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, f))| (u64::from(!f) << 16) | i as u64)
+        .collect();
+    keys.sort_unstable();
+    let order: Vec<u16> = keys.iter().map(|&k| k as u16).collect();
 
     // Node array: 0..m = leaves (sorted count-descending in `order`
     // indexing), m..=2m-2 = internal parents created smallest-sum
@@ -299,87 +300,97 @@ fn encode_literals_internal(
     treeless: bool,
 ) -> Result<(Vec<u8>, Vec<u8>), ZstdError> {
     let weights = build_weights(literals);
-    let table = HuffmanTable::from_weights(&weights).map_err(|e| ZstdError::Corrupt {
-        reason: e.to_string(),
-    })?;
+    // Always compute the weights wire (needed for comparison even when
+    // emitting Treeless).
+    let weights_wire = encode_weights(&weights)?;
+    let mut out = Vec::new();
+    encode_literals_section(literals, &weights, &weights_wire, treeless, &mut out)?;
+    Ok((out, weights_wire))
+}
+
+/// Encode `literals`, Treeless when the table comes out equal to
+/// `previous` (the wire form of the table the decoder holds). A
+/// Treeless section is the same section without its table, so it is
+/// always the smaller of the two.
+///
+/// Returns the section and the table's wire form.
+pub(crate) fn encode_literals_reusing(
+    literals: &[u8],
+    previous: Option<&[u8]>,
+) -> Result<(Vec<u8>, Vec<u8>), ZstdError> {
+    let weights = build_weights(literals);
+    let weights_wire = encode_weights(&weights)?;
+    let treeless = previous == Some(&weights_wire[..]);
+    let mut out = Vec::new();
+    encode_literals_section(literals, &weights, &weights_wire, treeless, &mut out)?;
+    Ok((out, weights_wire))
+}
+
+fn encode_literals_section(
+    literals: &[u8],
+    weights: &[u8],
+    weights_wire: &[u8],
+    treeless: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), ZstdError> {
+    let encode_table = crate::zstd::huffman::encode_table_from_weights(weights)?;
 
     // block_type bits: 0b10 = Compressed, 0b11 = Treeless.
     let block_type: u32 = if treeless { 0b11 } else { 0b10 };
-
-    let mut out = Vec::new();
-
-    // Always compute the weights wire (needed for comparison even when
-    // emitting Treeless — the caller checks equality before deciding).
-    let weights_wire = encode_weights(&weights)?;
-
-    // For Treeless: don't include weights in output. lit_c_size excludes
-    // weights_wire.len(). For Compressed: include weights as before.
-    let weights_len = if treeless { 0 } else { weights_wire.len() };
-
+    // For Treeless: don't include weights in output.
+    let weights_wire = if treeless { &[][..] } else { weights_wire };
     let lit_size = literals.len();
-    let lit_c_size_max = lit_size + weights_len + 6;
 
     // Try 1-stream first (smaller headers, simpler decoding).
-    if lit_size < 1024 && lit_c_size_max < 1024 {
-        let coded = encode_huffman_stream(&table, literals);
-        let lit_c_size = weights_len + coded.len();
+    if lit_size < 1024 && lit_size + weights_wire.len() + 6 < 1024 {
+        let mut coded = Vec::new();
+        encode_huffman_stream(&encode_table, literals, &mut coded);
+        let lit_c_size = weights_wire.len() + coded.len();
         if lit_c_size < 1024 {
             let header: u32 = block_type | (lit_size as u32) << 4 | (lit_c_size as u32) << 14;
             out.extend_from_slice(&header.to_le_bytes()[..3]);
-            if !treeless {
-                out.extend_from_slice(&weights_wire);
-            }
+            out.extend_from_slice(weights_wire);
             out.extend_from_slice(&coded);
-            return Ok((out, weights_wire));
+            return Ok(());
         }
     }
 
     // Fall back to 4-stream encoding.
-    if let Err(e) =
-        encode_literals_4streams_internal(literals, &table, &weights_wire, &mut out, treeless)
-    {
-        return Err(ZstdError::Corrupt { reason: e });
-    }
-    Ok((out, weights_wire))
+    encode_literals_4streams(literals, &encode_table, weights_wire, block_type, out)
+        .map_err(|reason| ZstdError::Corrupt { reason })
 }
 
 /// Encode literals using 4 parallel Huffman streams, matching the C
 /// reference's `HUF_compress4X_usingCTable`. Required for litSize or
 /// litCSize ≥ 1024, where the 1-stream 3-byte header can't hold the
 /// sizes.
-fn encode_literals_4streams_internal(
+fn encode_literals_4streams(
     literals: &[u8],
-    table: &HuffmanTable,
+    encode_table: &EncodeTable,
     weights_wire: &[u8],
+    block_type: u32,
     out: &mut Vec<u8>,
-    treeless: bool,
 ) -> Result<(), String> {
     let lit_size = literals.len();
-    let block_type: u32 = if treeless { 0b11 } else { 0b10 };
-    let weights_len = if treeless { 0 } else { weights_wire.len() };
 
     // Split into 4 roughly-equal segments. Matches C: segmentSize = ceil(N / 4).
     let segment_size = lit_size.div_ceil(4);
-
-    let segs: [&[u8]; 4] = [
-        &literals[..segment_size.min(lit_size)],
-        &literals[segment_size.min(lit_size)..(2 * segment_size).min(lit_size)],
-        &literals[(2 * segment_size).min(lit_size)..(3 * segment_size).min(lit_size)],
-        &literals[(3 * segment_size).min(lit_size)..],
-    ];
-
-    // Encode each segment. Each produces a single-stream bitstream;
-    // the encode table is built once and shared across the segments.
-    let encode_table = table.build_encode_table();
-    let mut streams = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    for i in 0..4 {
-        streams[i] = encode_huffman_stream_with_table(&encode_table, segs[i]);
+    let mut coded = Vec::with_capacity(lit_size + lit_size / 2 + 128);
+    let mut ends = [0usize; 4];
+    for (i, end) in ends.iter_mut().enumerate() {
+        let from = (i * segment_size).min(lit_size);
+        let to = if i == 3 {
+            lit_size
+        } else {
+            ((i + 1) * segment_size).min(lit_size)
+        };
+        encode_huffman_stream(encode_table, &literals[from..to], &mut coded);
+        *end = coded.len();
     }
-
-    let l1 = streams[0].len();
-    let l2 = streams[1].len();
-    let l3 = streams[2].len();
-    let lit_c_size = weights_len + 6 + l1 + l2 + l3 + streams[3].len();
+    let l1 = ends[0];
+    let l2 = ends[1] - ends[0];
+    let l3 = ends[2] - ends[1];
+    let lit_c_size = weights_wire.len() + 6 + coded.len();
 
     // Pick smallest header that fits.
     if lit_size < 1024 && lit_c_size < 1024 {
@@ -405,18 +416,14 @@ fn encode_literals_4streams_internal(
         ));
     }
 
-    if !treeless {
-        out.extend_from_slice(weights_wire);
-    }
+    out.extend_from_slice(weights_wire);
 
     // Jump table: 3 × u16 LE = lengths of streams 1, 2, 3.
     out.extend_from_slice(&(l1 as u16).to_le_bytes());
     out.extend_from_slice(&(l2 as u16).to_le_bytes());
     out.extend_from_slice(&(l3 as u16).to_le_bytes());
 
-    for s in &streams {
-        out.extend_from_slice(s);
-    }
+    out.extend_from_slice(&coded);
 
     Ok(())
 }
@@ -648,85 +655,61 @@ fn encode_weights_fse(weights: &[u8], max_symbol: usize) -> Result<Vec<u8>, Zstd
     Ok(out)
 }
 
-/// Encode `literals` as a single-stream Huffman bitstream using
-/// `BIT_CStream` (reverse-direction writer). Matches the decoder's
-/// `HUF_decompress1X_usingDTable` which reads via `BIT_DStream`.
-///
-/// ## Performance
-///
-/// Builds the per-symbol `(code, length)` lookup table ONCE via
-/// [`HuffmanTable::build_encode_table`] and indexes into it per
-/// literal. This avoids the O(N) per-call cost of
-/// `encode_symbol` (which used to rebuild the table on every
-/// literal — `O(N²)` for N literals).
-///
-/// The bit accumulator is kept in locals and flushed with a fixed
-/// 8-byte store into a pre-sized buffer (worst case
-/// `HUFFMAN_MAX_BITS` bits per literal), like the reference
-/// `HUF_compress1X_usingCTable` — the `BitCStream` form extended the
-/// Vec with a variable 0..8-byte slice per flush, which compiled to a
-/// `memmove` call and repeated capacity growth.
-fn encode_huffman_stream(table: &HuffmanTable, literals: &[u8]) -> Vec<u8> {
-    let encode_table = table.build_encode_table();
-    encode_huffman_stream_with_table(&encode_table, literals)
-}
+/// `(code, length)` per byte value; `(0, 0)` for absent symbols.
+pub(crate) type EncodeTable = [(u16, u8); 256];
 
-/// [`encode_huffman_stream`] with a caller-built `(code, length)` table
-/// (the 4-stream encoder shares one table across its segments).
-fn encode_huffman_stream_with_table(encode_table: &[(u32, u8)], literals: &[u8]) -> Vec<u8> {
-    // The table always covers the full byte alphabet (the builder
-    // resizes to 256); stating it lets the compiler drop the
-    // per-literal bounds check (`b: u8` < 256).
-    assert!(
-        encode_table.len() >= 256,
-        "encode table must cover 256 symbols"
-    );
+/// Append `literals` to `out` as a single-stream Huffman bitstream
+/// (reverse-direction writer). Matches the decoder's
+/// `HUF_decompress1X_usingDTable` which reads via `BIT_DStream`.
+fn encode_huffman_stream(encode_table: &EncodeTable, literals: &[u8], out: &mut Vec<u8>) {
+    /// Codes per flush: after one at most 7 bits remain, and five codes
+    /// of up to 11 bits bring that to 62.
+    const BATCH: usize = 5;
     let max_bits = usize::from(crate::zstd::constants::HUFFMAN_MAX_BITS);
     // Worst case: every literal takes `max_bits` bits, plus the end
     // mark and the partial final byte; 16 bytes of slack keep the
     // 8-byte flush store in bounds.
-    let cap = literals.len().saturating_mul(max_bits) / 8 + 16;
-    let mut out = vec![0u8; cap];
+    let start = out.len();
+    out.resize(start + literals.len().saturating_mul(max_bits) / 8 + 16, 0);
+    let dst = &mut out[start..];
     let mut pos = 0usize;
     let mut container = 0u64;
     let mut bit_pos = 0u32;
+    let mut flush = |container: &mut u64, bit_pos: &mut u32| {
+        dst[pos..][..8].copy_from_slice(&container.to_le_bytes());
+        pos += (*bit_pos >> 3) as usize;
+        // At most 63 bits are used, so the shift stays below 64.
+        *container >>= *bit_pos & !7;
+        *bit_pos &= 7;
+    };
 
     // Process symbols in REVERSE order (last symbol first). The
     // CStream accumulates at the low end; the decoder reads from the
-    // high end, recovering codes MSB-first. An unused symbol has
-    // `(code, len) == (0, 0)`, which is a no-op here.
-    for &b in literals.iter().rev() {
+    // high end, recovering codes MSB-first.
+    let mut chunks = literals.rchunks_exact(BATCH);
+    for chunk in &mut chunks {
+        for &b in chunk.iter().rev() {
+            let (code, len) = encode_table[usize::from(b)];
+            container |= u64::from(code) << bit_pos;
+            bit_pos += u32::from(len);
+        }
+        flush(&mut container, &mut bit_pos);
+    }
+    for &b in chunks.remainder().iter().rev() {
         let (code, len) = encode_table[usize::from(b)];
         container |= u64::from(code) << bit_pos;
         bit_pos += u32::from(len);
-        // Codes are <= 11 bits; flush only when the accumulator could
-        // not take another code. The emitted bytes are identical to
-        // per-symbol flushing.
-        if bit_pos > 52 {
-            let nb = (bit_pos >> 3) as usize;
-            let bytes = container.to_le_bytes();
-            out[pos..pos + 8].copy_from_slice(&bytes);
-            pos += nb;
-            bit_pos &= 7;
-            container >>= nb * 8;
-        }
     }
 
     // End mark then final flush (BitCStream::close).
     container |= 1u64 << bit_pos;
     bit_pos += 1;
-    let nb = (bit_pos >> 3) as usize;
-    let bytes = container.to_le_bytes();
-    out[pos..pos + 8].copy_from_slice(&bytes);
-    pos += nb;
-    bit_pos &= 7;
-    container >>= nb * 8;
+    flush(&mut container, &mut bit_pos);
     if bit_pos > 0 {
-        out[pos] = container as u8;
+        dst[pos] = container as u8;
         pos += 1;
     }
-    out.truncate(pos);
-    out
+    out.truncate(start + pos);
 }
 
 #[cfg(test)]

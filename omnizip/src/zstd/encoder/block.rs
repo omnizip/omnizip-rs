@@ -1548,73 +1548,32 @@ fn encode_content_parts(
         .first()
         .is_some_and(|&b| literals.iter().all(|&x| x == b));
 
-    // Build Raw literals section (always correct).
-    let mut raw_literals = Vec::new();
-    write_raw_literals(&mut raw_literals, literals);
-
-    // Build Huffman literals section (Compressed, block_type=2).
-    let (huf_literals, huf_weights) =
-        match crate::zstd::huffman::encoder::encode_literals_with_weights(literals, false) {
-            Ok((data, weights)) => (data, Some(weights)),
-            Err(_) => (Vec::new(), None),
-        };
-
-    // Try Treeless (block_type=3) if previous block established a
-    // Huffman table with identical weights.
-    let treeless_literals = match (last_huf_weights.as_ref(), &huf_weights) {
-        (Some(prev), Some(curr)) if prev == curr => {
-            crate::zstd::huffman::encoder::encode_literals_with_weights(literals, true)
-                .map(|(data, _)| data)
-                .unwrap_or_default()
-        }
-        _ => Vec::new(),
-    };
-
-    // Pick the smallest literals representation.
-    let raw_len = raw_literals.len();
-    let huf_len = if huf_literals.is_empty() {
-        None
-    } else {
-        Some(huf_literals.len())
-    };
-    let treeless_len = if treeless_literals.is_empty() {
-        None
-    } else {
-        Some(treeless_literals.len())
-    };
-
-    // RLE literals (single distinct symbol) always win when present.
     if single_symbol {
-        let b = literals[0];
-        write_rle_literals(out, b, literals.len());
+        write_rle_literals(out, literals[0], literals.len());
         // No Huffman table established for a successor Treeless block.
         *last_huf_weights = None;
-    } else if let Some(tl) = treeless_len {
-        if tl < raw_len && (huf_len.is_none() || tl <= huf_len.unwrap()) {
-            out.extend_from_slice(&treeless_literals);
-        } else if let Some(hl) = huf_len {
-            if hl < raw_len {
-                out.extend_from_slice(&huf_literals);
-                *last_huf_weights = huf_weights;
-            } else {
-                out.extend_from_slice(&raw_literals);
+    } else {
+        // Huffman-coded (Treeless when the previous block's table is the
+        // same), unless Raw is as small.
+        let coded = crate::zstd::huffman::encoder::encode_literals_reusing(
+            literals,
+            last_huf_weights.as_deref(),
+        );
+        let raw_header = match literals.len() {
+            0..=31 => 1,
+            32..=4095 => 2,
+            _ => 3,
+        };
+        match coded {
+            Ok((section, weights)) if section.len() < raw_header + literals.len() => {
+                out.extend_from_slice(&section);
+                *last_huf_weights = Some(weights);
+            }
+            _ => {
+                write_raw_literals(out, literals);
                 *last_huf_weights = None;
             }
-        } else {
-            out.extend_from_slice(&raw_literals);
-            *last_huf_weights = None;
         }
-    } else if let Some(hl) = huf_len {
-        if hl < raw_len {
-            out.extend_from_slice(&huf_literals);
-            *last_huf_weights = huf_weights;
-        } else {
-            out.extend_from_slice(&raw_literals);
-            *last_huf_weights = None;
-        }
-    } else {
-        out.extend_from_slice(&raw_literals);
-        *last_huf_weights = None;
     }
 
     // Sequences section.

@@ -336,6 +336,20 @@ impl HuffmanTable {
     }
 }
 
+/// The `(code, length)` table [`HuffmanTable::build_encode_table`]
+/// gives for these weights, without building the decode side.
+pub(crate) fn encode_table_from_weights(weights: &[u8]) -> Result<encoder::EncodeTable, ZstdError> {
+    let table_log = compute_table_log(weights)?;
+    let mut table = [(0u16, 0u8); 256];
+    for (slot, (code, length)) in table
+        .iter_mut()
+        .zip(build_zstd_code_table(weights, table_log))
+    {
+        *slot = (code as u16, length);
+    }
+    Ok(table)
+}
+
 /// `chunks_exact_mut` with array items, so indexing needs no checks.
 trait AsChunksMut {
     fn as_chunks_mut_compat(&mut self) -> impl Iterator<Item = &mut [u8; BATCH]>;
