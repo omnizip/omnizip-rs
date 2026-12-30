@@ -359,6 +359,20 @@ impl RepBuffer {
         None
     }
 
+    /// The distance the decoder reads for SHORT CODE `code` (0-15) in the
+    /// current ring state: the inverse of [`Self::find_short_code`].
+    /// `None` when the code does not name a positive distance.
+    pub(crate) fn resolve_short_code(&self, code: u32) -> Option<u32> {
+        const DELTAS: [i32; 6] = [-1, 1, -2, 2, -3, 3];
+        let distance = match code {
+            0..=3 => self.rep_at(code) as i32,
+            4..=9 => self.rep_at(0) as i32 + DELTAS[code as usize - 4],
+            10..=15 => self.rep_at(1) as i32 + DELTAS[code as usize - 10],
+            _ => return None,
+        };
+        u32::try_from(distance).ok().filter(|&d| d > 0)
+    }
+
     /// Update state after an LZ77 back-reference that used rep code `code`
     /// (0-3) or implicit (= code 0). Mirrors decoder behavior exactly.
     pub(crate) fn on_rep_lz77(&mut self, code: u32) {
@@ -1035,9 +1049,16 @@ pub(crate) fn build_symbol_stream(
                 encode_distance(cmd.distance, dist_cfg)
             } else if no_short_codes {
                 encode_distance(cmd.distance, dist_cfg)
-            } else if hint >= 0 && hint <= 15 {
+            } else if (0..=15).contains(&hint)
+                && rep.resolve_short_code(hint as u32) == Some(cmd.distance)
+            {
                 // Honour the distance code the HQ DP chose (its cost
-                // model priced exactly this symbol).
+                // model priced exactly this symbol). The DP walks its own
+                // ring, where a repeated last distance is not pushed. The
+                // forced long forms at a chunk start do push it, so an
+                // older slot can hold another distance by now: a code
+                // that no longer resolves to this distance falls through
+                // to a fresh lookup.
                 (hint as u32, 0)
             } else if hint == 16 {
                 encode_distance(cmd.distance, dist_cfg)
@@ -7515,6 +7536,89 @@ mod tests {
         assert_eq!(reverse_bits(0b1010, 4), 0b0101);
         assert_eq!(reverse_bits(0b1, 1), 0b1);
         assert_eq!(reverse_bits(0b10, 2), 0b01);
+    }
+
+    #[test]
+    fn short_codes_resolve_to_the_distance_they_were_found_for() {
+        let mut rep = RepBuffer::new();
+        for d in [1u32, 5000, 7, 5000, 123, 2, 9_000_000] {
+            for want in 1..=6000 {
+                if let Some(code) = rep.find_short_code(want) {
+                    assert_eq!(rep.resolve_short_code(code), Some(want));
+                }
+            }
+            rep.on_new_distance_lz77(d);
+        }
+        assert_eq!(rep.resolve_short_code(16), None);
+        // rep0 = 1: codes 4, 6 and 8 name distances 0, -1 and -2.
+        let mut rep = RepBuffer::new();
+        rep.on_new_distance_lz77(1);
+        for code in [4, 6, 8] {
+            assert_eq!(rep.resolve_short_code(code), None);
+        }
+    }
+
+    /// The HQ parse numbers its distance codes by a ring that starts over
+    /// at each chunk and does not push a repeated last distance. The
+    /// emission pushes one for each of the first four copies of a
+    /// continuation chunk. A code that names an older slot must not be
+    /// written once the two rings differ: here code 2 is 11 for the parse
+    /// and 5000 for the decoder.
+    #[test]
+    fn stale_distance_hint_in_continuation_chunk_is_not_emitted() {
+        let copy = |insert_len, copy_len, distance, dist_code| Command {
+            insert_len,
+            copy_len,
+            distance,
+            dist_code,
+        };
+        let commands = [
+            copy(0, 20, 5000, 16),
+            copy(3, 14, 5000, 0),
+            copy(3, 14, 5000, 0),
+            copy(3, 14, 5000, 0),
+            copy(26, 2, 11, 2),
+            copy(4, 26, 5000, 1),
+            copy(1, 40, 5000, 0),
+        ];
+        let input = vec![
+            b'x';
+            commands
+                .iter()
+                .map(|c| (c.insert_len + c.copy_len) as usize)
+                .sum()
+        ];
+        let cfg = DistanceConfig::new(0, 0);
+        let stream = build_symbol_stream(&commands, &input, 1 << 24, &cfg).expect("stream");
+
+        // Read the distances back the way a decoder does, from a ring
+        // that still holds the previous chunk's distances.
+        let mut ring = RepBuffer::new();
+        for d in [70_001, 70_002, 70_003, 70_004] {
+            ring.on_new_distance_lz77(d);
+        }
+        let mut symbols = stream.dist_symbols.iter().zip(&stream.dist_extras);
+        for (i, cmd) in commands.iter().enumerate() {
+            let implicit = kCmdLut[stream.cmd_symbols[i]].distance_code >= 0;
+            let code = if implicit {
+                0
+            } else {
+                *symbols.next().expect("symbol").0
+            };
+            let distance = if code < 16 {
+                ring.resolve_short_code(code)
+            } else {
+                assert_eq!(code, encode_distance(cmd.distance, &cfg).0, "command {i}");
+                Some(cmd.distance)
+            };
+            assert_eq!(distance, Some(cmd.distance), "command {i}, code {code}");
+            if code == 0 {
+                ring.on_rep_lz77(0);
+            } else {
+                ring.on_new_distance_lz77(cmd.distance);
+            }
+        }
+        assert!(symbols.next().is_none());
     }
 
     #[test]
