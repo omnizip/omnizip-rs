@@ -205,18 +205,22 @@ pub fn compress_block_double_fast_with_prefix(
 
         let mut curr: u32;
         loop {
+            // One 8-byte window at each position serves both hashes and
+            // every comparison against it.
+            let here = read64(src, ip);
             let hs0 = hash_small(src, ip, h_bits_s, mls);
-            let idxs0 = ms.chain_table[hs0];
+            let small_slot = &mut ms.chain_table[hs0];
+            let idxs0 = *small_slot;
             let match_s0 = idxs0 as usize;
             curr = ip as u32;
+            *small_slot = curr;
             ms.hash_table[hl0] = curr;
-            ms.chain_table[hs0] = curr;
 
             // 1. noDict repcode at ip+1 (offset_1).
             if offset_1 > 0 {
                 let rep_pos = ip + 1;
                 let off = offset_1 as usize;
-                if rep_pos >= off && read32(src, rep_pos - off) == read32(src, rep_pos) {
+                if rep_pos >= off && read32(src, rep_pos - off) == (here >> 8) as u32 {
                     let m_length = 4 + count(src, rep_pos + 4, rep_pos + 4 - off, iend);
                     ip = rep_pos;
                     store_sequence(src, seq_store, anchor, ip, offset_1, m_length);
@@ -246,7 +250,7 @@ pub fn compress_block_double_fast_with_prefix(
             let matchl1 = idxl1 as usize;
 
             // 2. long match at ip.
-            if idxl0 > prefix_lowest_index && read64(src, matchl0) == read64(src, ip) {
+            if idxl0 > prefix_lowest_index && read64(src, matchl0) == here {
                 let mut m_length = 8 + count(src, ip + 8, matchl0 + 8, iend);
                 let offset = (ip - matchl0) as u32;
                 while ip > anchor && matchl0 > prefix_lowest && src[ip - 1] == src[matchl0 - 1] {
@@ -281,7 +285,7 @@ pub fn compress_block_double_fast_with_prefix(
             }
 
             // 3. short match at ip.
-            if idxs0 > prefix_lowest_index && read32(src, match_s0) == read32(src, ip) {
+            if idxs0 > prefix_lowest_index && read32(src, match_s0) == here as u32 {
                 let mut m_length = 4 + count(src, ip + 4, match_s0 + 4, iend);
                 let mut offset = (ip - match_s0) as u32;
                 let mut match_pos = match_s0;
