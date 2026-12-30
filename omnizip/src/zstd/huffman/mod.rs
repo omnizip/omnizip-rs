@@ -49,9 +49,10 @@ const BATCH: usize = 5;
 /// One decode-table slot: the symbol the code maps to, and how many
 /// bits the code actually occupies in the bitstream (≤ `MAX_BITS`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
 pub struct DecodeEntry {
-    pub symbol: u8,
     pub length: u8,
+    pub symbol: u8,
 }
 
 /// Canonical Huffman table. Built once per literals section and reused
@@ -94,7 +95,10 @@ impl HuffmanTable {
     pub fn from_weights(weights: &[u8]) -> Result<Self, ZstdError> {
         let table_log = compute_table_log(weights)?;
         let lookup = build_zstd_lookup(weights, table_log);
-        let complete = lookup.iter().all(|e| e.length > 0);
+        // The codes fill the table exactly, and none has length 0 (a
+        // single symbol whose weight fills it alone).
+        let filled: u32 = weights.iter().map(|&w| (1u32 << w) >> 1).sum();
+        let complete = filled == 1 << table_log && weights.iter().all(|&w| w <= table_log);
         Ok(Self {
             lookup,
             complete,
@@ -204,15 +208,14 @@ impl HuffmanTable {
         Ok(entry.symbol)
     }
 
-    /// Decode one batch: refill, then [`BATCH`] symbols.
+    /// Decode the next symbol of a batch.
     #[inline(always)]
-    fn decode_batch(&self, bs: &mut BitStream<'_>, out: &mut [u8; BATCH]) {
-        bs.refill_fast();
-        for slot in out {
-            let entry = self.lookup[bs.peek11()];
-            bs.skip(u32::from(entry.length));
-            *slot = entry.symbol;
-        }
+    fn decode_fast(&self, bits: &mut u64) -> u8 {
+        // Read as one 16-bit value; the shift uses its low six bits.
+        let entry = self.lookup[(*bits >> (64 - u32::from(MAX_BITS))) as usize];
+        let entry = u16::from_le_bytes([entry.length, entry.symbol]);
+        *bits <<= entry & 63;
+        (entry >> 8) as u8
     }
 
     /// Fill `out` from one stream.
@@ -223,20 +226,29 @@ impl HuffmanTable {
     pub(crate) fn decode_stream(
         &self,
         bs: &mut BitStream<'_>,
-        out: &mut [u8],
+        mut out: &mut [u8],
     ) -> Result<(), ZstdError> {
-        let mut done = 0;
-        if self.complete {
-            let batches = bs.fast_refills().min(out.len() / BATCH);
-            let mut local = bs.clone();
-            for chunk in out.as_chunks_mut_compat().take(batches) {
-                self.decode_batch(&mut local, chunk);
+        if let (true, Some(mut cursor)) = (self.complete, bs.fast_cursor()) {
+            let data = bs.data();
+            loop {
+                // Most batches use far fewer than 55 bits, so the bound
+                // is worked out again until it allows no more.
+                let batches = cursor.refills().min(out.len() / BATCH);
+                if batches == 0 {
+                    break;
+                }
+                let (now, later) = out.split_at_mut(batches * BATCH);
+                for chunk in now.chunks_exact_mut(BATCH) {
+                    for slot in chunk {
+                        *slot = self.decode_fast(&mut cursor.bits);
+                    }
+                    cursor.refill(data);
+                }
+                out = later;
             }
-            *bs = local;
-            done = batches * BATCH;
-            bs.reload();
+            bs.resume(&cursor);
         }
-        for slot in &mut out[done..] {
+        for slot in out {
             *slot = self.decode(bs)?;
             bs.reload();
         }
@@ -251,58 +263,63 @@ impl HuffmanTable {
     /// See [`Self::decode`].
     pub(crate) fn decode_four_streams(
         &self,
-        streams: [BitStream<'_>; 4],
-        out: [&mut [u8]; 4],
+        mut streams: [BitStream<'_>; 4],
+        mut out: [&mut [u8]; 4],
     ) -> Result<(), ZstdError> {
-        let [mut s1, mut s2, mut s3, mut s4] = streams;
-        let [o1, o2, o3, o4] = out;
-        let mut done = 0;
-        if self.complete {
-            let batches = [
-                s1.fast_refills(),
-                s2.fast_refills(),
-                s3.fast_refills(),
-                s4.fast_refills(),
-                o1.len().min(o2.len()).min(o3.len()).min(o4.len()) / BATCH,
-            ]
-            .into_iter()
-            .min()
-            .unwrap_or(0);
-            let chunks = o1
-                .as_chunks_mut_compat()
-                .zip(o2.as_chunks_mut_compat())
-                .zip(o3.as_chunks_mut_compat().zip(o4.as_chunks_mut_compat()))
-                .take(batches);
-            for ((c1, c2), (c3, c4)) in chunks {
-                s1.refill_fast();
-                s2.refill_fast();
-                s3.refill_fast();
-                s4.refill_fast();
-                for i in 0..BATCH {
-                    let e1 = self.lookup[s1.peek11()];
-                    let e2 = self.lookup[s2.peek11()];
-                    let e3 = self.lookup[s3.peek11()];
-                    let e4 = self.lookup[s4.peek11()];
-                    s1.skip(u32::from(e1.length));
-                    s2.skip(u32::from(e2.length));
-                    s3.skip(u32::from(e3.length));
-                    s4.skip(u32::from(e4.length));
-                    c1[i] = e1.symbol;
-                    c2[i] = e2.symbol;
-                    c3[i] = e3.symbol;
-                    c4[i] = e4.symbol;
+        let cursors = [
+            streams[0].fast_cursor(),
+            streams[1].fast_cursor(),
+            streams[2].fast_cursor(),
+            streams[3].fast_cursor(),
+        ];
+        if let (true, [Some(mut a), Some(mut b), Some(mut c), Some(mut d)]) =
+            (self.complete, cursors)
+        {
+            let data = [
+                streams[0].data(),
+                streams[1].data(),
+                streams[2].data(),
+                streams[3].data(),
+            ];
+            loop {
+                let refills = a
+                    .refills()
+                    .min(b.refills())
+                    .min(c.refills())
+                    .min(d.refills());
+                let room = out.iter().map(|o| o.len()).min().unwrap_or(0) / BATCH;
+                let batches = refills.min(room);
+                if batches == 0 {
+                    break;
                 }
+                let [(o1, r1), (o2, r2), (o3, r3), (o4, r4)] =
+                    out.map(|o| o.split_at_mut(batches * BATCH));
+                let chunks = o1
+                    .as_chunks_mut_compat()
+                    .zip(o2.as_chunks_mut_compat())
+                    .zip(o3.as_chunks_mut_compat().zip(o4.as_chunks_mut_compat()));
+                for ((c1, c2), (c3, c4)) in chunks {
+                    for i in 0..BATCH {
+                        c1[i] = self.decode_fast(&mut a.bits);
+                        c2[i] = self.decode_fast(&mut b.bits);
+                        c3[i] = self.decode_fast(&mut c.bits);
+                        c4[i] = self.decode_fast(&mut d.bits);
+                    }
+                    a.refill(data[0]);
+                    b.refill(data[1]);
+                    c.refill(data[2]);
+                    d.refill(data[3]);
+                }
+                out = [r1, r2, r3, r4];
             }
-            done = batches * BATCH;
-            s1.reload();
-            s2.reload();
-            s3.reload();
-            s4.reload();
+            for (stream, cursor) in streams.iter_mut().zip([a, b, c, d]) {
+                stream.resume(&cursor);
+            }
         }
-        self.decode_stream(&mut s1, &mut o1[done..])?;
-        self.decode_stream(&mut s2, &mut o2[done..])?;
-        self.decode_stream(&mut s3, &mut o3[done..])?;
-        self.decode_stream(&mut s4, &mut o4[done..])
+        for (stream, out) in streams.iter_mut().zip(out) {
+            self.decode_stream(stream, out)?;
+        }
+        Ok(())
     }
 
     /// Number of distinct symbols in the source alphabet.
@@ -493,49 +510,34 @@ fn compute_table_log(weights: &[u8]) -> Result<u8, ZstdError> {
 ///    `1 << MAX_BITS` lookup (replicate each entry `1 << (MAX_BITS -
 ///    table_log)` times).
 fn build_zstd_lookup(weights: &[u8], table_log: u8) -> Box<[DecodeEntry; LOOKUP_SIZE]> {
-    let table_log_u = u32::from(table_log);
-    let table_size = 1usize << table_log_u;
-    let max_weight = weights.iter().copied().max().unwrap_or(0);
+    let expand = 1usize << (MAX_BITS - table_log);
+    let empty = DecodeEntry {
+        length: 0,
+        symbol: 0,
+    };
+    let mut lookup = Box::new([empty; LOOKUP_SIZE]);
 
-    // Build the compact DTable (table_size entries).
-    let mut dtable = vec![
-        DecodeEntry {
-            symbol: 0,
-            length: 0
-        };
-        table_size
-    ];
-    let mut pos = 0usize;
-    for w in 1..=max_weight {
-        let length = table_log + 1 - w;
-        let entries_per_symbol = (1usize << w) >> 1;
-        for (sym, &sw) in weights.iter().enumerate() {
-            if sw == w {
-                let entry = DecodeEntry {
-                    symbol: sym as u8,
-                    length,
-                };
-                for _ in 0..entries_per_symbol {
-                    if pos < table_size {
-                        dtable[pos] = entry;
-                        pos += 1;
-                    }
-                }
-            }
-        }
+    // First slot of each weight group. Weights are at most
+    // `table_log + 1`: a larger one would exceed the total.
+    let mut next = [0usize; MAX_BITS as usize + 2];
+    for &w in weights {
+        next[usize::from(w)] += ((1usize << w) >> 1) * expand;
+    }
+    let mut start = 0;
+    for slot in &mut next {
+        start += std::mem::replace(slot, start);
     }
 
-    // Expand to the full `1 << MAX_BITS` lookup. Each DTable entry at
-    // index `i` maps to lookup indices `[i * expand, (i+1) * expand)`.
-    let expand = 1usize << (u32::from(MAX_BITS) - table_log_u);
-    let mut lookup = Box::new(
-        [DecodeEntry {
-            symbol: 0,
-            length: 0,
-        }; LOOKUP_SIZE],
-    );
-    for (slots, entry) in lookup.chunks_exact_mut(expand).zip(&dtable) {
-        slots.fill(*entry);
+    for (symbol, &w) in weights.iter().enumerate() {
+        if w > 0 {
+            let first = next[usize::from(w)];
+            let end = first + (1usize << (w - 1)) * expand;
+            lookup[first..end].fill(DecodeEntry {
+                length: table_log + 1 - w,
+                symbol: symbol as u8,
+            });
+            next[usize::from(w)] = end;
+        }
     }
     lookup
 }
@@ -646,5 +648,52 @@ mod tests {
         // per-symbol path is no longer reachable to call directly
         // (decode_into always uses batching), but the byte-identical
         // round-trip proves correctness.
+    }
+
+    /// Any bytes are a valid stream for a complete table, so the batched
+    /// loop can be compared with the per-symbol one on every length,
+    /// also when more symbols are asked for than the stream holds.
+    #[test]
+    fn batched_streams_match_per_symbol_decoding() {
+        // One code of each length 1..=10 and two of length 11.
+        let weights = [11u8, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 1];
+        let table = HuffmanTable::from_weights(&weights).expect("table");
+        assert!(table.complete);
+        let mut state = 1u64;
+        let noise: Vec<u8> = (0..400)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                (state >> 56) as u8 | 1
+            })
+            .collect();
+        for len in 0..noise.len() {
+            for symbols in [len / 2, len * 4, len * 5] {
+                let mut bs = BitStream::new(&noise[..len]);
+                let mut expected = vec![0u8; symbols];
+                for slot in &mut expected {
+                    *slot = table.decode(&mut bs).expect("complete table");
+                    bs.reload();
+                }
+                let mut one = vec![0u8; symbols];
+                table
+                    .decode_stream(&mut BitStream::new(&noise[..len]), &mut one)
+                    .expect("one stream");
+                assert_eq!(one, expected, "one stream, {len} bytes");
+
+                let mut four = vec![vec![0u8; symbols]; 4];
+                let [a, b, c, d] = &mut four[..] else {
+                    unreachable!()
+                };
+                table
+                    .decode_four_streams(
+                        [(); 4].map(|()| BitStream::new(&noise[..len])),
+                        [a, b, c, d],
+                    )
+                    .expect("four streams");
+                assert!(four.iter().all(|f| *f == expected), "four streams, {len}");
+            }
+        }
     }
 }

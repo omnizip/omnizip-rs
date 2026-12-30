@@ -65,6 +65,40 @@ pub struct BitStream<'a> {
     end_mark: u32,
 }
 
+/// The part of a [`BitStream`] that changes while decoding, small enough
+/// that four of them stay in registers.
+///
+/// `bits` is the container shifted left past the consumed bits. Its
+/// lowest bit is set before the shift, so the number of trailing zeros
+/// is the number of consumed bits. That overwrites one unread bit, which
+/// is harmless: at most 8 bits are consumed at the start of a batch and
+/// a batch takes at most 55, so the bit is reloaded before it is reached.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastCursor {
+    pub(crate) bits: u64,
+    ptr: usize,
+}
+
+impl FastCursor {
+    /// How many times [`Self::refill`] may run, each after at most 55
+    /// consumed bits: a refill then moves back at most 7 bytes.
+    #[inline(always)]
+    pub(crate) fn refills(&self) -> usize {
+        self.ptr / 7
+    }
+
+    /// Move back over the consumed bytes. Past the bound of
+    /// [`Self::refills`] the subtraction or the slice index panics.
+    #[inline(always)]
+    pub(crate) fn refill(&mut self, data: &[u8]) {
+        let consumed = self.bits.trailing_zeros();
+        self.ptr -= (consumed >> 3) as usize;
+        let bytes = &data[self.ptr..self.ptr + 8];
+        self.bits =
+            (u64::from_le_bytes(bytes.try_into().expect("8-byte slice")) | 1) << (consumed & 7);
+    }
+}
+
 impl<'a> BitStream<'a> {
     #[must_use]
     pub fn new(data: &'a [u8]) -> Self {
@@ -176,39 +210,29 @@ impl<'a> BitStream<'a> {
         self.peek_at(count)
     }
 
-    /// How many times [`Self::refill_fast`] may run, each followed by at
-    /// most 55 consumed bits, before the stream nears its start.
-    #[inline]
-    pub(crate) fn fast_refills(&self) -> usize {
-        // A refill moves back at most 7 bytes when at most 63 bits are
-        // consumed; the first one must meet that precondition too.
-        if self.bits_consumed < 64 {
-            self.ptr / 7
-        } else {
-            0
-        }
+    /// Split off a [`FastCursor`] for the batched Huffman loop, or `None`
+    /// when the container needs a reload first.
+    #[inline(always)]
+    pub(crate) fn fast_cursor(&self) -> Option<FastCursor> {
+        (self.bits_consumed <= 8 && self.data.len() >= 8).then(|| FastCursor {
+            bits: (self.container | 1) << self.bits_consumed,
+            ptr: self.ptr,
+        })
     }
 
-    /// Refill without the near-the-start cases. The caller bounds the
-    /// number of calls with [`Self::fast_refills`]; past that bound the
-    /// slice index panics rather than reading elsewhere.
+    /// Continue from where a [`FastCursor`] stopped.
     #[inline(always)]
-    pub(crate) fn refill_fast(&mut self) {
-        self.ptr -= (self.bits_consumed >> 3) as usize;
-        self.bits_consumed &= 7;
-        let bytes = &self.data[self.ptr..self.ptr + 8];
-        self.container = u64::from_le_bytes(bytes.try_into().expect("8-byte slice"));
+    pub(crate) fn resume(&mut self, cursor: &FastCursor) {
+        self.ptr = cursor.ptr;
+        self.bits_consumed = cursor.bits.trailing_zeros();
+        self.load_container();
+        self.reload();
     }
 
-    /// Next 11 bits as a table index (always below 2048).
+    /// The bytes a [`FastCursor`] of this stream indexes.
     #[inline(always)]
-    pub(crate) fn peek11(&self) -> usize {
-        ((self.container << (self.bits_consumed & 63)) >> 53) as usize
-    }
-
-    #[inline(always)]
-    pub(crate) fn skip(&mut self, count: u32) {
-        self.bits_consumed += count;
+    pub(crate) fn data(&self) -> &'a [u8] {
+        self.data
     }
 
     /// Total bits in the stream (raw, including the end mark).
