@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Close remaining ratio parity gaps by @[object]
+
+### Other
+
 - Record that omnizip's zpaq is its own format by @[object]
 
 ### Changed
