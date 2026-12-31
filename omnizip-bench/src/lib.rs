@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]
 
+pub mod archive_compare;
 pub mod archives;
 pub mod case;
 pub mod corpus;

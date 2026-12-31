@@ -160,6 +160,34 @@ jobs:
           RUSTDOCFLAGS: "-A rustdoc::broken_intra_doc_links -A rustdoc::missing-backticks"
 
   # ============================================================================
+  # Feature powerset (each Cargo feature compiles standalone)
+  # ============================================================================
+  features:
+    name: Feature powerset
+    runs-on: ubuntu-latest
+    needs: [preflight]
+    if: needs.preflight.outputs.should_run == 'true'
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: feature-powerset
+
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+
+      - name: Check every feature standalone
+        run: cargo hack check -p omnizip --feature-powerset --depth 1 --no-dev-deps
+
+  # ============================================================================
   # Unused Dependencies
   # ============================================================================
   machete:

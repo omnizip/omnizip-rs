@@ -81,7 +81,7 @@ to crates.io via OIDC trusted publishing.
 | Path | What it is |
 |---|---|
 | `omnizip/` | The single published library crate (all modules above) |
-| `omnizip-ffi/` | C-ABI cdylib (`libomnizip_ffi`) for the Ruby gem's Fiddle layer |
+| `omnizip-ffi/` | C-ABI cdylib (`libomnizip_ffi`) bound by the Ruby gem through the `ffi` gem |
 | `ozip/` | CLI (not published) |
 | `omnizip-bench/` | Benchmark suite (not published) |
 | `tests/` | Differential, determinism, property, conformance, security, fuzz-smoke harnesses |

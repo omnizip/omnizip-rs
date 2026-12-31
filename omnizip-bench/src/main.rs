@@ -69,6 +69,34 @@ struct Args {
     #[arg(long)]
     archives: bool,
 
+    /// Compare archive create/extract with libarchive (bsdtar) and 7zz.
+    #[arg(long)]
+    compare_archives: bool,
+
+    /// Formats for --compare-archives (default: tar,tar.gz,zip,7z).
+    #[arg(long, value_delimiter = ',')]
+    archive_format: Option<Vec<String>>,
+
+    /// Measure one-shot vs streaming gzip peak RSS across input sizes.
+    #[arg(long)]
+    memory_scaling: bool,
+
+    /// Input sizes in MiB for --memory-scaling (default: 1,16,64).
+    #[arg(long, value_delimiter = ',')]
+    memory_sizes: Option<Vec<u64>>,
+
+    /// Internal worker mode used for child-process RSS measurement.
+    #[arg(long, hide = true)]
+    archive_worker: bool,
+
+    /// Internal worker mode for memory-scaling child processes.
+    #[arg(long, hide = true)]
+    memory_worker: bool,
+
+    /// Arguments for the internal worker modes.
+    #[arg(hide = true, value_name = "ARG")]
+    worker_args: Vec<String>,
+
     /// Compare each codec against its reference CLI (xz, zstd, brotli,
     /// gzip, bzip2, lz4, 7zz, ...) with the corpus concatenated into one
     /// stream. Codecs without a reference CLI still report their row.
@@ -183,8 +211,129 @@ fn run_diff(files: &[String]) -> i32 {
     }
 }
 
+fn print_archive_rows(rows: &[omnizip_bench::archive_compare::ArchiveCompareRow], format: &Format) {
+    match format {
+        Format::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(rows)
+                    .unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
+            );
+        }
+        _ => {
+            println!(
+                "{:<8} {:<20} {:<7} {:>10} {:>10} {:>9} {:>9} {:>8} {:>6}",
+                "FORMAT", "TOOL", "MODE", "INPUT", "OUTPUT", "MiB/s", "RSS KiB", "DET", "OK"
+            );
+            for r in rows {
+                if !r.error.is_empty() {
+                    println!(
+                        "{:<8} {:<20} {:<7} ERROR: {}",
+                        r.format, r.tool, r.mode, r.error
+                    );
+                    continue;
+                }
+                println!(
+                    "{:<8} {:<20} {:<7} {:>10} {:>10} {:>9.1} {:>9} {:>8} {:>6}",
+                    r.format,
+                    r.tool,
+                    r.mode,
+                    r.input_bytes,
+                    r.output_bytes
+                        .map_or_else(|| "-".to_string(), |v| v.to_string()),
+                    r.mib_s,
+                    r.peak_rss_kb
+                        .map_or_else(|| "-".to_string(), |v| v.to_string()),
+                    r.deterministic
+                        .map_or_else(|| "-".to_string(), |v| v.to_string()),
+                    r.roundtrip_ok
+                        .map_or_else(|| "-".to_string(), |v| v.to_string()),
+                );
+            }
+        }
+    }
+}
+
+fn print_memory_rows(rows: &[omnizip_bench::archive_compare::MemoryRow], format: &Format) {
+    match format {
+        Format::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(rows)
+                    .unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
+            );
+        }
+        _ => {
+            println!(
+                "{:<18} {:>8} {:>10} {:>9} {:>9}",
+                "OPERATION", "MiB", "ms", "MiB/s", "RSS KiB"
+            );
+            for r in rows {
+                println!(
+                    "{:<18} {:>8} {:>10.1} {:>9.1} {}",
+                    r.operation,
+                    r.input_mib,
+                    r.wall_ms,
+                    r.mib_s,
+                    r.peak_rss_kb
+                        .map_or_else(|| r.note.clone(), |v| v.to_string()),
+                );
+            }
+        }
+    }
+}
+
 fn main() {
     let args = Args::parse();
+
+    if args.archive_worker {
+        if args.worker_args.len() != 4 {
+            eprintln!("archive worker expects: <format> <mode> <input> <output>");
+            std::process::exit(2);
+        }
+        let result = omnizip_bench::archive_compare::run_archive_worker(
+            &args.worker_args[0],
+            &args.worker_args[1],
+            std::path::Path::new(&args.worker_args[2]),
+            std::path::Path::new(&args.worker_args[3]),
+        );
+        if let Err(e) = result {
+            eprintln!("archive worker error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if args.memory_worker {
+        if args.worker_args.len() != 2 {
+            eprintln!("memory worker expects: <operation> <bytes>");
+            std::process::exit(2);
+        }
+        let bytes: usize = args.worker_args[1].parse().unwrap_or(0);
+        if let Err(e) =
+            omnizip_bench::archive_compare::run_memory_worker(&args.worker_args[0], bytes)
+        {
+            eprintln!("memory worker error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if args.compare_archives {
+        let formats = args
+            .archive_format
+            .unwrap_or_else(|| vec!["tar".into(), "tar.gz".into(), "zip".into(), "7z".into()]);
+        let rows = omnizip_bench::archive_compare::run_archive_compare(&formats, args.iterations);
+        print_archive_rows(&rows, &args.format);
+        return;
+    }
+
+    if args.memory_scaling {
+        let sizes = args.memory_sizes.unwrap_or_else(|| vec![1, 16, 64]);
+        let rows = omnizip_bench::archive_compare::run_memory_scaling(&sizes, args.iterations);
+        print_memory_rows(&rows, &args.format);
+        return;
+    }
 
     if args.diff {
         let files: Vec<String> = std::env::args().skip(2).collect();
