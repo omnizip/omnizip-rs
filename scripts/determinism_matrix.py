@@ -73,8 +73,11 @@ def main():
     vectors = json.loads((ROOT / "tests/determinism/runtime_vectors.json").read_text())
     runtimes = {}
     missing = []
-    if args.rust_helper and Path(args.rust_helper).exists():
-        runtimes["rust"] = lambda c, l, d: rust_encode(args.rust_helper, c, l, d)
+    rust_helper = Path(args.rust_helper) if args.rust_helper else None
+    if rust_helper is not None and not rust_helper.exists() and Path(f"{rust_helper}.exe").exists():
+        rust_helper = Path(f"{rust_helper}.exe")
+    if rust_helper is not None and rust_helper.exists():
+        runtimes["rust"] = lambda c, l, d: rust_encode(rust_helper, c, l, d)
     else:
         missing.append("rust")
     try:
