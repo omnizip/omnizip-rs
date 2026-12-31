@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Unify determinism vector error types by @[object]
+- Format determinism vector example by @[object]
+- Use a library-matched Rust helper for determinism matrix vectors by @[object]
+- Fix zero-run regression test inputs to match the clamped-refill hang by @[object]
+- Use explicit format arguments in zstd table error messages by @[object]
+- Harden Zstd 1.6 decoder paths and document SOTA 2027 review by @[object]
+- Harden header arithmetic and OLE directory walk against crafted archives by @[object]
+- Fuzz archive parsers and extraction walker; add hostile-corpus regressions by @[object]
+- Import ArchiveWriter trait in extraction policy tests by @[object]
+- Harden extraction policy: entry count, ratio grace, collisions, shared budget by @[object]
+- Add 7z ARM64/ARMThumb filters and encrypted ZIPX tests; document remaining filters by @[object]
+- Read legacy ZIP Zstandard method 20 entries by @[object]
+- Fix simd-huffman standalone feature build by @[object]
+
+### Other
+
 - Rename nested extraction feature to extraction by @[object]
 
 ### Other
