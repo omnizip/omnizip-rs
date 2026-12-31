@@ -282,6 +282,7 @@ jobs:
               extraction_archive extraction_recursive extraction_testsuite
               bzip2_round_trip codecs_tree_mf zstd_seq_exec_match_copy
               zstd_seq_split_env zstd_warm zstd_z315_regression
+              zstd_1_6_regressions
           - name: integration-containers
             tests: >-
               ole_msi_extract par2_par2cmdline_interop rar_corpus rar_interop
