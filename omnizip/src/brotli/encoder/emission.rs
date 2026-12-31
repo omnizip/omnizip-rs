@@ -1025,7 +1025,7 @@ pub(crate) fn emit_metablock_from_commands(
     write_varlen_uint8(bw, nbltypes_l - 1); // NBLTYPESL
     let mut lit_bt_wire: Vec<(u32, u8)> = Vec::new();
     let mut lit_bl_wire: Vec<(u32, u8)> = Vec::new();
-    let mut lit_type_codes: Vec<u8> = Vec::new();
+    let mut lit_type_codes: Vec<u16> = Vec::new();
     if nbltypes_l > 1 {
         let (bt, bl, tcs) =
             write_block_switch_header(bw, nbltypes_l, &lit_block_len, &lit_block_types);
@@ -1042,7 +1042,7 @@ pub(crate) fn emit_metablock_from_commands(
     write_varlen_uint8(bw, nbltypes_c - 1); // NBLTYPESI
     let mut cmd_bt_wire: Vec<(u32, u8)> = Vec::new();
     let mut cmd_bl_wire: Vec<(u32, u8)> = Vec::new();
-    let mut cmd_type_codes: Vec<u8> = Vec::new();
+    let mut cmd_type_codes: Vec<u16> = Vec::new();
     if nbltypes_c > 1 {
         let (bt, bl, tcs) =
             write_block_switch_header(bw, nbltypes_c, &cmd_block_len, &cmd_block_types);
@@ -1212,7 +1212,7 @@ pub(crate) fn emit_metablock_from_commands(
     write_varlen_uint8(bw, nbltypes_d - 1); // NBLTYPESD
     let mut dist_bt_wire: Vec<(u32, u8)> = Vec::new();
     let mut dist_bl_wire: Vec<(u32, u8)> = Vec::new();
-    let mut dist_type_codes: Vec<u8> = Vec::new();
+    let mut dist_type_codes: Vec<u16> = Vec::new();
     if nbltypes_d > 1 {
         let (bt, bl, tcs) =
             write_block_switch_header(bw, nbltypes_d, &dist_block_len, &dist_block_types);
@@ -1867,7 +1867,7 @@ pub(crate) fn emit_metablock_from_commands(
             let new_type = *cmd_block_types
                 .get(next_switch)
                 .unwrap_or(&(next_switch as u8)) as usize;
-            let tc = usize::from(*cmd_type_codes.get(next_switch).unwrap_or(&0u8));
+            let tc = usize::from(*cmd_type_codes.get(next_switch).unwrap_or(&0u16));
             let (bt_code, bt_len) = cmd_bt_wire[tc];
             bw.write_bits(bt_code, u32::from(bt_len));
             let (c, extra, nbits) = block_length_code(cmd_block_len[next_switch]);
@@ -1973,7 +1973,7 @@ pub(crate) fn emit_metablock_from_commands(
                         bw.out.len() * 8 + bw.nbits as usize
                     );
                     }
-                    let tc = usize::from(*lit_type_codes.get(lit_next_switch).unwrap_or(&0u8));
+                    let tc = usize::from(*lit_type_codes.get(lit_next_switch).unwrap_or(&0u16));
                     let (bt_code, bt_len) = lit_bt_wire[tc];
                     bw.write_bits(bt_code, u32::from(bt_len));
                     let (c, extra, nbits) = block_length_code(lit_block_len[lit_next_switch]);
@@ -2055,7 +2055,7 @@ pub(crate) fn emit_metablock_from_commands(
                             .unwrap_or(&(dist_next_switch as u8))
                             as usize;
                         let tc =
-                            usize::from(*dist_type_codes.get(dist_next_switch).unwrap_or(&0u8));
+                            usize::from(*dist_type_codes.get(dist_next_switch).unwrap_or(&0u16));
                         let (bt_code, bt_len) = dist_bt_wire[tc];
                         bw.write_bits(bt_code, u32::from(bt_len));
                         let (c, extra, nbits) = block_length_code(dist_block_len[dist_next_switch]);

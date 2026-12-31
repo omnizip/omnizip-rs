@@ -6996,12 +6996,15 @@ pub(crate) fn write_block_switch_header(
     nbltypes: u32,
     block_lens: &[u32],
     block_types: &[u8],
-) -> (Vec<(u32, u8)>, Vec<(u32, u8)>, Vec<u8>) {
+) -> (Vec<(u32, u8)>, Vec<(u32, u8)>, Vec<u16>) {
     let bt_alphabet = 2 + nbltypes as usize;
     let mut bt_freq = vec![0u32; bt_alphabet];
     let mut last_type: usize = 1;
     let mut second_last_type: usize = 0;
-    let mut type_codes: Vec<u8> = Vec::with_capacity(block_types.len());
+    // Codes are 0, 1, or type + 2; with up to 256 block types the
+    // explicit form reaches 257, so keep u16 (a u8 wrapped type 254's
+    // code 256 to 0 and desynced the decoder).
+    let mut type_codes: Vec<u16> = Vec::with_capacity(block_types.len());
     for (i, &ty) in block_types.iter().enumerate() {
         let ty = usize::from(ty);
         let code = if ty == last_type + 1 {
@@ -7013,7 +7016,7 @@ pub(crate) fn write_block_switch_header(
         };
         second_last_type = last_type;
         last_type = ty;
-        type_codes.push(code as u8);
+        type_codes.push(code as u16);
         if i != 0 {
             bt_freq[code] += 1;
         }
@@ -7959,6 +7962,16 @@ mod cluster_debug_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn block_switch_type_codes_keep_values_above_255() {
+        let mut bw = BitWriter::new();
+        let (_, _, codes) = write_block_switch_header(&mut bw, 255, &[10, 10, 10], &[0, 254, 1]);
+        assert_eq!(codes, vec![0, 256, 3]);
+        let mut bw = BitWriter::new();
+        let (_, _, codes) = write_block_switch_header(&mut bw, 256, &[10, 10], &[0, 255]);
+        assert_eq!(codes, vec![0, 257]);
     }
 
     #[test]
