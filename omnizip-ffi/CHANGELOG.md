@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Harden extraction policy: entry count, ratio grace, collisions, shared budget by @[object]
+
 ### Fixed
 
 - Read the PPMd7 size from the 14-byte container header by @[object]
