@@ -1,4 +1,4 @@
-//! Error types for the omnizip::nested crate.
+//! Error types for recursive archive extraction.
 
 use thiserror::Error;
 

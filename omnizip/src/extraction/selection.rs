@@ -2,8 +2,8 @@
 //! explicit relative paths or a glob filter, matched against the
 //! archive-relative paths produced by the walker.
 
-use crate::nested::error::{Error, Result};
-use crate::nested::walker::{extract_recursive, ExtractedFile};
+use crate::extraction::error::{Error, Result};
+use crate::extraction::walker::{extract_recursive, ExtractedFile};
 
 /// Select files by exact relative path, in the order requested.
 ///

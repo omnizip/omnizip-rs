@@ -148,7 +148,7 @@ jobs:
         run: |
           set -euo pipefail
           for f in codecs checksum crypto crypto-sha1 crypto-aes crypto-md5 filters lzma \
-                   par2 xar zip rar sevenzip rpm nested cab chm hlp lit kwaj oab szdd installshield; do
+                   par2 xar zip rar sevenzip rpm extraction cab chm hlp lit kwaj oab szdd installshield; do
             echo "::group::$f"
             cargo check -q -p omnizip --no-default-features --features "$f"
             echo "::endgroup::"
@@ -243,7 +243,7 @@ jobs:
           - name: containers-b
             unit: "--lib -- iso:: xar:: ole:: par2:: rar::"
           - name: formats
-            unit: "--lib -- cab:: chm:: hlp:: lit:: kwaj:: oab:: szdd:: installshield:: format_support:: nested::"
+            unit: "--lib -- cab:: chm:: hlp:: lit:: kwaj:: oab:: szdd:: installshield:: format_support:: extraction::"
           - name: integration-formats
             tests: >-
               cab_lzx cab_mszip cab_quantum cab_stored cab_writer
@@ -251,7 +251,7 @@ jobs:
               cab_salvage cab_search cab_testsuite chm chm_writer hlp
               hlp_writer installshield lit lit_writer kwaj_szdd_oab
               format_fuzz_smoke format_tools
-              nested_archive nested_recursive nested_testsuite
+              extraction_archive extraction_recursive extraction_testsuite
               bzip2_round_trip codecs_tree_mf zstd_seq_exec_match_copy
               zstd_seq_split_env zstd_warm zstd_z315_regression
           - name: integration-containers
@@ -298,13 +298,13 @@ jobs:
         shell: bash
         env:
           CAB_TESTSUITE_DIR: ${{ github.workspace }}/../cab-testsuite
-          NESTED_TESTSUITE_DIR: ${{ github.workspace }}/../nested-testsuite
+          EXTRACTION_TESTSUITE_DIR: ${{ github.workspace }}/../extraction-testsuite
         run: |
           # Corpus fixtures for container-format conformance tests; the
           # tests skip when the clone fails, so a corpus outage must not
           # block codec CI. The upstream fixture repos are still named
           # cabriolet-testsuite / excavate-testsuite.
-          git -c core.autocrlf=false clone --depth 1 https://github.com/omnizip/excavate-testsuite ../nested-testsuite \
+          git -c core.autocrlf=false clone --depth 1 https://github.com/omnizip/excavate-testsuite ../extraction-testsuite \
             || echo "corpus clone failed; corpus tests will skip"
           git -c core.autocrlf=false clone --depth 1 https://github.com/omnizip/cabriolet-testsuite ../cab-testsuite \
             || echo "corpus clone failed; corpus tests will skip"

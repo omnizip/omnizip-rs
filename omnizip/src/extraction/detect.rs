@@ -1,4 +1,4 @@
-//! Archive magic-byte detection, mirroring the Ruby omnizip::nested `FileMagic`.
+//! Archive magic-byte detection, mirroring the Ruby extraction reference.
 
 /// Signature: (offset, magic, format name).
 pub const SIGNATURES: &[(&str, usize, &[u8])] = &[

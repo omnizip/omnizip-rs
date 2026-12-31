@@ -3,7 +3,7 @@
 > **Note (2026-12-21):** the workspace was consolidated into a single
 > `omnizip` crate with one module per family (ADR-0011). Paths below map
 > `omnizip-foo/` → `omnizip/src/foo/` and `omnizip::foo` modules;
-> cabriolet → top-level format modules (`omnizip::{cab,chm,hlp,lit,kwaj,szdd,oab,installshield}`), excavate-rs → `omnizip::nested`.
+> cabriolet → top-level format modules (`omnizip::{cab,chm,hlp,lit,kwaj,szdd,oab,installshield}`), excavate-rs → `omnizip::extraction`.
 > Per-crate changelogs are archived in `docs/history/crates/`.
 
 **Last updated:** 2026-12-21

@@ -1,11 +1,11 @@
-#![cfg(feature = "nested")]
+#![cfg(feature = "extraction")]
 //! Filesystem Archive API tests: target-directory policy and selection.
 
-use omnizip::nested::{Archive, Error};
+use omnizip::extraction::{Archive, Error};
 use std::path::PathBuf;
 
 fn examples_dir() -> PathBuf {
-    std::env::var_os("NESTED_EXAMPLES_DIR")
+    std::env::var_os("EXTRACTION_EXAMPLES_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../omnizip/spec/examples/archives")
@@ -24,7 +24,7 @@ fn example(name: &str) -> Option<PathBuf> {
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "omnizip-nested-{tag}-{}-{}",
+        "omnizip-extraction-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
