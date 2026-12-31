@@ -82,3 +82,55 @@ omnizip = { path = "../../omnizip" }
 # libfuzzer-sys brings in `unsafe` internally but our code stays safe.
 [target.'cfg(fuzzing)'.dependencies]
 libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "zip"
+path = "targets/zip.rs"
+
+[[bin]]
+name = "tar"
+path = "targets/tar.rs"
+
+[[bin]]
+name = "sevenzip"
+path = "targets/sevenzip.rs"
+
+[[bin]]
+name = "rar"
+path = "targets/rar.rs"
+
+[[bin]]
+name = "cab"
+path = "targets/cab.rs"
+
+[[bin]]
+name = "chm"
+path = "targets/chm.rs"
+
+[[bin]]
+name = "hlp"
+path = "targets/hlp.rs"
+
+[[bin]]
+name = "lit"
+path = "targets/lit.rs"
+
+[[bin]]
+name = "ole_msi"
+path = "targets/ole_msi.rs"
+
+[[bin]]
+name = "iso"
+path = "targets/iso.rs"
+
+[[bin]]
+name = "xar"
+path = "targets/xar.rs"
+
+[[bin]]
+name = "rpm"
+path = "targets/rpm.rs"
+
+[[bin]]
+name = "extraction"
+path = "targets/extraction.rs"
