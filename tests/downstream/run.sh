@@ -37,7 +37,7 @@ echo "==> adapting LimniFS to the single omnizip crate ($WORKSPACE/omnizip)"
 # mid-migration, so a manifest may name both the per-module crates and
 # the consolidated `omnizip` crate (a multi-line entry): every omnizip
 # dependency entry is dropped and replaced by one path dependency, and
-# feature-array `dep:omnizip-*` entries are removed.
+# feature-array `dep:omnizip` / `dep:omnizip-*` entries are removed.
 python3 - "$CLONE" "$WORKSPACE" <<'PY'
 import os, re, sys
 
@@ -54,9 +54,9 @@ pat = re.compile(r"\bomnizip_(" + "|".join(sorted(modules)) + r")::")
 # A dependency entry for either the consolidated crate or any per-module
 # crate (inline tables can span lines, e.g. `features = [\n ... ]`).
 dep = re.compile(r"^omnizip(?:-[a-z0-9-]+)?\s*=")
-dep_ref_head = re.compile(r'"dep:omnizip-[a-z0-9-]+"\s*,\s*')
-dep_ref_tail = re.compile(r',\s*"dep:omnizip-[a-z0-9-]+"')
-dep_ref_only = re.compile(r'"dep:omnizip-[a-z0-9-]+"')
+dep_ref_head = re.compile(r'"dep:omnizip(?:-[a-z0-9-]+)?"\s*,\s*')
+dep_ref_tail = re.compile(r',\s*"dep:omnizip(?:-[a-z0-9-]+)?"')
+dep_ref_only = re.compile(r'"dep:omnizip(?:-[a-z0-9-]+)?"')
 dep_ref_slash = re.compile(r'"omnizip-[a-z0-9-]+/')
 
 
