@@ -277,3 +277,150 @@ fn symlink_escape_opt_out_restores_old_behavior() {
     assert!(std::fs::symlink_metadata(out.join("evil")).is_ok());
     let _ = std::fs::remove_dir_all(&out);
 }
+
+fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let o = opts();
+    let mut w = omnizip::zip::ZipWriter::new();
+    for (name, data) in entries {
+        w.add_file(&NewEntry::file(*name, &o), data, &o).unwrap();
+    }
+    w.finish_bytes().unwrap()
+}
+
+#[test]
+fn rejects_duplicate_zip_entry_paths() {
+    let out = temp_dir("dup");
+    let bytes = zip_with(&[("dup.txt", b"first"), ("dup.txt", b"second")]);
+    let mut r = omnizip::zip::ZipReader::from_bytes(&bytes).unwrap();
+    let err = r
+        .extract_to(&out, &SecurityPolicy::default())
+        .expect_err("duplicate entry path must be rejected");
+    assert!(err.to_string().contains("duplicate entry path"), "{err}");
+    let _ = std::fs::remove_dir_all(&out);
+
+    // Explicit opt-out restores last-wins extraction.
+    let out = temp_dir("dup-ok");
+    let permissive = SecurityPolicy {
+        allow_duplicate_paths: true,
+        ..SecurityPolicy::default()
+    };
+    let mut r = omnizip::zip::ZipReader::from_bytes(&bytes).unwrap();
+    r.extract_to(&out, &permissive).unwrap();
+    assert_eq!(std::fs::read(out.join("dup.txt")).unwrap(), b"second");
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn rejects_case_colliding_zip_entry_paths() {
+    let out = temp_dir("case");
+    let bytes = zip_with(&[("README.txt", b"upper"), ("readme.txt", b"lower")]);
+    let mut r = omnizip::zip::ZipReader::from_bytes(&bytes).unwrap();
+    let err = r
+        .extract_to(&out, &SecurityPolicy::default())
+        .expect_err("case-insensitive collision must be rejected");
+    assert!(err.to_string().contains("case collision"), "{err}");
+    let _ = std::fs::remove_dir_all(&out);
+
+    let out = temp_dir("case-ok");
+    let permissive = SecurityPolicy {
+        allow_case_collisions: true,
+        ..SecurityPolicy::default()
+    };
+    let mut r = omnizip::zip::ZipReader::from_bytes(&bytes).unwrap();
+    r.extract_to(&out, &permissive).unwrap();
+    // On case-insensitive hosts (macOS default) the two names alias the
+    // same directory entry; only require that extraction succeeds and
+    // the path is present.
+    assert!(out.join("README.txt").exists());
+    assert!(out.join("readme.txt").exists());
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn rejects_archives_over_entry_count_limit() {
+    let out = temp_dir("count");
+    let bytes = zip_with(&[("a", b"1"), ("b", b"2"), ("c", b"3")]);
+    let strict = SecurityPolicy {
+        max_entry_count: Some(2),
+        ..SecurityPolicy::default()
+    };
+    let mut r = omnizip::zip::ZipReader::from_bytes(&bytes).unwrap();
+    let err = r
+        .extract_to(&out, &strict)
+        .expect_err("entry count over limit must be rejected");
+    assert!(err.to_string().contains("entry limit"), "{err}");
+    let _ = std::fs::remove_dir_all(&out);
+
+    let out = temp_dir("count-ok");
+    let unlimited = SecurityPolicy {
+        max_entry_count: None,
+        ..SecurityPolicy::default()
+    };
+    let mut r = omnizip::zip::ZipReader::from_bytes(&bytes).unwrap();
+    r.extract_to(&out, &unlimited).unwrap();
+    for name in ["a", "b", "c"] {
+        assert!(out.join(name).exists());
+    }
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn enforces_cumulative_total_size_not_just_per_entry() {
+    let out = temp_dir("total");
+    let a = [b'A'; 600];
+    let b = [b'B'; 600];
+    let bytes = zip_with(&[("a.bin", &a), ("b.bin", &b)]);
+    let policy = SecurityPolicy {
+        max_entry_size: Some(1000),
+        max_total_size: Some(1000),
+        max_ratio: None,
+        ..SecurityPolicy::default()
+    };
+    let mut r = omnizip::zip::ZipReader::from_bytes(&bytes).unwrap();
+    let err = r
+        .extract_to(&out, &policy)
+        .expect_err("two 600-byte entries exceed the 1000-byte total budget");
+    assert!(err.to_string().contains("1000-byte budget"), "{err}");
+    let _ = std::fs::remove_dir_all(&out);
+
+    // Each entry fits and the total fits under a 1200-byte budget.
+    let out = temp_dir("total-ok");
+    let policy = SecurityPolicy {
+        max_total_size: Some(1200),
+        ..policy
+    };
+    let mut r = omnizip::zip::ZipReader::from_bytes(&bytes).unwrap();
+    r.extract_to(&out, &policy).unwrap();
+    assert_eq!(std::fs::read(out.join("a.bin")).unwrap().len(), 600);
+    assert_eq!(std::fs::read(out.join("b.bin")).unwrap().len(), 600);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn ratio_guard_has_a_grace_floor_in_extract_to() {
+    let policy = SecurityPolicy {
+        max_ratio: Some(2),
+        ratio_grace_bytes: 1024,
+        max_entry_size: None,
+        max_total_size: None,
+        ..SecurityPolicy::default()
+    };
+    // Tiny high-ratio entry: under the grace floor, must extract.
+    let out = temp_dir("ratio-small");
+    let small = zip_with(&[("tiny.bin", &[0u8; 100])]);
+    let mut r = omnizip::zip::ZipReader::from_bytes(&small).unwrap();
+    r.extract_to(&out, &policy).unwrap();
+    assert_eq!(std::fs::read(out.join("tiny.bin")).unwrap().len(), 100);
+    let _ = std::fs::remove_dir_all(&out);
+
+    // Large high-ratio entry: above the floor and over the ratio cap.
+    let out = temp_dir("ratio-big");
+    let big = zip_with(&[("bomb.bin", &[0u8; 4096])]);
+    let mut r = omnizip::zip::ZipReader::from_bytes(&big).unwrap();
+    let err = r
+        .extract_to(&out, &policy)
+        .expect_err("high ratio above grace floor must be rejected");
+    assert!(err.to_string().contains("compression ratio"), "{err}");
+    assert!(!out.join("bomb.bin").exists());
+    let _ = std::fs::remove_dir_all(&out);
+}

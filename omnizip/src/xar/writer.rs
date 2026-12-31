@@ -478,8 +478,8 @@ mod compression_and_hardlink_tests {
     fn extracts_hardlinks_after_regular_targets() {
         let opts = WriteOptions::deterministic();
         let mut w = XarWriter::new().with_compression(XarCompression::None);
-        w.add_file(&NewEntry::file("a-link", &opts), b"", &opts)
-            .unwrap();
+        // The hard link shares no path with the regular target; the
+        // duplicate-path guard rejects a second entry named a-link.
         w.add_hardlink(&NewEntry::hardlink("a-link", "z-target", &opts), &opts)
             .unwrap();
         w.add_file(&NewEntry::file("z-target", &opts), b"hard target", &opts)

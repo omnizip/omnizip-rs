@@ -117,7 +117,9 @@ pub mod zstd;
 /// The common traits and types for codecs and archive containers.
 pub mod prelude {
     #[cfg(feature = "archive_core")]
-    pub use crate::archive_core::security::SecurityPolicy;
+    pub use crate::archive_core::security::{
+        ExtractionBudget, PathCollisionTracker, SecurityPolicy,
+    };
     #[cfg(feature = "archive_core")]
     pub use crate::archive_core::{
         ArchiveEntry, ArchiveError, ArchiveReader, ArchiveWriter, EntryKind, NewEntry, WriteOptions,

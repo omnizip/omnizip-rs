@@ -14,4 +14,7 @@ pub use archive::Archive;
 pub use detect::detect_bytes;
 pub use error::{Error, Result};
 pub use selection::{extract_selected, fnmatch, select_files, select_filter};
-pub use walker::{extract_once, extract_recursive, ExtractedFile};
+pub use walker::{
+    extract_once, extract_once_with_policy, extract_recursive, extract_recursive_with_policy,
+    ExtractedFile,
+};

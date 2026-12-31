@@ -173,6 +173,7 @@ pub trait ArchiveReader {
         policy: &security::SecurityPolicy,
     ) -> Result<(), ArchiveError> {
         let entries = self.entries()?;
+        let (sanitized, budget) = prepare_extraction(&entries, policy)?;
         // Serialized path through the SHARED security helper — the
         // same write_entry_secured the parallel extractor uses.
         // Symlinks stay ordered after their containing entries in
@@ -182,20 +183,68 @@ pub trait ArchiveReader {
             if matches!(entry.kind, EntryKind::HardLink(_)) {
                 continue;
             }
+            let Some(safe) = sanitized[index].as_deref() else {
+                continue;
+            };
             if matches!(entry.kind, EntryKind::Directory | EntryKind::Symlink(_)) {
-                write_entry_secured(output_dir, policy, entry, None)?;
+                write_entry_secured(output_dir, policy, &budget, safe, entry, None)?;
             } else {
                 let data = self.read_entry(index)?;
-                write_entry_secured(output_dir, policy, entry, Some(&data))?;
+                write_entry_secured(output_dir, policy, &budget, safe, entry, Some(&data))?;
             }
         }
-        for entry in &entries {
+        for (entry, safe) in entries.iter().zip(&sanitized) {
             if matches!(entry.kind, EntryKind::HardLink(_)) {
-                write_entry_secured(output_dir, policy, entry, None)?;
+                if let Some(safe) = safe.as_deref() {
+                    write_entry_secured(output_dir, policy, &budget, safe, entry, None)?;
+                }
             }
         }
         Ok(())
     }
+}
+
+/// Entry-name pre-pass shared by [`ArchiveReader::extract_to`] and
+/// [`extract_parallel`]: charges the entry count, sanitizes every name,
+/// and enforces the duplicate-path / case-collision rules BEFORE any
+/// filesystem write. Returns the sanitized name per entry (`None` for
+/// root-denoting entries to skip) and the shared budget, armed with
+/// the archive's declared compressed size when every data entry
+/// records one.
+fn prepare_extraction(
+    entries: &[ArchiveEntry],
+    policy: &security::SecurityPolicy,
+) -> Result<(Vec<Option<String>>, security::ExtractionBudget), ArchiveError> {
+    let budget = security::ExtractionBudget::new();
+    budget.charge_entries(policy, entries.len() as u64)?;
+    let mut tracker = security::PathCollisionTracker::new();
+    let mut sanitized = Vec::with_capacity(entries.len());
+    let mut compressed_total = Some(0u64);
+    for entry in entries {
+        let safe = policy.sanitize_entry(&entry.name)?;
+        if let Some(path) = &safe {
+            tracker.register(policy, path)?;
+        }
+        if matches!(
+            entry.kind,
+            EntryKind::Directory | EntryKind::Symlink(_) | EntryKind::HardLink(_)
+        ) {
+            // Control entries produce no decompressed payload; their
+            // compressed size is not part of the ratio denominator.
+        } else {
+            match (entry.compressed_size, compressed_total.as_mut()) {
+                (Some(compressed), Some(total)) => {
+                    *total = total.saturating_add(compressed);
+                }
+                _ => compressed_total = None,
+            }
+        }
+        sanitized.push(safe);
+    }
+    if let Some(total) = compressed_total {
+        budget.set_input_bytes(total);
+    }
+    Ok((sanitized, budget))
 }
 
 /// Write one entry under `output_dir`, behind the full security
@@ -206,22 +255,21 @@ pub trait ArchiveReader {
 fn write_entry_secured(
     output_dir: &Path,
     policy: &security::SecurityPolicy,
+    budget: &security::ExtractionBudget,
+    safe: &str,
     entry: &ArchiveEntry,
     data: Option<&[u8]>,
 ) -> Result<(), ArchiveError> {
-    let Some(safe) = policy.sanitize_entry(&entry.name)? else {
-        return Ok(());
-    };
-    let dest = output_dir.join(&safe);
+    let dest = output_dir.join(safe);
     if !policy.allow_symlink_escape {
-        ensure_no_symlink_ancestor(output_dir, &safe)?;
+        ensure_no_symlink_ancestor(output_dir, safe)?;
     }
     match entry.kind {
         EntryKind::Directory => {
             std::fs::create_dir_all(&dest).map_err(|e| ArchiveError::io("create_dir", &dest, e))?;
         }
         EntryKind::Symlink(ref target) => {
-            policy.validate_symlink_target(target, &safe)?;
+            policy.validate_symlink_target(target, safe)?;
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| ArchiveError::io("mkdir", parent, e))?;
@@ -257,6 +305,7 @@ fn write_entry_secured(
                     .map_err(|e| ArchiveError::io("mkdir", parent, e))?;
             }
             policy.check_decompression_budget(data.len() as u64, entry)?;
+            budget.charge_bytes(policy, &entry.name, data.len() as u64)?;
             std::fs::write(&dest, data).map_err(|e| ArchiveError::io("write", &dest, e))?;
         }
     }
@@ -304,11 +353,14 @@ pub fn extract_parallel<R: ParallelReader + Sync>(
     // completes (and any `&mut` reader use ends) before threads
     // begin.
     std::fs::create_dir_all(output_dir).map_err(|e| ArchiveError::io("mkdir", output_dir, e))?;
+    let (sanitized, budget) = prepare_extraction(entries, policy)?;
 
     // Serialized directory pre-pass, in entry order.
-    for entry in entries {
+    for (entry, safe) in entries.iter().zip(&sanitized) {
         if matches!(entry.kind, EntryKind::Directory) {
-            write_entry_secured(output_dir, policy, entry, None)?;
+            if let Some(safe) = safe.as_deref() {
+                write_entry_secured(output_dir, policy, &budget, safe, entry, None)?;
+            }
         }
     }
 
@@ -325,12 +377,24 @@ pub fn extract_parallel<R: ParallelReader + Sync>(
         .collect();
     if threads <= 1 || files.len() <= 1 {
         for &index in &files {
+            let Some(safe) = sanitized[index].as_deref() else {
+                continue;
+            };
             let data = reader.read_entry_shared(index)?;
-            write_entry_secured(output_dir, policy, &entries[index], Some(&data))?;
+            write_entry_secured(
+                output_dir,
+                policy,
+                &budget,
+                safe,
+                &entries[index],
+                Some(&data),
+            )?;
         }
-        for entry in entries {
+        for (entry, safe) in entries.iter().zip(&sanitized) {
             if matches!(entry.kind, EntryKind::HardLink(_)) {
-                write_entry_secured(output_dir, policy, entry, None)?;
+                if let Some(safe) = safe.as_deref() {
+                    write_entry_secured(output_dir, policy, &budget, safe, entry, None)?;
+                }
             }
         }
         return Ok(());
@@ -339,6 +403,8 @@ pub fn extract_parallel<R: ParallelReader + Sync>(
     let workers = threads.min(files.len());
     let per = files.len().div_ceil(workers);
     let mut failures: Vec<Option<ArchiveError>> = (0..files.len()).map(|_| None).collect();
+    let sanitized_ref = &sanitized;
+    let budget_ref = &budget;
     std::thread::scope(|scope| {
         let handles: Vec<_> = failures
             .chunks_mut(per)
@@ -346,12 +412,17 @@ pub fn extract_parallel<R: ParallelReader + Sync>(
             .map(|(slot, chunk)| {
                 scope.spawn(move || {
                     for (slot, &index) in slot.iter_mut().zip(chunk) {
+                        let Some(safe) = sanitized_ref[index].as_deref() else {
+                            continue;
+                        };
                         *slot = reader
                             .read_entry_shared(index)
                             .and_then(|data| {
                                 write_entry_secured(
                                     output_dir,
                                     policy,
+                                    budget_ref,
+                                    safe,
                                     &entries[index],
                                     Some(&data),
                                 )
@@ -371,9 +442,11 @@ pub fn extract_parallel<R: ParallelReader + Sync>(
             return Err(e);
         }
     }
-    for entry in entries {
+    for (entry, safe) in entries.iter().zip(&sanitized) {
         if matches!(entry.kind, EntryKind::HardLink(_)) {
-            write_entry_secured(output_dir, policy, entry, None)?;
+            if let Some(safe) = safe.as_deref() {
+                write_entry_secured(output_dir, policy, &budget, safe, entry, None)?;
+            }
         }
     }
     Ok(())

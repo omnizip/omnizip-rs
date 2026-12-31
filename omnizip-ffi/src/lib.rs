@@ -353,6 +353,7 @@ pub struct ArchHandle {
     entries: Vec<omnizip::archive_core::ArchiveEntry>,
     last_name: CString,
     last_link: CString,
+    policy: omnizip::archive_core::security::SecurityPolicy,
 }
 
 fn open_archive_reader(
@@ -465,6 +466,7 @@ unsafe fn try_arch_open(
             entries,
             last_name: CString::new("no entry").expect("static"),
             last_link: CString::new("").expect("static"),
+            policy: omnizip::archive_core::security::SecurityPolicy::default(),
         })
     });
     match result {
@@ -798,6 +800,83 @@ pub unsafe extern "C" fn ozip_arch_close(handle: *mut ArchHandle) {
     }
 }
 
+/// C layout for extraction-policy overrides on an [`ArchHandle`].
+///
+/// Optional limits are encoded as signed integers: a negative value
+/// disables that limit, zero or positive sets it. The default policy
+/// (used when this function is never called) enables every guard:
+/// max 100,000 entries, 2 GiB per entry, 4 GiB total, ratio 1000:1
+/// with a 1 MiB grace floor, duplicate and case-collision rejection,
+/// traversal/absolute/symlink-escape rejection.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OzipExtractPolicy {
+    /// Maximum entries; negative disables.
+    pub max_entries: i64,
+    /// Maximum total decompressed bytes; negative disables.
+    pub max_total_size: i64,
+    /// Maximum single-entry decompressed bytes; negative disables.
+    pub max_entry_size: i64,
+    /// Maximum compression ratio; negative disables.
+    pub max_ratio: i64,
+    /// Decompressed-byte grace floor below which the ratio is not enforced.
+    pub ratio_grace_bytes: u64,
+    /// Opt-out bitmask: 1 allow duplicate paths, 2 allow case
+    /// collisions, 4 allow traversal, 8 allow absolute paths, 16 allow
+    /// symlink escape.
+    pub allow_flags: u32,
+}
+
+/// Opt-out flag bit: permit duplicate entry paths.
+pub const OZIP_ALLOW_DUPLICATE_PATHS: u32 = 1;
+/// Opt-out flag bit: permit case-insensitive path collisions.
+pub const OZIP_ALLOW_CASE_COLLISIONS: u32 = 2;
+/// Opt-out flag bit: permit `..` traversal in entry names.
+pub const OZIP_ALLOW_TRAVERSAL: u32 = 4;
+/// Opt-out flag bit: permit absolute entry names.
+pub const OZIP_ALLOW_ABSOLUTE_PATHS: u32 = 8;
+/// Opt-out flag bit: permit symlink targets outside the output tree.
+pub const OZIP_ALLOW_SYMLINK_ESCAPE: u32 = 16;
+
+const fn optional_limit(value: i64) -> Option<u64> {
+    if value < 0 {
+        None
+    } else {
+        Some(value as u64)
+    }
+}
+
+/// Override the extraction security policy for this archive handle
+/// (used by [`ozip_arch_extract_to`]). Returns 0 on success, -1 on a
+/// NULL handle or NULL config.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn ozip_arch_set_extract_policy(
+    handle: *mut ArchHandle,
+    config: *const OzipExtractPolicy,
+) -> i32 {
+    if handle.is_null() || config.is_null() {
+        set_last_error("arch policy: null handle or config".into());
+        return -1;
+    }
+    // SAFETY: caller provides a valid config pointer and live handle.
+    let cfg = unsafe { *config };
+    // SAFETY: handle came from ozip_arch_open and has not been closed.
+    let h = unsafe { &mut *handle };
+    let policy = &mut h.policy;
+    policy.max_entry_count = optional_limit(cfg.max_entries);
+    policy.max_total_size = optional_limit(cfg.max_total_size);
+    policy.max_entry_size = optional_limit(cfg.max_entry_size);
+    policy.max_ratio = optional_limit(cfg.max_ratio);
+    policy.ratio_grace_bytes = cfg.ratio_grace_bytes;
+    policy.allow_duplicate_paths = cfg.allow_flags & OZIP_ALLOW_DUPLICATE_PATHS != 0;
+    policy.allow_case_collisions = cfg.allow_flags & OZIP_ALLOW_CASE_COLLISIONS != 0;
+    policy.allow_traversal = cfg.allow_flags & OZIP_ALLOW_TRAVERSAL != 0;
+    policy.allow_absolute_paths = cfg.allow_flags & OZIP_ALLOW_ABSOLUTE_PATHS != 0;
+    policy.allow_symlink_escape = cfg.allow_flags & OZIP_ALLOW_SYMLINK_ESCAPE != 0;
+    0
+}
+
 /// Extract every entry of the opened archive under `output_dir`
 /// through the shared security boundary (path sanitization, symlink
 /// guards, decompression budget). Returns 0 on success, -1 on error.
@@ -843,7 +922,7 @@ unsafe fn try_arch_extract_to(
         let path = std::path::Path::new(dir);
         std::fs::create_dir_all(path)
             .map_err(|e| format!("arch extract: create dir {}: {e}", path.display()))?;
-        let policy = omnizip::archive_core::security::SecurityPolicy::default();
+        let policy = h.policy.clone();
         h.reader
             .extract_to(path, &policy)
             .map_err(|e| e.to_string())
@@ -4354,5 +4433,50 @@ mod tests {
             "{err}"
         );
         unsafe { ozip_free(ptr, out_len) };
+    }
+
+    #[test]
+    fn arch_extract_policy_knobs_are_enforced() {
+        use std::ffi::CStr;
+        let bytes = zip_archive();
+        let h = unsafe { ozip_arch_open(bytes.as_ptr(), bytes.len(), std::ptr::null()) };
+        assert!(!h.is_null());
+        let dir = std::env::temp_dir().join(format!("ozip-ffi-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cdir = CString::new(dir.to_string_lossy().as_bytes()).unwrap();
+        let mut cfg = OzipExtractPolicy {
+            max_entries: 1,
+            max_total_size: -1,
+            max_entry_size: -1,
+            max_ratio: -1,
+            ratio_grace_bytes: 0,
+            allow_flags: 0,
+        };
+        assert_eq!(unsafe { ozip_arch_set_extract_policy(h, &cfg) }, 0);
+        assert_eq!(unsafe { ozip_arch_extract_to(h, cdir.as_ptr()) }, -1);
+        let err = unsafe { CStr::from_ptr(ozip_last_error()) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(err.contains("entry limit"), "{err}");
+
+        cfg.max_entries = -1;
+        cfg.max_total_size = 1000;
+        assert_eq!(unsafe { ozip_arch_set_extract_policy(h, &cfg) }, 0);
+        assert_eq!(unsafe { ozip_arch_extract_to(h, cdir.as_ptr()) }, -1);
+        let err = unsafe { CStr::from_ptr(ozip_last_error()) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(err.contains("budget"), "{err}");
+
+        cfg.max_total_size = -1;
+        assert_eq!(unsafe { ozip_arch_set_extract_policy(h, &cfg) }, 0);
+        assert_eq!(unsafe { ozip_arch_extract_to(h, cdir.as_ptr()) }, 0);
+        assert!(dir.join("a.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe { ozip_arch_close(h) };
+        assert_eq!(
+            unsafe { ozip_arch_set_extract_policy(std::ptr::null_mut(), &cfg) },
+            -1
+        );
     }
 }
