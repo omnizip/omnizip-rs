@@ -201,12 +201,12 @@ fn decode_stream(
         });
     }
     let backward_size = u32::from_le_bytes([footer[4], footer[5], footer[6], footer[7]]);
-    let index_size = footer_start - index_start;
-    if (backward_size as usize + 1) * 4 != index_size {
+    let backward_bytes = (u64::from(backward_size) + 1) * 4;
+    let index_size = (footer_start - index_start) as u64;
+    if backward_bytes != index_size {
         return Err(LzmaError::Corrupt {
             reason: format!(
-                "XZ footer backward size says {} bytes of index, found {index_size}",
-                (backward_size + 1) * 4
+                "XZ footer backward size says {backward_bytes} bytes of index, found {index_size}"
             ),
         });
     }
@@ -350,7 +350,7 @@ fn decode_block(
             reason: "XZ block header is 0 (index indicator)".into(),
         });
     }
-    let header_size = usize::from(input[0] + 1) * 4;
+    let header_size = (usize::from(input[0]) + 1) * 4;
     if header_size > input.len() {
         return Err(LzmaError::Corrupt {
             reason: format!("XZ block header size {header_size} exceeds input"),
@@ -762,5 +762,17 @@ mod tests {
             format!("{err}").contains("dictionary holds 4096"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn block_header_size_255_does_not_overflow_or_panic() {
+        // Regression for #1024: 0xFF is a legal XZ Block Header Size byte
+        // ((0xFF + 1) * 4 = 1024 bytes). Malformed short input must return
+        // an error rather than overflowing on u8 addition in checked builds.
+        let malformed = [
+            0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x01, 0x69, 0x22, 0xde, 0x36, 0xff, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert!(xz_decompress_with_prefix(&malformed, b"").is_err());
     }
 }
