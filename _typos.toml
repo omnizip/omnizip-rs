@@ -24,4 +24,5 @@ extend-exclude = [
   "omnizip-zstd/src/predef_tables.rs",
   "target/",
   "docs/RFC-7932-brotli.txt",
+  "sbom/",
 ]
