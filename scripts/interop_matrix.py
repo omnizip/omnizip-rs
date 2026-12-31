@@ -62,6 +62,12 @@ def main():
             if tool_exists("7zz"):
                 out = base / f"7zz-{ext}"
                 r = run(["7zz", "x", "-y", f"-o{out}", str(archive)])
+                if r.returncode == 0 and fmt == "tar.gz":
+                    # 7zz extracts the outer gzip member to a .tar; extract it.
+                    inner = sorted(out.glob("*.tar")) + sorted(base.glob("*.tar"))
+                    if inner:
+                        r2 = run(["7zz", "x", "-y", f"-o{out}", str(inner[0])])
+                        r = r2 if r2.returncode != 0 else r
                 ok = r.returncode == 0 and (out / "docs" / "readme.txt").exists()
                 record(fmt, "ozip", "7zz", ok, "" if ok else r.stderr.strip()[:200])
             if tool_exists("bsdtar"):
