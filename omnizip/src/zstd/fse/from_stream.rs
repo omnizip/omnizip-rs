@@ -148,10 +148,21 @@ pub fn read_fse_table(src: &[u8]) -> Result<(Table, usize), ZstdError> {
     loop {
         if previous0 {
             // Count 2-bit repeat codes (0b11 = "skip 3 more zeros").
+            // Every iteration consumes 24 bits and advances `charnum`
+            // by 36 symbols; a malformed stream whose window stays
+            // all-ones/all-zeros after the refill clamp must fail once
+            // the alphabet is exhausted rather than loop forever.
             let inverted = !br.peek() | 0x8000_0000;
             let mut repeats = inverted.trailing_zeros() >> 1;
             while repeats >= 12 {
                 charnum = charnum.saturating_add(3 * 12).min(MAX_SYMBOL_VALUE + 1);
+                if charnum > MAX_SYMBOL_VALUE {
+                    return Err(ZstdError::Corrupt {
+                        reason: format!(
+                            "FSE table: zero run exceeds the {MAX_SYMBOL_VALUE}-symbol alphabet"
+                        ),
+                    });
+                }
                 br.skip_bits(2 * 12)?;
                 repeats = (!br.peek() | 0x8000_0000).trailing_zeros() >> 1;
             }
@@ -173,9 +184,6 @@ pub fn read_fse_table(src: &[u8]) -> Result<(Table, usize), ZstdError> {
                 });
             }
             previous0 = false;
-            if charnum > MAX_SYMBOL_VALUE {
-                break;
-            }
             continue;
         }
 
@@ -257,6 +265,17 @@ mod tests {
         // 4-bit field = 0xF (15) → tableLog = 15 + 5 = 20 > FSE_MAX_ACCURACY_LOG (15).
         let src = [0xF, 0, 0, 0];
         assert!(read_fse_table(&src).is_err());
+    }
+
+    #[test]
+    fn zero_run_pattern_terminates_with_error() {
+        // Regression: `[0x10, 0, 0, 0]` reaches the previous0 handler
+        // with an all-zero refill window, where the zero-run loop used
+        // to recompute repeats=16 forever (hang / DoS on malformed
+        // Huffman-weight or sequence FSE tables).
+        assert!(read_fse_table(&[0x10, 0, 0, 0]).is_err());
+        assert!(read_fse_table(&[0x10, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(read_fse_table(&[0x10, 0xff, 0xff, 0xff]).is_err());
     }
 
     /// Regression test for FSE round-trip of Huffman-weight-style payloads.

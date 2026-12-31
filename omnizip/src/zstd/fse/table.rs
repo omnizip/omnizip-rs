@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 use super::bitstream::BitStream;
+use crate::zstd::constants::{FSE_MAX_ACCURACY_LOG, FSE_MIN_ACCURACY_LOG};
 use crate::zstd::ZstdError;
 
 /// One FSE table entry.
@@ -53,7 +54,51 @@ impl Table {
     /// Returns [`ZstdError::Corrupt`] if the distribution doesn't fill
     /// the table exactly.
     pub fn build(distribution: &[i16], accuracy_log: u8) -> Result<Self, ZstdError> {
+        if !(FSE_MIN_ACCURACY_LOG..=FSE_MAX_ACCURACY_LOG).contains(&accuracy_log) {
+            return Err(ZstdError::Corrupt {
+                reason: format!(
+                    "FSE accuracy log {accuracy_log} outside {FSE_MIN_ACCURACY_LOG}..={FSE_MAX_ACCURACY_LOG}"
+                ),
+            });
+        }
+        if distribution.len() > 256 {
+            return Err(ZstdError::Corrupt {
+                reason: format!("FSE alphabet has {} symbols (max 256)", distribution.len()),
+            });
+        }
         let table_size = 1usize << accuracy_log;
+        // The distribution must fill the table exactly: positive counts
+        // contribute that many cells, `-1` sentinels one cell each.
+        // Without this check a malformed distribution could leave
+        // holes (uninitialized symbol 0xFFFF) or make the spread loop
+        // spin forever.
+        let mut cells = 0usize;
+        for &freq in distribution {
+            let contribution = match freq {
+                -1 => 1usize,
+                f if f >= 0 => usize::try_from(f).map_err(|_| ZstdError::Corrupt {
+                    reason: format!("FSE count {f} out of range"),
+                })?,
+                other => {
+                    return Err(ZstdError::Corrupt {
+                        reason: format!("FSE count {other} below -1"),
+                    });
+                }
+            };
+            cells = cells.saturating_add(contribution);
+            if cells > table_size {
+                return Err(ZstdError::Corrupt {
+                    reason: format!(
+                        "FSE distribution fills more than the {table_size}-entry table"
+                    ),
+                });
+            }
+        }
+        if cells != table_size {
+            return Err(ZstdError::Corrupt {
+                reason: format!("FSE distribution fills {cells} of {table_size} table entries"),
+            });
+        }
         let step = (table_size >> 1) + (table_size >> 3) + 3;
         let mask = table_size - 1;
 
@@ -115,12 +160,24 @@ impl Table {
         // Phase 3: Build decode table.
         let mut states = Vec::with_capacity(table_size);
         for &symbol_u16 in &table_symbol {
-            let symbol = u8::try_from(symbol_u16).unwrap_or(0);
+            let symbol = u8::try_from(symbol_u16).map_err(|_| ZstdError::Corrupt {
+                reason: "FSE table: symbol slot left unfilled".into(),
+            })?;
             let next_state = symbol_next[usize::from(symbol)];
             symbol_next[usize::from(symbol)] += 1;
 
-            let nb_bits = u32::from(accuracy_log) - highbit(next_state);
-            let baseline = (next_state << nb_bits) - table_size as u32;
+            let nb_bits = u32::from(accuracy_log)
+                .checked_sub(highbit(next_state))
+                .ok_or_else(|| ZstdError::Corrupt {
+                    reason: format!(
+                        "FSE table: next_state {next_state} exceeds accuracy log {accuracy_log}"
+                    ),
+                })?;
+            let baseline = (next_state << nb_bits)
+                .checked_sub(table_size as u32)
+                .ok_or_else(|| ZstdError::Corrupt {
+                    reason: format!("FSE table: baseline underflow for state {next_state}"),
+                })?;
 
             states.push(FseState {
                 symbol,
@@ -336,6 +393,21 @@ mod tests {
         for i in 0..table.size() {
             assert_eq!(table.state(i).symbol, 7);
         }
+    }
+
+    #[test]
+    fn build_rejects_invalid_distributions_and_logs() {
+        // Does not fill the 32-entry table.
+        assert!(Table::build(&[31], 5).is_err());
+        // Overfills the table.
+        assert!(Table::build(&[33], 5).is_err());
+        // Accuracy log outside the FSE range.
+        assert!(Table::build(&[16], 4).is_err());
+        assert!(Table::build(&[512], 10).is_err());
+        // Count below the -1 sentinel.
+        assert!(Table::build(&[-2, 34], 5).is_err());
+        // More than 256 symbols in the alphabet.
+        assert!(Table::build(&[1; 257], 9).is_err());
     }
 
     #[test]

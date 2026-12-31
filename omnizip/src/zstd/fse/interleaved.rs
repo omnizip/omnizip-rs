@@ -44,7 +44,10 @@ pub fn decode_stream(
     let mut s2 = br.read_bits(accuracy_log);
     br.reload();
 
-    let mut out: Vec<u8> = Vec::with_capacity(max_output);
+    // Capacity is only a hint: cap it so a large `max_output` (the
+    // public API accepts any cap) cannot trigger an oversized
+    // allocation before any symbol is decoded.
+    let mut out: Vec<u8> = Vec::with_capacity(max_output.min(64 * 1024));
 
     loop {
         if out.len() >= max_output {

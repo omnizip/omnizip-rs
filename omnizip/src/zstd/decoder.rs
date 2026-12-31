@@ -213,8 +213,10 @@ impl ZstdDecoder {
         // header is untrusted.
         let declared = usize::try_from(header.content_size.unwrap_or(0)).unwrap_or(usize::MAX);
         let reachable = (after_header.len() / 4 + 1).saturating_mul(self.block_max_size);
-        let mut output: Vec<u8> =
-            Vec::with_capacity(prefix_len + declared.min(reachable).min(MAX_RESERVE) + COPY_SLACK);
+        let reserve = prefix_len
+            .saturating_add(declared.min(reachable).min(MAX_RESERVE))
+            .saturating_add(COPY_SLACK);
+        let mut output: Vec<u8> = Vec::with_capacity(reserve);
         output.extend_from_slice(prefix);
         let mut remaining = after_header;
 
@@ -230,6 +232,20 @@ impl ZstdDecoder {
             remaining = after_block_data;
             if block.last_block {
                 break;
+            }
+        }
+
+        // RFC 8878 §3.1.1.1.5: when Frame_Content_Size is present it
+        // is the exact regenerated size. A mismatch marks a corrupt
+        // frame (hardening parity with zstd 1.6).
+        let plaintext_len = output.len() - prefix_len;
+        if let Some(declared_len) = header.content_size {
+            if plaintext_len as u64 != declared_len {
+                return Err(ZstdError::Corrupt {
+                    reason: format!(
+                        "frame content size mismatch: header declares {declared_len} bytes, decoded {plaintext_len}"
+                    ),
+                });
             }
         }
 
@@ -278,6 +294,14 @@ impl ZstdDecoder {
     ) -> Result<&'a [u8], ZstdError> {
         if block.is_raw() {
             let size = block.block_size as usize;
+            if size > self.block_max_size {
+                return Err(ZstdError::Corrupt {
+                    reason: format!(
+                        "raw block size {size} exceeds Block_Maximum_Size {}",
+                        self.block_max_size
+                    ),
+                });
+            }
             if input.len() < size {
                 return Err(ZstdError::Corrupt {
                     reason: format!(
@@ -289,13 +313,22 @@ impl ZstdDecoder {
             output.extend_from_slice(&input[..size]);
             Ok(&input[size..])
         } else if block.is_rle() {
+            let size = block.block_size as usize;
+            if size > self.block_max_size {
+                return Err(ZstdError::Corrupt {
+                    reason: format!(
+                        "RLE block size {size} exceeds Block_Maximum_Size {}",
+                        self.block_max_size
+                    ),
+                });
+            }
             if input.is_empty() {
                 return Err(ZstdError::Corrupt {
                     reason: "truncated RLE block: missing repeated byte".into(),
                 });
             }
             let byte = input[0];
-            output.extend(std::iter::repeat(byte).take(block.block_size as usize));
+            output.extend(std::iter::repeat(byte).take(size));
             Ok(&input[1..])
         } else if block.is_compressed() {
             self.decode_compressed_block(block, input, output)
