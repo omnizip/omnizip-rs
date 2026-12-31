@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Format XZ overflow regression test by @[object]
+- Fix XZ block header size overflow on 0xFF header byte by @[object]
+
+### Other
+
 - Unify determinism vector error types by @[object]
 - Format determinism vector example by @[object]
 - Use a library-matched Rust helper for determinism matrix vectors by @[object]
