@@ -57,7 +57,8 @@ impl Table {
         if !(FSE_MIN_ACCURACY_LOG..=FSE_MAX_ACCURACY_LOG).contains(&accuracy_log) {
             return Err(ZstdError::Corrupt {
                 reason: format!(
-                    "FSE accuracy log {accuracy_log} outside {FSE_MIN_ACCURACY_LOG}..={FSE_MAX_ACCURACY_LOG}"
+                    "FSE accuracy log {accuracy_log} outside {}..={}",
+                    FSE_MIN_ACCURACY_LOG, FSE_MAX_ACCURACY_LOG
                 ),
             });
         }

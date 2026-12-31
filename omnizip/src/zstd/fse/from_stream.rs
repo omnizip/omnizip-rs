@@ -159,7 +159,8 @@ pub fn read_fse_table(src: &[u8]) -> Result<(Table, usize), ZstdError> {
                 if charnum > MAX_SYMBOL_VALUE {
                     return Err(ZstdError::Corrupt {
                         reason: format!(
-                            "FSE table: zero run exceeds the {MAX_SYMBOL_VALUE}-symbol alphabet"
+                            "FSE table: zero run exceeds the {}-symbol alphabet",
+                            MAX_SYMBOL_VALUE
                         ),
                     });
                 }

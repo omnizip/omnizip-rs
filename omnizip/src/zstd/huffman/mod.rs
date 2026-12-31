@@ -105,7 +105,7 @@ impl HuffmanTable {
         }
         if let Some(&bad) = weights.iter().find(|&&w| w > MAX_BITS) {
             return Err(ZstdError::Corrupt {
-                reason: format!("huffman weight {bad} exceeds MAX_BITS {MAX_BITS}"),
+                reason: format!("huffman weight {bad} exceeds MAX_BITS {}", MAX_BITS),
             });
         }
         let table_log = compute_table_log(weights)?;
