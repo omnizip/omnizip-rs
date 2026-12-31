@@ -401,9 +401,20 @@ fn parse_block(data: &[u8], pos: &mut usize) -> Result<Option<Block>, ArchiveErr
     }
     let content = p;
     // header_size counts type..content end (after the size vint).
-    let header_end = start + 4 + vint_header_size(header_size) + header_size as usize;
-    let end = header_end + data_size as usize;
-    if end > data.len() || extra_size as usize > header_end.saturating_sub(content) {
+    // Compute both ends with checked arithmetic: crafted vints can
+    // reach u64::MAX and must not overflow usize.
+    let header_end = start
+        .checked_add(4)
+        .and_then(|v| v.checked_add(vint_header_size(header_size)))
+        .and_then(|v| usize::try_from(header_size).ok()?.checked_add(v))
+        .ok_or_else(|| ArchiveError::InvalidArchive("rar5: block header size overflows".into()))?;
+    let end = usize::try_from(data_size)
+        .ok()
+        .and_then(|d| header_end.checked_add(d))
+        .ok_or_else(|| ArchiveError::InvalidArchive("rar5: block data size overflows".into()))?;
+    let extra = usize::try_from(extra_size)
+        .map_err(|_| ArchiveError::InvalidArchive("rar5: block extra size overflows".into()))?;
+    if end > data.len() || extra > header_end.saturating_sub(content) {
         return Err(ArchiveError::InvalidArchive(
             "rar5: block out of bounds".into(),
         ));

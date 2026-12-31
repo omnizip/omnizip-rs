@@ -277,6 +277,16 @@ fn malformed_archive_headers_never_panic() {
     let mut rar5 = b"Rar!\x1a\x07\x01\x00".to_vec();
     rar5.extend_from_slice(&[0xff; 24]);
     cases.push(rar5);
+    // RAR5: small header_size with a u64::MAX data_size vint (used to
+    // overflow `header_end + data_size` in debug builds).
+    let mut rar5_overflow = b"Rar!\x1a\x07\x01\x00".to_vec();
+    rar5_overflow.extend_from_slice(&[0u8; 4]); // CRC
+    rar5_overflow.push(5); // header_size vint
+    rar5_overflow.push(1); // MAIN block kind
+    rar5_overflow.push(2); // flags: DATA_AREA
+    rar5_overflow.extend_from_slice(&[0xff; 9]);
+    rar5_overflow.push(0x01); // u64::MAX data_size vint
+    cases.push(rar5_overflow);
     // RAR4: magic + file header with huge packed size.
     let mut rar4 = b"Rar!\x1a\x07\x00".to_vec();
     rar4.extend_from_slice(&[0xff; 24]);
@@ -316,11 +326,13 @@ fn malformed_archive_headers_never_panic() {
     ole.extend_from_slice(&0xFFFFu16.to_le_bytes());
     ole.extend_from_slice(&[0xff; 32]);
     cases.push(ole);
-    let mut ole_shift = omnizip::ole::MAGIC.to_vec();
-    ole_shift.extend_from_slice(&[0u8; 16]);
-    ole_shift.extend_from_slice(&0x0009u16.to_le_bytes());
-    ole_shift.extend_from_slice(&0x0009u16.to_le_bytes());
-    ole_shift.extend_from_slice(&[0xff; 32]);
+    // OLE: valid byte order but an illegal sector shift (0xFFFF)
+    // used to overflow `1usize << shift` in CfbHeader::sector_size.
+    let mut ole_shift = vec![0u8; 512];
+    ole_shift[..8].copy_from_slice(&omnizip::ole::MAGIC);
+    ole_shift[0x1C..0x1E].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    ole_shift[0x1E..0x20].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    ole_shift[0x20..0x22].copy_from_slice(&6u16.to_le_bytes());
     cases.push(ole_shift);
 
     // ISO: 40 KiB image whose volume descriptor claims a maxed extent.

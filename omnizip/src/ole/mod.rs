@@ -58,12 +58,16 @@ pub struct CfbHeader {
 impl CfbHeader {
     #[must_use]
     pub fn sector_size(&self) -> usize {
-        1usize << self.sector_shift
+        1usize
+            .checked_shl(u32::from(self.sector_shift))
+            .unwrap_or(0)
     }
 
     #[must_use]
     pub fn mini_sector_size(&self) -> usize {
-        1usize << self.mini_sector_shift
+        1usize
+            .checked_shl(u32::from(self.mini_sector_shift))
+            .unwrap_or(0)
     }
 
     /// Byte offset of sector `n` (sector ids are 0-based after the
@@ -75,7 +79,7 @@ impl CfbHeader {
     /// (4096-byte-sector files — Apple's 40 MB MSIs — read garbage
     /// with the naive formula).
     pub fn sector_offset(&self, n: u32) -> usize {
-        (n as usize + 1) * self.sector_size()
+        (n as usize + 1).saturating_mul(self.sector_size())
     }
 }
 
@@ -95,13 +99,29 @@ pub fn parse_header(data: &[u8]) -> Result<CfbHeader, crate::archive_core::Archi
             "ole: unexpected byte order".into(),
         ));
     }
+    // MS-CFB §2.2: sector shift must be 9 (512-byte sectors) or 12
+    // (4096-byte sectors); mini sector shift must be 6 (64 bytes).
+    // Rejecting anything else prevents shift/offset overflow panics on
+    // malformed headers.
+    let sector_shift = u16le(0x1E);
+    let mini_sector_shift = u16le(0x20);
+    if !matches!(sector_shift, 9 | 12) {
+        return Err(ArchiveError::InvalidArchive(
+            "ole: invalid sector shift".into(),
+        ));
+    }
+    if mini_sector_shift != 6 {
+        return Err(ArchiveError::InvalidArchive(
+            "ole: invalid mini sector shift".into(),
+        ));
+    }
     let mut difat = [0u32; 109];
     for (i, slot) in difat.iter_mut().enumerate() {
         *slot = u32le(0x4C + i * 4);
     }
     Ok(CfbHeader {
-        sector_shift: u16le(0x1E),
-        mini_sector_shift: u16le(0x20),
+        sector_shift,
+        mini_sector_shift,
         num_fat_sectors: u32le(0x2C),
         first_dir_sector: u32le(0x30),
         mini_stream_cutoff: u32le(0x38),
