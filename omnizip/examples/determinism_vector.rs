@@ -7,10 +7,7 @@ use std::io::{Read, Write};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let codec = args.first().map(String::as_str).unwrap_or("zstd");
-    let level: u8 = args
-        .get(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(6);
+    let level: u8 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(6);
     let cl = CompressionLevel::new(level);
     let mut data = Vec::new();
     std::io::stdin().read_to_end(&mut data).expect("stdin");
