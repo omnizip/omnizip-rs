@@ -641,6 +641,14 @@ fn decode_coder(
             &crate::filters::BcjX86Filter,
             &data,
         )),
+        method::BCJ_ARMT => Ok(crate::filters::Filter::decode(
+            &crate::filters::BcjArmThumbFilter,
+            &data,
+        )),
+        method::ARM64 => Ok(crate::filters::Filter::decode(
+            &crate::filters::BcjArm64Filter,
+            &data,
+        )),
         method::BCJ_ARM => Ok(crate::filters::Filter::decode(
             &crate::filters::BcjArmFilter,
             &data,

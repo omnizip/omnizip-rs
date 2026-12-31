@@ -96,3 +96,14 @@ Rust edition 2021 and MSRV 1.85 remain the declared policy (see `Cargo.toml`
 and CI). `CONTRIBUTING.md` and `CODE_OF_CONDUCT.md` document contribution
 expectations. External validation (lzbench/independent roundups) is tracked
 as outreach work, not code delivery.
+
+### Archive compatibility follow-up (`#980`)
+
+Implemented: legacy ZIP Zstandard method 20 read compatibility alongside
+method 93; encrypted ZIPX round-trip coverage for BZip2, LZMA and Zstd; 7z
+Delta/BCJ-X86/ARM/ARMThumb/ARM64/PPC/IA64/SPARC filter decode coverage and
+method names. Deferred boundary: the RISC-V BCJ filter is not implemented
+(no RISC-V filter exists in the filter layer); archives using it report an
+unsupported-method error rather than decoding incorrectly. BCJ2 remains
+unsupported as documented in the 7z reader.
+
