@@ -1,0 +1,98 @@
+# SOTA 2027 scope decisions and boundaries
+
+This note records what the Omnizip 2027 program implemented and which
+proposals are explicitly bounded or deferred, with rationale. It is updated
+with the master tracker `omnizip-rs#1002`.
+
+## Implemented in the 2027 sweep
+
+- Archive-level benchmark comparison against `bsdtar` and `7zz`, memory
+  scaling, and a cross-platform benchmark workflow (`omnizip-rs#977`).
+- Feature-powerset CI and documentation fixes (`omnizip-rs#978`); the
+  feature-powerset job caught and fixed the standalone `simd-huffman` build.
+- Legacy ZIP Zstandard method 20 read compatibility alongside method 93
+  (`omnizip-rs#980`, PR #1000).
+- Security policy files and private vulnerability reporting across all four
+  repositories; SBOM generation and release-provenance steps (`omnizip-rs#982`).
+- `ozip` prebuilt binary workflow, manual page and shell completions
+  (`omnizip-rs#983`).
+- Cross-runtime determinism tests in the Python and TypeScript bindings and
+  the Ruby pure-Ruby JRuby smoke (`omnizip-py#28`, `omnizip-ts#28`,
+  `omnizip#275`).
+- Website ICP/audience IA, comparison, use-case, security, compatibility,
+  CLI, changelog, FAQ pages and quality gates (`omnizip.github.io#67`, `#68`,
+  `#70`, `#72`, `#74`).
+
+## Decisions and explicit boundaries
+
+### Unsafe-free core vs SIMD speed ceiling (`#996`)
+
+Decision: keep `#![forbid(unsafe_code)]` workspace-wide. Architecture-specific
+intrinsics are not added; optional portable `wide`/`std::simd`-style
+accelerators may be used behind their existing feature flags. This follows the
+repository invariant and trades peak SIMD speed against memory safety and
+auditability. The benchmark page will report the gap honestly; revisit only
+with an explicit owner decision and a separate safety review.
+
+### Async I/O adapters (`#984`)
+
+The core remains runtime-agnostic and exposes `std::io` streaming readers and
+writers (`TarStreamReader`, `ZipStreamReader`, `GzipStreamingEncoder`,
+`GzipWriter`, raw DEFLATE streaming and the Zstd block decoder). Adding a
+Tokio dependency to the library would change its dependency contract; async
+callers can drive the synchronous APIs via `spawn_blocking`/dedicated threads.
+The TypeScript package documents `initSync`/`init` bootstrap and Web Streams
+wrappers are provided at the JavaScript boundary where practical. A first-class
+Tokio feature is deferred to an owner dependency decision.
+
+### In-process C library benchmarks (`#989`)
+
+Omnizip does not link C compression libraries; that is a product requirement
+rather than an implementation shortcut. The benchmark harness compares against
+the reference command-line tools (`xz`, `zstd`, `brotli`, `gzip`, `bzip2`,
+`lz4`, `libdeflate-gzip`, `7zz`, `flac`) on Calgary and can download Silesia
+and enwik8. The archive comparison and memory-scaling modes report wall time,
+throughput and peak RSS. Process startup overhead is called out explicitly in
+the published data; a library-to-library C benchmark would require linking C
+libraries into a separate harness and is out of scope for the zero-C-dependency
+build.
+
+### General format tranche (`#990`)
+
+ZIP Zstandard legacy method 20 read compatibility is implemented. The
+remaining proposals — ar/deb, LHA/LZH, WARC, mtree, ZIP methods 91 (ZEE
+preliminary), 95 (XZ), 98 (PPMd), 99 (LZFSE) and sparse TAR verification —
+are evaluated and deferred: each is a substantial new parser/writer and
+security surface. The format catalog documents current coverage precisely
+instead of claiming libarchive parity. New formats require a design issue,
+fixtures and fuzz targets before merge.
+
+### UDF, SquashFS, WIM and RAR 7 fixtures (`#991`)
+
+Read-only UDF/SquashFS/WIM support and RAR 7 long-range fixtures are deferred
+for the same effort/attack-surface reasons. The existing RAR5 corpus and
+Windows/7-Zip fixtures remain the priority; new format work is additive and
+must not destabilize current readers.
+
+### 7z writer parity (`#992`)
+
+The current writer supports Copy, Deflate, BZip2, LZMA2 and PPMd with solid
+metadata. BCJ filter pipelines and additional coders are deferred; the writer
+produces standard archives readable by 7-Zip/7zz. The audit is recorded here
+and the CLI/README avoid claiming full 7-Zip writer parity.
+
+### Codec additions (`#993`, `#999`)
+
+bzip3, Zstandard seekable format, RFC 9842 dictionary framing, patch-from and
+a text-ratio frontier with context-mixing/PPM models are evaluated but not
+adopted in 0.21. The existing codec set already includes PPMd7/8, ZPAQ, GLZA,
+FLAC and Zstd; learned codecs and new large parsers need benchmarks showing a
+deployment-relevant advantage and a maintenance owner. The ratio-frontier
+research is tracked as a follow-up rather than merged without evidence.
+
+### Community and developer experience (`#995`)
+
+Rust edition 2021 and MSRV 1.85 remain the declared policy (see `Cargo.toml`
+and CI). `CONTRIBUTING.md` and `CODE_OF_CONDUCT.md` document contribution
+expectations. External validation (lzbench/independent roundups) is tracked
+as outreach work, not code delivery.
