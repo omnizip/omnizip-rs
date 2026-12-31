@@ -278,7 +278,7 @@ jobs:
               cab_lzx_compress cab_mszip_compress cab_quantum_compress
               cab_salvage cab_search cab_testsuite chm chm_writer hlp
               hlp_writer installshield lit lit_writer kwaj_szdd_oab
-              format_fuzz_smoke format_tools
+              format_fuzz_smoke format_tools archive_parser_regressions
               extraction_archive extraction_recursive extraction_testsuite
               bzip2_round_trip codecs_tree_mf zstd_seq_exec_match_copy
               zstd_seq_split_env zstd_warm zstd_z315_regression
