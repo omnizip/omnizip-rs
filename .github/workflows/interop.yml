@@ -1,0 +1,39 @@
+name: Interop Matrix
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "ozip/**"
+      - "omnizip/src/archive_core/**"
+      - "scripts/interop_matrix.py"
+      - ".github/workflows/interop.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  interop:
+    name: Interop matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: interop
+      - name: Install reference tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools p7zip-full
+          if ! command -v 7zz >/dev/null 2>&1; then sudo ln -sf "$(command -v 7z)" /usr/local/bin/7zz; fi
+      - name: Build ozip
+        run: cargo build --release -p ozip
+      - name: Generate interop matrix
+        run: python3 scripts/interop_matrix.py --ozip target/release/ozip --output interop-matrix.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: interop-matrix
+          path: interop-matrix.json
+          if-no-files-found: error
