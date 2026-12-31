@@ -1,7 +1,7 @@
 //! # omnizip
 //!
 //! One crate for the whole omnizip engine: compression codecs, archive
-//! containers, Microsoft formats, and nested-archive extraction.
+//! formats, and nested-archive extraction.
 //!
 //! ```
 //! use omnizip::codecs::{Codec, CompressionLevel};
@@ -19,17 +19,19 @@
 //! - codecs: [`lzma`], [`zstd`], [`brotli`], [`deflate`], [`deflate64`],
 //!   [`libdeflate`], [`bzip2`], [`lz4`], [`snappy`], [`ppmd`], [`zpaq`],
 //!   [`glza`], [`fsst`], [`ricepp`], [`flac`], [`blosc`]
-//! - containers: [`zip`], [`tar`], [`sevenzip`], [`rar`], [`cpio`],
-//!   [`iso`], [`xar`], [`rpm`], [`ole`], [`par2`], [`archive_core`]
-//! - formats & extraction: [`microsoft`] (CAB / CHM / HLP / LIT / KWAJ /
-//!   SZDD / OAB / InstallShield), [`nested`] (recursive nested-archive
-//!   extraction)
-//! - infrastructure: [`codecs`], [`filters`], [`checksum`], [`crypto`]
+//! - archive formats: [`zip`], [`tar`], [`sevenzip`], [`rar`], [`cpio`],
+//!   [`iso`], [`xar`], [`rpm`], [`ole`], [`cab`], [`chm`], [`hlp`], [`lit`],
+//!   [`kwaj`], [`szdd`], [`oab`], [`installshield`], [`par2`], [`archive_core`]
+//! - extraction: [`nested`] (recursive nested-archive extraction)
+//! - infrastructure: [`codecs`], [`filters`], [`checksum`], [`crypto`],
+//!   [`format_support`]
 
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]
 
 mod clock;
+
+pub mod format_support;
 
 #[cfg(feature = "archive_core")]
 pub mod archive_core;
@@ -39,8 +41,12 @@ pub mod blosc;
 pub mod brotli;
 #[cfg(feature = "bzip2")]
 pub mod bzip2;
+#[cfg(feature = "cab")]
+pub mod cab;
 #[cfg(feature = "checksum")]
 pub mod checksum;
+#[cfg(feature = "chm")]
+pub mod chm;
 #[cfg(feature = "codecs")]
 pub mod codecs;
 #[cfg(feature = "cpio")]
@@ -59,18 +65,26 @@ pub mod flac;
 pub mod fsst;
 #[cfg(feature = "glza")]
 pub mod glza;
+#[cfg(feature = "hlp")]
+pub mod hlp;
+#[cfg(feature = "installshield")]
+pub mod installshield;
 #[cfg(feature = "iso")]
 pub mod iso;
+#[cfg(feature = "kwaj")]
+pub mod kwaj;
 #[cfg(feature = "libdeflate")]
 pub mod libdeflate;
+#[cfg(feature = "lit")]
+pub mod lit;
 #[cfg(feature = "lz4")]
 pub mod lz4;
 #[cfg(feature = "lzma")]
 pub mod lzma;
-#[cfg(feature = "microsoft")]
-pub mod microsoft;
 #[cfg(feature = "nested")]
 pub mod nested;
+#[cfg(feature = "oab")]
+pub mod oab;
 #[cfg(feature = "ole")]
 pub mod ole;
 #[cfg(feature = "par2")]
@@ -87,6 +101,8 @@ pub mod rpm;
 pub mod sevenzip;
 #[cfg(feature = "snappy")]
 pub mod snappy;
+#[cfg(feature = "szdd")]
+pub mod szdd;
 #[cfg(feature = "tar")]
 pub mod tar;
 #[cfg(feature = "xar")]

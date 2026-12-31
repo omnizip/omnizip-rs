@@ -2,7 +2,7 @@
 //!
 //! Detection → extraction → replace-with-contents → recursion, with the
 //! nested-CAB fallback for self-extracting executables. Extractors for
-//! CAB/MSI delegate to the omnizip::microsoft and omnizip-msi crates.
+//! CAB and MSI formats delegate to the crate CAB and OLE/MSI modules.
 
 pub mod archive;
 pub mod detect;
