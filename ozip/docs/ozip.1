@@ -1,0 +1,89 @@
+.TH OZIP 1 "2026-12-31" "omnizip" "User Commands"
+.SH NAME
+ozip \- deterministic pure-Rust codec and archive command-line tool
+.SH SYNOPSIS
+.B ozip
+.IR codec " [OPTIONS] [FILE ...]"
+.br
+.B ozip
+.BR c " ARCHIVE INPUT..."
+.br
+.B ozip
+.BR x " ARCHIVE [-C DIR]"
+.br
+.B ozip
+.BR t "|" l "|" verify "|" metadata " ARCHIVE"
+.br
+.B ozip
+.BR convert " SRC DST"
+.br
+.B ozip
+.BR parity " create|verify|repair ..."
+.SH DESCRIPTION
+.B ozip
+is the command-line front end to the omnizip pure-Rust compression and
+archive engine. It compresses and decompresses single-file codec streams
+(xz, zstd, gzip, bzip2, lzip, lzma-alone), creates and extracts archives
+(tar, tar.gz, zip, cpio, 7z, rpm, iso, rar5), verifies and repairs
+archives, manages PAR2 recovery sets, and converts between formats.
+Archive creation is deterministic by default: timestamps are normalized and
+entry ordering is fixed where the format supports it.
+.SH OPTIONS
+.TP
+.BI -#\fR,\fB--level " N"
+compression level (the codec range applies; see \fB--list-codecs\fR).
+.TP
+.BR -d
+decompress (codec selected from suffix/magic).
+.TP
+.BR -k
+keep input files.
+.TP
+.BR -c
+write output to stdout.
+.TP
+.BI -o " FILE"
+output file name (single input only).
+.TP
+.BI -f " FMT"
+archive container format override.
+.TP
+.BI -C " DIR"
+extraction directory for \fBozip x\fR.
+.TP
+.BI -p " PASS"
+archive password (7z and RAR5).
+.TP
+.BI --threads " N"
+parallel ZIP creation with byte-identical output.
+.TP
+.BI --volume " N"
+split 7z (.001/.002) or RAR5 (.partN.rar) output.
+.TP
+.BR --list-codecs
+list registered codecs and level ranges.
+.TP
+.BR --formats
+list the container format registry.
+.TP
+.BR --help
+show usage.
+.SH EXAMPLES
+.TP
+ozip xz -6 file
+compress file to file.xz.
+.TP
+ozip -d file.xz
+decompress using suffix/magic detection.
+.TP
+ozip c backup.tar.gz dir/
+create a deterministic compressed tar archive.
+.TP
+ozip x archive.zip -C out/
+extract an archive.
+.TP
+ozip metadata archive.7z
+print the entry table as JSON.
+.SH SEE ALSO
+.BR omnizip (7)
+Documentation: https://www.omnizip.org/docs

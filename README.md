@@ -69,6 +69,15 @@ ozip t archive.zip                   # list
 ozip l file.xz                       # single-file codecs: xz zstd gzip bzip2 lzip lzma-alone
 ```
 
+### Prebuilt `ozip` binaries
+
+Release tarballs for Linux (x86_64/aarch64, glibc and musl), macOS
+(arm64/x86_64) and Windows x64 are attached to `omnizip-v*` releases together
+with `SHA256SUMS` and build-provenance attestations. The tarballs include the
+manual page (`ozip.1`) and bash/zsh/fish completions; see `ozip/docs/ozip.1`.
+Install from source with `cargo install --git https://github.com/omnizip/omnizip-rs --bin ozip`.
+`ozip metadata ARCHIVE` prints the entry table as JSON.
+
 ### From Ruby / Python / TypeScript
 
 The language runtimes build on the same engine: the Ruby gem rides the

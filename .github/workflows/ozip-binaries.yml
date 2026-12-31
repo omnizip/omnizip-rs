@@ -1,0 +1,167 @@
+name: Ozip Binaries
+
+# Build prebuilt ozip CLI tarballs for Linux (glibc + musl), macOS and
+# Windows and attach them, with SHA256SUMS and build-provenance attestations,
+# to an existing omnizip-v* release. The CLI itself is published from the
+# repository, not crates.io.
+
+on:
+  push:
+    tags: ["omnizip-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach to (default: latest omnizip-v*)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resolve:
+    name: Resolve tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: tag
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            t="${{ inputs.tag }}"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            t="${GITHUB_REF#refs/tags/}"
+          else
+            t=$(git ls-remote --tags --sort=-v:refname origin 'omnizip-v*' | head -1 | sed 's#.*refs/tags/##')
+          fi
+          echo "tag=$t" >> "$GITHUB_OUTPUT"
+          test -n "$t"
+
+  linux:
+    name: Linux (${{ matrix.target }})
+    needs: resolve
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - name: Build ozip
+        run: cross build --release -p ozip --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          mkdir -p dist/pkg
+          bin=$(find "target/${{ matrix.target }}" -name ozip -type f -perm -111 -print -quit)
+          test -n "$bin"
+          strip "$bin" 2>/dev/null || true
+          cp "$bin" dist/pkg/ozip
+          cp ozip/docs/ozip.1 ozip/completions/ozip.* LICENSE-MIT LICENSE-APACHE dist/pkg/
+          tar -czf "dist/ozip-${{ matrix.target }}.tar.gz" -C dist/pkg .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ozip-${{ matrix.target }}
+          path: dist/ozip-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  macos:
+    name: macOS (${{ matrix.target }})
+    needs: resolve
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build ozip
+        run: cargo build --release -p ozip --target ${{ matrix.target }}
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+      - name: Package
+        run: |
+          mkdir -p dist/pkg
+          cp "target/${{ matrix.target }}/release/ozip" dist/pkg/ozip
+          cp ozip/docs/ozip.1 ozip/completions/ozip.* LICENSE-MIT LICENSE-APACHE dist/pkg/
+          tar -czf "dist/ozip-${{ matrix.target }}.tar.gz" -C dist/pkg .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ozip-${{ matrix.target }}
+          path: dist/ozip-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x86_64-pc-windows-msvc)
+    needs: resolve
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build ozip
+        run: cargo build --release -p ozip --target x86_64-pc-windows-msvc
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist/pkg
+          cp target/x86_64-pc-windows-msvc/release/ozip.exe dist/pkg/ozip.exe
+          cp ozip/docs/ozip.1 ozip/completions/ozip.* LICENSE-MIT LICENSE-APACHE dist/pkg/
+          tar -czf dist/ozip-x86_64-pc-windows-msvc.tar.gz -C dist/pkg .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ozip-x86_64-pc-windows-msvc
+          path: dist/ozip-x86_64-pc-windows-msvc.tar.gz
+          if-no-files-found: error
+
+  attach:
+    name: Attach to release
+    needs: [resolve, linux, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: ozip-*
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum *.tar.gz > SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Attach
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
