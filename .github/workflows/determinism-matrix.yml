@@ -32,8 +32,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Build ozip
-        run: cargo build --release -p ozip
+      - name: Build determinism vector helper
+        run: cargo build --release -p omnizip --example determinism_vector
       - name: Install published packages
         shell: bash
         run: |
@@ -45,7 +45,7 @@ jobs:
         shell: bash
         run: |
           python scripts/determinism_matrix.py \
-            --ozip target/release/ozip \
+            --rust-helper target/release/examples/determinism_vector \
             --node-module "$RUNNER_TEMP/omni-node/node_modules/omnizip" \
             --output determinism-matrix.json
       - uses: actions/upload-artifact@v4
