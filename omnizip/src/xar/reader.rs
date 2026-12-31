@@ -26,7 +26,12 @@ impl XarReader {
     pub fn from_bytes(data: &[u8]) -> Result<Self, ArchiveError> {
         let header = parse_header(data)?;
         let toc_start = HEADER_SIZE;
-        let toc_end = toc_start + header.toc_compressed_size as usize;
+        let toc_len = usize::try_from(header.toc_compressed_size).map_err(|_| {
+            ArchiveError::InvalidArchive("xar: TOC size does not fit address space".into())
+        })?;
+        let toc_end = toc_start
+            .checked_add(toc_len)
+            .ok_or_else(|| ArchiveError::InvalidArchive("xar: TOC size overflows offset".into()))?;
         let compressed = data
             .get(toc_start..toc_end)
             .ok_or_else(|| ArchiveError::InvalidArchive("xar: TOC out of bounds".into()))?;
@@ -45,15 +50,21 @@ impl XarReader {
         // when the style says SHA-1.
         let after_toc = toc_end;
         if toc.checksum.0 == "sha1" {
-            let (offset, size) = (toc.checksum.1 as usize, toc.checksum.2 as usize);
+            let (offset, size) = (toc.checksum.1, toc.checksum.2);
             if size == 20 {
                 // XAR's TOC-checksum offset counts from the heap start,
                 // which is where the checksum itself begins.
-                let stored = data
-                    .get(after_toc + offset..after_toc + offset + size)
+                let start = after_toc
+                    .checked_add(usize::try_from(offset).unwrap_or(usize::MAX))
                     .ok_or_else(|| {
-                        ArchiveError::InvalidArchive("xar: TOC checksum missing".into())
+                        ArchiveError::InvalidArchive("xar: TOC checksum offset overflows".into())
                     })?;
+                let end = start.checked_add(20).ok_or_else(|| {
+                    ArchiveError::InvalidArchive("xar: TOC checksum offset overflows".into())
+                })?;
+                let stored = data.get(start..end).ok_or_else(|| {
+                    ArchiveError::InvalidArchive("xar: TOC checksum missing".into())
+                })?;
                 let computed = crate::crypto::sha1(compressed);
                 if stored != computed {
                     return Err(ArchiveError::Checksum("xar: TOC checksum mismatch".into()));
@@ -90,10 +101,22 @@ impl XarReader {
         let data = entry.data.as_ref().ok_or_else(|| {
             ArchiveError::InvalidArchive(format!("xar: entry '{}' has no data", entry.name))
         })?;
-        let start = self.heap_start + data.offset as usize;
+        let offset = usize::try_from(data.offset).map_err(|_| {
+            ArchiveError::InvalidArchive("xar: heap offset does not fit address space".into())
+        })?;
+        let length = usize::try_from(data.length).map_err(|_| {
+            ArchiveError::InvalidArchive("xar: heap length does not fit address space".into())
+        })?;
+        let start = self
+            .heap_start
+            .checked_add(offset)
+            .ok_or_else(|| ArchiveError::InvalidArchive("xar: heap offset overflows".into()))?;
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| ArchiveError::InvalidArchive("xar: heap length overflows".into()))?;
         let raw = self
             .data
-            .get(start..start + data.length as usize)
+            .get(start..end)
             .ok_or_else(|| ArchiveError::InvalidArchive("xar: heap data out of bounds".into()))?
             .to_vec();
         Ok((raw, data))

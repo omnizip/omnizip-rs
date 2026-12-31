@@ -47,7 +47,7 @@ impl OleReader {
                 continue;
             }
             let off = header.sector_offset(fs);
-            let s = data.get(off..off + sector).ok_or_else(|| {
+            let s = data.get(off..off.saturating_add(sector)).ok_or_else(|| {
                 ArchiveError::InvalidArchive("ole: FAT sector out of bounds".into())
             })?;
             fat.extend(
@@ -72,7 +72,7 @@ impl OleReader {
                 ));
             }
             let off = header.sector_offset(difat_next);
-            let s = data.get(off..off + sector).ok_or_else(|| {
+            let s = data.get(off..off.saturating_add(sector)).ok_or_else(|| {
                 ArchiveError::InvalidArchive("ole: DIFAT sector out of bounds".into())
             })?;
             let slots = s
@@ -84,7 +84,7 @@ impl OleReader {
                     continue;
                 }
                 let off = header.sector_offset(fs);
-                let s = data.get(off..off + sector).ok_or_else(|| {
+                let s = data.get(off..off.saturating_add(sector)).ok_or_else(|| {
                     ArchiveError::InvalidArchive("ole: FAT sector out of bounds".into())
                 })?;
                 fat.extend(
@@ -159,24 +159,33 @@ impl OleReader {
         let root_child = self.dir[0].child;
         let mut out = Vec::new();
         if root_child != fat::NOSTREAM {
-            self.walk_tree(root_child as usize, "", &mut out)?;
+            let mut visited = std::collections::HashSet::new();
+            self.walk_tree(root_child as usize, "", &mut out, &mut visited)?;
         }
         self.streams = out;
         Ok(())
     }
 
-    /// In-order walk of a storage's sibling BST.
+    /// In-order walk of a storage's sibling BST. `visited` guards
+    /// against malformed left/right/child links that form cycles
+    /// (which would otherwise recurse until stack overflow).
     fn walk_tree(
         &self,
         index: usize,
         prefix: &str,
         out: &mut Vec<(String, usize)>,
+        visited: &mut std::collections::HashSet<usize>,
     ) -> Result<(), ArchiveError> {
+        if !visited.insert(index) {
+            return Err(ArchiveError::InvalidArchive(
+                "ole: directory tree cycle".into(),
+            ));
+        }
         let entry = self.dir.get(index).ok_or_else(|| {
             ArchiveError::InvalidArchive(format!("ole: directory entry {index} missing"))
         })?;
         if entry.left != fat::NOSTREAM && entry.left as usize != index {
-            self.walk_tree(entry.left as usize, prefix, out)?;
+            self.walk_tree(entry.left as usize, prefix, out, visited)?;
         }
         let path = if prefix.is_empty() {
             entry.name.clone()
@@ -187,13 +196,13 @@ impl OleReader {
             obj_type::STREAM => out.push((path, index)),
             obj_type::STORAGE | obj_type::ROOT => {
                 if entry.child != fat::NOSTREAM {
-                    self.walk_tree(entry.child as usize, &path, out)?;
+                    self.walk_tree(entry.child as usize, &path, out, visited)?;
                 }
             }
             _ => {}
         }
         if entry.right != fat::NOSTREAM && entry.right as usize != index {
-            self.walk_tree(entry.right as usize, prefix, out)?;
+            self.walk_tree(entry.right as usize, prefix, out, visited)?;
         }
         Ok(())
     }
@@ -289,7 +298,7 @@ fn read_chain(
     while sect != fat::ENDOFCHAIN {
         let off = header.sector_offset(sect);
         out.extend_from_slice(
-            data.get(off..off + sector)
+            data.get(off..off.saturating_add(sector))
                 .ok_or_else(|| ArchiveError::InvalidArchive("ole: sector out of bounds".into()))?,
         );
         sect = *fat
