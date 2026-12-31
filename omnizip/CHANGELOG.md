@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Rename nested extraction feature to extraction by @[object]
+
+### Other
+
 - Flatten archive formats into the top-level omnizip modules by @[object]
 
 ### Other

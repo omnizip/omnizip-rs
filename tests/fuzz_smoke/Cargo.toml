@@ -8,7 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-omnizip = { path = "../../omnizip", version = "0.21.159" }
+omnizip = { path = "../../omnizip", version = "0.21.160" }
 
 [lints]
 workspace = true
