@@ -23,9 +23,9 @@ use crate::zstd::encoder::sequences::{encode_section, SeqTablesWire};
 use crate::zstd::xxhash;
 use crate::zstd::ZstdError;
 
-/// Maximum block content size (128 KiB per ZSTD spec). Use 127 KiB to
-/// avoid edge cases where some decoders reject exactly-128KiB blocks.
-pub(crate) const BLOCK_MAX_SIZE: usize = 127 * 1024;
+/// Maximum block content size (128 KiB per ZSTD spec — the reference's
+/// `ZSTD_BLOCKSIZE_MAX` and the size its pre-splitter assumes).
+pub(crate) const BLOCK_MAX_SIZE: usize = 128 * 1024;
 
 /// Total-variation distance between the byte histograms of two
 /// slices, above 0.25 meaning "different content regimes".
@@ -270,73 +270,23 @@ fn encode_frame_into(
     let mut offset = 0;
     while offset < plaintext.len() {
         let remaining = plaintext.len() - offset;
-        let chunk_size = remaining.min(BLOCK_MAX_SIZE);
+        // Pre-parse block splitting, ported from the reference's
+        // `zstd_preSplit.c`: only full 128 KiB blocks are eligible, and
+        // only once earlier blocks have achieved a net saving of at
+        // least 3 bytes (so the first block is never pre-split). The
+        // split level is the reference's per-strategy default.
+        let savings = offset as i64 - out.len() as i64;
+        let mut chunk_size = remaining.min(BLOCK_MAX_SIZE);
+        if remaining >= BLOCK_MAX_SIZE && savings >= 3 {
+            let level = crate::zstd::encoder::pre_split::split_level_for(params.strategy);
+            chunk_size = crate::zstd::encoder::pre_split::split_block_size(
+                &plaintext[offset..offset + BLOCK_MAX_SIZE],
+                level,
+            );
+        }
         let is_last = offset + chunk_size == plaintext.len();
         let block_end = offset + chunk_size;
-
-        // Adaptive block splitting (a coarse stand-in for the
-        // reference's entropy-based splitter): heterogeneous chunks —
-        // first and second halves' byte distributions diverge — get
-        // 16 KiB sub-blocks so each Huffman/FSE table fits its region.
-        // Homogeneous chunks (repetitive, uniform-random, or stationary
-        // text) keep 128 KiB blocks and their minimal header overhead.
-        // Threshold 0.25 total-variation distance separates cleanly:
-        // FITS headers-vs-data ~0.5; repetitive/random/stationary
-        // fixtures <= 0.024.
-        // The reference block-splits only at the opt tiers; running
-        // it at every level is a size-over-time mis-tier on
-        // heterogeneous binary (fits: the L1 sub-split costs 71% of
-        // encode for a 17% size win — I 13.6 with it vs 4.6 without,
-        // v7 board). ZSTD_SUBSPLIT_ALL restores it everywhere for
-        // measurement.
-        let split_all = crate::zstd::debug_flag!("ZSTD_SUBSPLIT_ALL");
-        let may_split = split_all
-            || matches!(
-                params.strategy,
-                crate::zstd::encoder::cparams::Strategy::Fast
-                    | crate::zstd::encoder::cparams::Strategy::Btopt
-                    | crate::zstd::encoder::cparams::Strategy::Btultra
-                    | crate::zstd::encoder::cparams::Strategy::Btultra2
-            );
-        let divergent = may_split && chunk_size >= 32 * 1024 && {
-            let mid = chunk_size / 2;
-            halves_diverge(
-                &plaintext[offset..offset + mid],
-                &plaintext[offset + mid..block_end],
-            )
-        };
-        let sub_split = divergent
-            && (matches!(
-                params.strategy,
-                crate::zstd::encoder::cparams::Strategy::Btopt
-                    | crate::zstd::encoder::cparams::Strategy::Btultra
-                    | crate::zstd::encoder::cparams::Strategy::Btultra2
-            ) || split_all)
-            && !crate::zstd::debug_flag!("ZSTD_NO_SUBSPLIT");
-        // Fast-tier half-split: the reference's L1/L2 emit 64 KiB
-        // blocks on heterogeneous content (fits ref stream: first
-        // block 128 KiB then 64 KiB blocks throughout — decoder-side
-        // SEC_DUMP, 2026-09-12), halving each literal Huffman section
-        // so its table fits the local regime. Our all-or-nothing
-        // 16 KiB sub-split was a v7-board time disaster at L1; the
-        // one-halving form is the reference's own operating point:
-        // fits L1 3,782,300 -> 3,576,456 (-5.44%, smaller than the
-        // reference's 3,596,632), plists L1 -3.33%, every homogeneous
-        // corpus file byte-identical, measured user-CPU cost <=5%
-        // (2026-09-12). ZSTD_NO_HALFSPLIT disables for measurement.
-        let half_split = divergent
-            && matches!(
-                params.strategy,
-                crate::zstd::encoder::cparams::Strategy::Fast
-            )
-            && !crate::zstd::debug_flag!("ZSTD_NO_HALFSPLIT");
-        let step = if sub_split {
-            16 * 1024
-        } else if half_split {
-            chunk_size / 2
-        } else {
-            chunk_size
-        };
+        let step = chunk_size;
 
         if ldm_enabled {
             let mut sub = offset;

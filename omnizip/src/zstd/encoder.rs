@@ -17,6 +17,7 @@ pub mod lazy;
 pub mod ldm;
 pub mod match_finder;
 pub mod opt;
+pub(crate) mod pre_split;
 pub mod row;
 pub mod sequences;
 
