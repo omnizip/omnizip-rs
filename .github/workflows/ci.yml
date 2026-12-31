@@ -280,6 +280,7 @@ jobs:
               hlp_writer installshield lit lit_writer kwaj_szdd_oab
               format_fuzz_smoke format_tools archive_parser_regressions
               extraction_archive extraction_recursive extraction_testsuite
+              extraction_policy
               bzip2_round_trip codecs_tree_mf zstd_seq_exec_match_copy
               zstd_seq_split_env zstd_warm zstd_z315_regression
               zstd_1_6_regressions
