@@ -12,18 +12,26 @@ fn main() {
     let mut data = Vec::new();
     std::io::stdin().read_to_end(&mut data).expect("stdin");
     let out = match codec {
-        "zstd" => omnizip::zstd::ZstdCodec.compress(&data, cl),
-        "xz" => omnizip::lzma::LzmaCodec.compress(&data, cl),
-        "bzip2" => omnizip::bzip2::Bzip2Codec.compress(&data, cl),
-        "deflate" => omnizip::libdeflate::compress_raw(&data, level),
+        "zstd" => omnizip::zstd::ZstdCodec
+            .compress(&data, cl)
+            .map_err(|e| e.to_string()),
+        "xz" => omnizip::lzma::LzmaCodec
+            .compress(&data, cl)
+            .map_err(|e| e.to_string()),
+        "bzip2" => omnizip::bzip2::Bzip2Codec
+            .compress(&data, cl)
+            .map_err(|e| e.to_string()),
+        "deflate" => omnizip::libdeflate::compress_raw(&data, level).map_err(|e| e.to_string()),
         "gzip" => {
             let opts = omnizip::archive_core::formats::gzip::GzipOptions {
                 level: level.min(9),
                 ..Default::default()
             };
-            omnizip::archive_core::formats::gzip::compress(&data, &opts)
+            omnizip::archive_core::formats::gzip::compress(&data, &opts).map_err(|e| e.to_string())
         }
-        "lz4" => omnizip::lz4::Lz4FastCodec.compress(&data, cl),
+        "lz4" => omnizip::lz4::Lz4FastCodec
+            .compress(&data, cl)
+            .map_err(|e| e.to_string()),
         other => {
             eprintln!("unsupported codec {other}");
             std::process::exit(2);
