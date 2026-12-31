@@ -643,6 +643,24 @@ mod tests {
     }
 
     #[test]
+    fn winzip_aes_zipx_methods_round_trip() {
+        use crate::archive_core::{ArchiveReader, NewEntry, WriteOptions};
+        let opts = WriteOptions::deterministic();
+        let payload = b"encrypted zipx payload\n".repeat(40);
+        for method in [ZipMethod::Bzip2, ZipMethod::Lzma, ZipMethod::Zstd] {
+            let mut w = ZipWriter::new()
+                .with_password("zipx-secret")
+                .with_method(method);
+            w.add_file(&NewEntry::file("secret.txt", &opts), &payload, &opts)
+                .unwrap();
+            let bytes = w.finish_bytes().unwrap();
+            let mut r = ZipReader::from_bytes(&bytes).unwrap();
+            r.set_password("zipx-secret");
+            assert_eq!(r.read_entry(0).unwrap(), payload, "zipx method {method:?}");
+        }
+    }
+
+    #[test]
     fn winzip_aes_round_trip_and_wrong_password() {
         let opts = WriteOptions::deterministic().with_mtime(1_700_000_000);
         let mut w = ZipWriter::new().with_password("swordfish");
