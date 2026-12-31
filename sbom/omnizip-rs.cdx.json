@@ -1,0 +1,1418 @@
+{
+  "bomFormat": "CycloneDX",
+  "components": [
+    {
+      "bom-ref": "pkg:cargo/adler2@2.0.1",
+      "name": "adler2",
+      "purl": "pkg:cargo/adler2@2.0.1",
+      "type": "library",
+      "version": "2.0.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/aes@0.9.2",
+      "name": "aes",
+      "purl": "pkg:cargo/aes@0.9.2",
+      "type": "library",
+      "version": "0.9.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/anstream@1.0.1",
+      "name": "anstream",
+      "purl": "pkg:cargo/anstream@1.0.1",
+      "type": "library",
+      "version": "1.0.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/anstyle@1.0.15",
+      "name": "anstyle",
+      "purl": "pkg:cargo/anstyle@1.0.15",
+      "type": "library",
+      "version": "1.0.15"
+    },
+    {
+      "bom-ref": "pkg:cargo/anstyle-parse@1.0.1",
+      "name": "anstyle-parse",
+      "purl": "pkg:cargo/anstyle-parse@1.0.1",
+      "type": "library",
+      "version": "1.0.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/anstyle-query@1.1.6",
+      "name": "anstyle-query",
+      "purl": "pkg:cargo/anstyle-query@1.1.6",
+      "type": "library",
+      "version": "1.1.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/anstyle-wincon@3.0.12",
+      "name": "anstyle-wincon",
+      "purl": "pkg:cargo/anstyle-wincon@3.0.12",
+      "type": "library",
+      "version": "3.0.12"
+    },
+    {
+      "bom-ref": "pkg:cargo/autocfg@1.5.2",
+      "name": "autocfg",
+      "purl": "pkg:cargo/autocfg@1.5.2",
+      "type": "library",
+      "version": "1.5.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/base64@0.22.1",
+      "name": "base64",
+      "purl": "pkg:cargo/base64@0.22.1",
+      "type": "library",
+      "version": "0.22.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/bit-set@0.8.0",
+      "name": "bit-set",
+      "purl": "pkg:cargo/bit-set@0.8.0",
+      "type": "library",
+      "version": "0.8.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/bit-vec@0.8.0",
+      "name": "bit-vec",
+      "purl": "pkg:cargo/bit-vec@0.8.0",
+      "type": "library",
+      "version": "0.8.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/bitflags@2.13.2",
+      "name": "bitflags",
+      "purl": "pkg:cargo/bitflags@2.13.2",
+      "type": "library",
+      "version": "2.13.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/block-buffer@0.12.3",
+      "name": "block-buffer",
+      "purl": "pkg:cargo/block-buffer@0.12.3",
+      "type": "library",
+      "version": "0.12.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/bumpalo@3.20.4",
+      "name": "bumpalo",
+      "purl": "pkg:cargo/bumpalo@3.20.4",
+      "type": "library",
+      "version": "3.20.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/bytemuck@1.25.2",
+      "name": "bytemuck",
+      "purl": "pkg:cargo/bytemuck@1.25.2",
+      "type": "library",
+      "version": "1.25.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/cast@0.3.0",
+      "name": "cast",
+      "purl": "pkg:cargo/cast@0.3.0",
+      "type": "library",
+      "version": "0.3.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/cc@1.16.0",
+      "name": "cc",
+      "purl": "pkg:cargo/cc@1.16.0",
+      "type": "library",
+      "version": "1.16.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/cfg-if@1.0.5",
+      "name": "cfg-if",
+      "purl": "pkg:cargo/cfg-if@1.0.5",
+      "type": "library",
+      "version": "1.0.5"
+    },
+    {
+      "bom-ref": "pkg:cargo/cfg_aliases@0.2.2",
+      "name": "cfg_aliases",
+      "purl": "pkg:cargo/cfg_aliases@0.2.2",
+      "type": "library",
+      "version": "0.2.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/cipher@0.5.3",
+      "name": "cipher",
+      "purl": "pkg:cargo/cipher@0.5.3",
+      "type": "library",
+      "version": "0.5.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/clap@4.6.10",
+      "name": "clap",
+      "purl": "pkg:cargo/clap@4.6.10",
+      "type": "library",
+      "version": "4.6.10"
+    },
+    {
+      "bom-ref": "pkg:cargo/clap_builder@4.6.10",
+      "name": "clap_builder",
+      "purl": "pkg:cargo/clap_builder@4.6.10",
+      "type": "library",
+      "version": "4.6.10"
+    },
+    {
+      "bom-ref": "pkg:cargo/clap_derive@4.6.9",
+      "name": "clap_derive",
+      "purl": "pkg:cargo/clap_derive@4.6.9",
+      "type": "library",
+      "version": "4.6.9"
+    },
+    {
+      "bom-ref": "pkg:cargo/clap_lex@1.1.2",
+      "name": "clap_lex",
+      "purl": "pkg:cargo/clap_lex@1.1.2",
+      "type": "library",
+      "version": "1.1.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/cmov@0.5.4",
+      "name": "cmov",
+      "purl": "pkg:cargo/cmov@0.5.4",
+      "type": "library",
+      "version": "0.5.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/colorchoice@1.0.6",
+      "name": "colorchoice",
+      "purl": "pkg:cargo/colorchoice@1.0.6",
+      "type": "library",
+      "version": "1.0.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/const-oid@0.10.3",
+      "name": "const-oid",
+      "purl": "pkg:cargo/const-oid@0.10.3",
+      "type": "library",
+      "version": "0.10.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/constant_time_eq@0.6.2",
+      "name": "constant_time_eq",
+      "purl": "pkg:cargo/constant_time_eq@0.6.2",
+      "type": "library",
+      "version": "0.6.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/cpubits@0.1.1",
+      "name": "cpubits",
+      "purl": "pkg:cargo/cpubits@0.1.1",
+      "type": "library",
+      "version": "0.1.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/cpufeatures@0.3.2",
+      "name": "cpufeatures",
+      "purl": "pkg:cargo/cpufeatures@0.3.2",
+      "type": "library",
+      "version": "0.3.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/crc32fast@1.5.6",
+      "name": "crc32fast",
+      "purl": "pkg:cargo/crc32fast@1.5.6",
+      "type": "library",
+      "version": "1.5.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/crypto-common@0.2.2",
+      "name": "crypto-common",
+      "purl": "pkg:cargo/crypto-common@0.2.2",
+      "type": "library",
+      "version": "0.2.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/ctr@0.10.1",
+      "name": "ctr",
+      "purl": "pkg:cargo/ctr@0.10.1",
+      "type": "library",
+      "version": "0.10.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/ctutils@0.4.2",
+      "name": "ctutils",
+      "purl": "pkg:cargo/ctutils@0.4.2",
+      "type": "library",
+      "version": "0.4.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/digest@0.11.3",
+      "name": "digest",
+      "purl": "pkg:cargo/digest@0.11.3",
+      "type": "library",
+      "version": "0.11.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/displaydoc@0.2.7",
+      "name": "displaydoc",
+      "purl": "pkg:cargo/displaydoc@0.2.7",
+      "type": "library",
+      "version": "0.2.7"
+    },
+    {
+      "bom-ref": "pkg:cargo/equivalent@1.0.3",
+      "name": "equivalent",
+      "purl": "pkg:cargo/equivalent@1.0.3",
+      "type": "library",
+      "version": "1.0.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/errno@0.3.15",
+      "name": "errno",
+      "purl": "pkg:cargo/errno@0.3.15",
+      "type": "library",
+      "version": "0.3.15"
+    },
+    {
+      "bom-ref": "pkg:cargo/fastrand@2.5.0",
+      "name": "fastrand",
+      "purl": "pkg:cargo/fastrand@2.5.0",
+      "type": "library",
+      "version": "2.5.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/find-msvc-tools@0.1.18",
+      "name": "find-msvc-tools",
+      "purl": "pkg:cargo/find-msvc-tools@0.1.18",
+      "type": "library",
+      "version": "0.1.18"
+    },
+    {
+      "bom-ref": "pkg:cargo/flate2@1.2.0",
+      "name": "flate2",
+      "purl": "pkg:cargo/flate2@1.2.0",
+      "type": "library",
+      "version": "1.2.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/fnv@1.0.7",
+      "name": "fnv",
+      "purl": "pkg:cargo/fnv@1.0.7",
+      "type": "library",
+      "version": "1.0.7"
+    },
+    {
+      "bom-ref": "pkg:cargo/form_urlencoded@1.2.3",
+      "name": "form_urlencoded",
+      "purl": "pkg:cargo/form_urlencoded@1.2.3",
+      "type": "library",
+      "version": "1.2.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/futures-core@0.3.34",
+      "name": "futures-core",
+      "purl": "pkg:cargo/futures-core@0.3.34",
+      "type": "library",
+      "version": "0.3.34"
+    },
+    {
+      "bom-ref": "pkg:cargo/futures-task@0.3.34",
+      "name": "futures-task",
+      "purl": "pkg:cargo/futures-task@0.3.34",
+      "type": "library",
+      "version": "0.3.34"
+    },
+    {
+      "bom-ref": "pkg:cargo/futures-util@0.3.34",
+      "name": "futures-util",
+      "purl": "pkg:cargo/futures-util@0.3.34",
+      "type": "library",
+      "version": "0.3.34"
+    },
+    {
+      "bom-ref": "pkg:cargo/fuzz-smoke@0.21.160",
+      "name": "fuzz-smoke",
+      "purl": "pkg:cargo/fuzz-smoke@0.21.160",
+      "type": "library",
+      "version": "0.21.160"
+    },
+    {
+      "bom-ref": "pkg:cargo/getrandom@0.2.17",
+      "name": "getrandom",
+      "purl": "pkg:cargo/getrandom@0.2.17",
+      "type": "library",
+      "version": "0.2.17"
+    },
+    {
+      "bom-ref": "pkg:cargo/getrandom@0.3.4",
+      "name": "getrandom",
+      "purl": "pkg:cargo/getrandom@0.3.4",
+      "type": "library",
+      "version": "0.3.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/getrandom@0.4.4",
+      "name": "getrandom",
+      "purl": "pkg:cargo/getrandom@0.4.4",
+      "type": "library",
+      "version": "0.4.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/hashbrown@0.17.2",
+      "name": "hashbrown",
+      "purl": "pkg:cargo/hashbrown@0.17.2",
+      "type": "library",
+      "version": "0.17.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/heck@0.5.0",
+      "name": "heck",
+      "purl": "pkg:cargo/heck@0.5.0",
+      "type": "library",
+      "version": "0.5.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/hmac@0.13.0",
+      "name": "hmac",
+      "purl": "pkg:cargo/hmac@0.13.0",
+      "type": "library",
+      "version": "0.13.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/hybrid-array@0.4.16",
+      "name": "hybrid-array",
+      "purl": "pkg:cargo/hybrid-array@0.4.16",
+      "type": "library",
+      "version": "0.4.16"
+    },
+    {
+      "bom-ref": "pkg:cargo/icu_collections@2.1.1",
+      "name": "icu_collections",
+      "purl": "pkg:cargo/icu_collections@2.1.1",
+      "type": "library",
+      "version": "2.1.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/icu_locale_core@2.1.1",
+      "name": "icu_locale_core",
+      "purl": "pkg:cargo/icu_locale_core@2.1.1",
+      "type": "library",
+      "version": "2.1.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/icu_normalizer@2.1.1",
+      "name": "icu_normalizer",
+      "purl": "pkg:cargo/icu_normalizer@2.1.1",
+      "type": "library",
+      "version": "2.1.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/icu_normalizer_data@2.1.1",
+      "name": "icu_normalizer_data",
+      "purl": "pkg:cargo/icu_normalizer_data@2.1.1",
+      "type": "library",
+      "version": "2.1.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/icu_properties@2.1.2",
+      "name": "icu_properties",
+      "purl": "pkg:cargo/icu_properties@2.1.2",
+      "type": "library",
+      "version": "2.1.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/icu_properties_data@2.1.2",
+      "name": "icu_properties_data",
+      "purl": "pkg:cargo/icu_properties_data@2.1.2",
+      "type": "library",
+      "version": "2.1.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/icu_provider@2.1.1",
+      "name": "icu_provider",
+      "purl": "pkg:cargo/icu_provider@2.1.1",
+      "type": "library",
+      "version": "2.1.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/idna@1.1.0",
+      "name": "idna",
+      "purl": "pkg:cargo/idna@1.1.0",
+      "type": "library",
+      "version": "1.1.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/idna_adapter@1.2.1",
+      "name": "idna_adapter",
+      "purl": "pkg:cargo/idna_adapter@1.2.1",
+      "type": "library",
+      "version": "1.2.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/indexmap@2.15.0",
+      "name": "indexmap",
+      "purl": "pkg:cargo/indexmap@2.15.0",
+      "type": "library",
+      "version": "2.15.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/inout@0.2.6",
+      "name": "inout",
+      "purl": "pkg:cargo/inout@0.2.6",
+      "type": "library",
+      "version": "0.2.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/is_terminal_polyfill@1.70.2",
+      "name": "is_terminal_polyfill",
+      "purl": "pkg:cargo/is_terminal_polyfill@1.70.2",
+      "type": "library",
+      "version": "1.70.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/itoa@1.0.19",
+      "name": "itoa",
+      "purl": "pkg:cargo/itoa@1.0.19",
+      "type": "library",
+      "version": "1.0.19"
+    },
+    {
+      "bom-ref": "pkg:cargo/js-sys@0.3.108",
+      "name": "js-sys",
+      "purl": "pkg:cargo/js-sys@0.3.108",
+      "type": "library",
+      "version": "0.3.108"
+    },
+    {
+      "bom-ref": "pkg:cargo/libc@0.2.192",
+      "name": "libc",
+      "purl": "pkg:cargo/libc@0.2.192",
+      "type": "library",
+      "version": "0.2.192"
+    },
+    {
+      "bom-ref": "pkg:cargo/libm@0.2.16",
+      "name": "libm",
+      "purl": "pkg:cargo/libm@0.2.16",
+      "type": "library",
+      "version": "0.2.16"
+    },
+    {
+      "bom-ref": "pkg:cargo/linux-raw-sys@0.12.1",
+      "name": "linux-raw-sys",
+      "purl": "pkg:cargo/linux-raw-sys@0.12.1",
+      "type": "library",
+      "version": "0.12.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/litemap@0.8.3",
+      "name": "litemap",
+      "purl": "pkg:cargo/litemap@0.8.3",
+      "type": "library",
+      "version": "0.8.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/log@0.4.35",
+      "name": "log",
+      "purl": "pkg:cargo/log@0.4.35",
+      "type": "library",
+      "version": "0.4.35"
+    },
+    {
+      "bom-ref": "pkg:cargo/md-5@0.11.0",
+      "name": "md-5",
+      "purl": "pkg:cargo/md-5@0.11.0",
+      "type": "library",
+      "version": "0.11.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/memchr@2.8.4",
+      "name": "memchr",
+      "purl": "pkg:cargo/memchr@2.8.4",
+      "type": "library",
+      "version": "2.8.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/minicov@0.3.8",
+      "name": "minicov",
+      "purl": "pkg:cargo/minicov@0.3.8",
+      "type": "library",
+      "version": "0.3.8"
+    },
+    {
+      "bom-ref": "pkg:cargo/miniz_oxide@0.9.1",
+      "name": "miniz_oxide",
+      "purl": "pkg:cargo/miniz_oxide@0.9.1",
+      "type": "library",
+      "version": "0.9.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/nix@0.32.0",
+      "name": "nix",
+      "purl": "pkg:cargo/nix@0.32.0",
+      "type": "library",
+      "version": "0.32.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/nu-ansi-term@0.50.3",
+      "name": "nu-ansi-term",
+      "purl": "pkg:cargo/nu-ansi-term@0.50.3",
+      "type": "library",
+      "version": "0.50.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/num-traits@0.2.19",
+      "name": "num-traits",
+      "purl": "pkg:cargo/num-traits@0.2.19",
+      "type": "library",
+      "version": "0.2.19"
+    },
+    {
+      "bom-ref": "pkg:cargo/omnizip@0.21.160",
+      "name": "omnizip",
+      "purl": "pkg:cargo/omnizip@0.21.160",
+      "type": "library",
+      "version": "0.21.160"
+    },
+    {
+      "bom-ref": "pkg:cargo/omnizip-bench@0.21.160",
+      "name": "omnizip-bench",
+      "purl": "pkg:cargo/omnizip-bench@0.21.160",
+      "type": "library",
+      "version": "0.21.160"
+    },
+    {
+      "bom-ref": "pkg:cargo/omnizip-benchmarks@0.21.160",
+      "name": "omnizip-benchmarks",
+      "purl": "pkg:cargo/omnizip-benchmarks@0.21.160",
+      "type": "library",
+      "version": "0.21.160"
+    },
+    {
+      "bom-ref": "pkg:cargo/omnizip-conformance@0.21.160",
+      "name": "omnizip-conformance",
+      "purl": "pkg:cargo/omnizip-conformance@0.21.160",
+      "type": "library",
+      "version": "0.21.160"
+    },
+    {
+      "bom-ref": "pkg:cargo/omnizip-determinism@0.21.160",
+      "name": "omnizip-determinism",
+      "purl": "pkg:cargo/omnizip-determinism@0.21.160",
+      "type": "library",
+      "version": "0.21.160"
+    },
+    {
+      "bom-ref": "pkg:cargo/omnizip-differential@0.21.160",
+      "name": "omnizip-differential",
+      "purl": "pkg:cargo/omnizip-differential@0.21.160",
+      "type": "library",
+      "version": "0.21.160"
+    },
+    {
+      "bom-ref": "pkg:cargo/omnizip-ffi@0.21.160",
+      "name": "omnizip-ffi",
+      "purl": "pkg:cargo/omnizip-ffi@0.21.160",
+      "type": "library",
+      "version": "0.21.160"
+    },
+    {
+      "bom-ref": "pkg:cargo/omnizip-property@0.21.160",
+      "name": "omnizip-property",
+      "purl": "pkg:cargo/omnizip-property@0.21.160",
+      "type": "library",
+      "version": "0.21.160"
+    },
+    {
+      "bom-ref": "pkg:cargo/omnizip-security-tests@0.21.160",
+      "name": "omnizip-security-tests",
+      "purl": "pkg:cargo/omnizip-security-tests@0.21.160",
+      "type": "library",
+      "version": "0.21.160"
+    },
+    {
+      "bom-ref": "pkg:cargo/once_cell@1.21.4",
+      "name": "once_cell",
+      "purl": "pkg:cargo/once_cell@1.21.4",
+      "type": "library",
+      "version": "1.21.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/once_cell_polyfill@1.70.2",
+      "name": "once_cell_polyfill",
+      "purl": "pkg:cargo/once_cell_polyfill@1.70.2",
+      "type": "library",
+      "version": "1.70.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/oorandom@11.1.5",
+      "name": "oorandom",
+      "purl": "pkg:cargo/oorandom@11.1.5",
+      "type": "library",
+      "version": "11.1.5"
+    },
+    {
+      "bom-ref": "pkg:cargo/ozip@0.21.160",
+      "name": "ozip",
+      "purl": "pkg:cargo/ozip@0.21.160",
+      "type": "library",
+      "version": "0.21.160"
+    },
+    {
+      "bom-ref": "pkg:cargo/pbkdf2@0.13.0",
+      "name": "pbkdf2",
+      "purl": "pkg:cargo/pbkdf2@0.13.0",
+      "type": "library",
+      "version": "0.13.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/percent-encoding@2.3.2",
+      "name": "percent-encoding",
+      "purl": "pkg:cargo/percent-encoding@2.3.2",
+      "type": "library",
+      "version": "2.3.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/pin-project-lite@0.2.19",
+      "name": "pin-project-lite",
+      "purl": "pkg:cargo/pin-project-lite@0.2.19",
+      "type": "library",
+      "version": "0.2.19"
+    },
+    {
+      "bom-ref": "pkg:cargo/potential_utf@0.1.6",
+      "name": "potential_utf",
+      "purl": "pkg:cargo/potential_utf@0.1.6",
+      "type": "library",
+      "version": "0.1.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/ppv-lite86@0.2.21",
+      "name": "ppv-lite86",
+      "purl": "pkg:cargo/ppv-lite86@0.2.21",
+      "type": "library",
+      "version": "0.2.21"
+    },
+    {
+      "bom-ref": "pkg:cargo/proc-macro2@1.0.113",
+      "name": "proc-macro2",
+      "purl": "pkg:cargo/proc-macro2@1.0.113",
+      "type": "library",
+      "version": "1.0.113"
+    },
+    {
+      "bom-ref": "pkg:cargo/proptest@1.11.0",
+      "name": "proptest",
+      "purl": "pkg:cargo/proptest@1.11.0",
+      "type": "library",
+      "version": "1.11.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/quick-error@1.2.3",
+      "name": "quick-error",
+      "purl": "pkg:cargo/quick-error@1.2.3",
+      "type": "library",
+      "version": "1.2.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/quote@1.0.47",
+      "name": "quote",
+      "purl": "pkg:cargo/quote@1.0.47",
+      "type": "library",
+      "version": "1.0.47"
+    },
+    {
+      "bom-ref": "pkg:cargo/r-efi@5.3.0",
+      "name": "r-efi",
+      "purl": "pkg:cargo/r-efi@5.3.0",
+      "type": "library",
+      "version": "5.3.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/r-efi@7.2.0",
+      "name": "r-efi",
+      "purl": "pkg:cargo/r-efi@7.2.0",
+      "type": "library",
+      "version": "7.2.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/rand@0.9.5",
+      "name": "rand",
+      "purl": "pkg:cargo/rand@0.9.5",
+      "type": "library",
+      "version": "0.9.5"
+    },
+    {
+      "bom-ref": "pkg:cargo/rand_chacha@0.9.0",
+      "name": "rand_chacha",
+      "purl": "pkg:cargo/rand_chacha@0.9.0",
+      "type": "library",
+      "version": "0.9.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/rand_core@0.9.5",
+      "name": "rand_core",
+      "purl": "pkg:cargo/rand_core@0.9.5",
+      "type": "library",
+      "version": "0.9.5"
+    },
+    {
+      "bom-ref": "pkg:cargo/rand_xorshift@0.4.0",
+      "name": "rand_xorshift",
+      "purl": "pkg:cargo/rand_xorshift@0.4.0",
+      "type": "library",
+      "version": "0.4.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/regex-syntax@0.8.12",
+      "name": "regex-syntax",
+      "purl": "pkg:cargo/regex-syntax@0.8.12",
+      "type": "library",
+      "version": "0.8.12"
+    },
+    {
+      "bom-ref": "pkg:cargo/ring@0.17.14",
+      "name": "ring",
+      "purl": "pkg:cargo/ring@0.17.14",
+      "type": "library",
+      "version": "0.17.14"
+    },
+    {
+      "bom-ref": "pkg:cargo/rustix@1.1.7",
+      "name": "rustix",
+      "purl": "pkg:cargo/rustix@1.1.7",
+      "type": "library",
+      "version": "1.1.7"
+    },
+    {
+      "bom-ref": "pkg:cargo/rustls@0.23.49",
+      "name": "rustls",
+      "purl": "pkg:cargo/rustls@0.23.49",
+      "type": "library",
+      "version": "0.23.49"
+    },
+    {
+      "bom-ref": "pkg:cargo/rustls-pki-types@1.16.0",
+      "name": "rustls-pki-types",
+      "purl": "pkg:cargo/rustls-pki-types@1.16.0",
+      "type": "library",
+      "version": "1.16.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/rustls-webpki@0.103.17",
+      "name": "rustls-webpki",
+      "purl": "pkg:cargo/rustls-webpki@0.103.17",
+      "type": "library",
+      "version": "0.103.17"
+    },
+    {
+      "bom-ref": "pkg:cargo/rustversion@1.0.23",
+      "name": "rustversion",
+      "purl": "pkg:cargo/rustversion@1.0.23",
+      "type": "library",
+      "version": "1.0.23"
+    },
+    {
+      "bom-ref": "pkg:cargo/rusty-fork@0.3.1",
+      "name": "rusty-fork",
+      "purl": "pkg:cargo/rusty-fork@0.3.1",
+      "type": "library",
+      "version": "0.3.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/ryu@1.0.23",
+      "name": "ryu",
+      "purl": "pkg:cargo/ryu@1.0.23",
+      "type": "library",
+      "version": "1.0.23"
+    },
+    {
+      "bom-ref": "pkg:cargo/same-file@1.0.6",
+      "name": "same-file",
+      "purl": "pkg:cargo/same-file@1.0.6",
+      "type": "library",
+      "version": "1.0.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/serde@1.0.230",
+      "name": "serde",
+      "purl": "pkg:cargo/serde@1.0.230",
+      "type": "library",
+      "version": "1.0.230"
+    },
+    {
+      "bom-ref": "pkg:cargo/serde_core@1.0.230",
+      "name": "serde_core",
+      "purl": "pkg:cargo/serde_core@1.0.230",
+      "type": "library",
+      "version": "1.0.230"
+    },
+    {
+      "bom-ref": "pkg:cargo/serde_derive@1.0.230",
+      "name": "serde_derive",
+      "purl": "pkg:cargo/serde_derive@1.0.230",
+      "type": "library",
+      "version": "1.0.230"
+    },
+    {
+      "bom-ref": "pkg:cargo/serde_json@1.0.157",
+      "name": "serde_json",
+      "purl": "pkg:cargo/serde_json@1.0.157",
+      "type": "library",
+      "version": "1.0.157"
+    },
+    {
+      "bom-ref": "pkg:cargo/serde_yaml@0.9.34+deprecated",
+      "name": "serde_yaml",
+      "purl": "pkg:cargo/serde_yaml@0.9.34+deprecated",
+      "type": "library",
+      "version": "0.9.34+deprecated"
+    },
+    {
+      "bom-ref": "pkg:cargo/sha1@0.11.0",
+      "name": "sha1",
+      "purl": "pkg:cargo/sha1@0.11.0",
+      "type": "library",
+      "version": "0.11.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/sha2@0.11.0",
+      "name": "sha2",
+      "purl": "pkg:cargo/sha2@0.11.0",
+      "type": "library",
+      "version": "0.11.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/shlex@2.0.1",
+      "name": "shlex",
+      "purl": "pkg:cargo/shlex@2.0.1",
+      "type": "library",
+      "version": "2.0.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/simd-adler32@0.3.10",
+      "name": "simd-adler32",
+      "purl": "pkg:cargo/simd-adler32@0.3.10",
+      "type": "library",
+      "version": "0.3.10"
+    },
+    {
+      "bom-ref": "pkg:cargo/slab@0.4.12",
+      "name": "slab",
+      "purl": "pkg:cargo/slab@0.4.12",
+      "type": "library",
+      "version": "0.4.12"
+    },
+    {
+      "bom-ref": "pkg:cargo/smallvec@1.16.7",
+      "name": "smallvec",
+      "purl": "pkg:cargo/smallvec@1.16.7",
+      "type": "library",
+      "version": "1.16.7"
+    },
+    {
+      "bom-ref": "pkg:cargo/snap@1.1.2",
+      "name": "snap",
+      "purl": "pkg:cargo/snap@1.1.2",
+      "type": "library",
+      "version": "1.1.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/stable_deref_trait@1.2.1",
+      "name": "stable_deref_trait",
+      "purl": "pkg:cargo/stable_deref_trait@1.2.1",
+      "type": "library",
+      "version": "1.2.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/strsim@0.11.1",
+      "name": "strsim",
+      "purl": "pkg:cargo/strsim@0.11.1",
+      "type": "library",
+      "version": "0.11.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/subtle@2.6.1",
+      "name": "subtle",
+      "purl": "pkg:cargo/subtle@2.6.1",
+      "type": "library",
+      "version": "2.6.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/syn@2.0.119",
+      "name": "syn",
+      "purl": "pkg:cargo/syn@2.0.119",
+      "type": "library",
+      "version": "2.0.119"
+    },
+    {
+      "bom-ref": "pkg:cargo/syn@3.0.12",
+      "name": "syn",
+      "purl": "pkg:cargo/syn@3.0.12",
+      "type": "library",
+      "version": "3.0.12"
+    },
+    {
+      "bom-ref": "pkg:cargo/synstructure@0.14.0",
+      "name": "synstructure",
+      "purl": "pkg:cargo/synstructure@0.14.0",
+      "type": "library",
+      "version": "0.14.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/tempfile@3.27.0",
+      "name": "tempfile",
+      "purl": "pkg:cargo/tempfile@3.27.0",
+      "type": "library",
+      "version": "3.27.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/thiserror@2.0.27",
+      "name": "thiserror",
+      "purl": "pkg:cargo/thiserror@2.0.27",
+      "type": "library",
+      "version": "2.0.27"
+    },
+    {
+      "bom-ref": "pkg:cargo/thiserror-impl@2.0.27",
+      "name": "thiserror-impl",
+      "purl": "pkg:cargo/thiserror-impl@2.0.27",
+      "type": "library",
+      "version": "2.0.27"
+    },
+    {
+      "bom-ref": "pkg:cargo/tinystr@0.8.5",
+      "name": "tinystr",
+      "purl": "pkg:cargo/tinystr@0.8.5",
+      "type": "library",
+      "version": "0.8.5"
+    },
+    {
+      "bom-ref": "pkg:cargo/tokio@1.55.1",
+      "name": "tokio",
+      "purl": "pkg:cargo/tokio@1.55.1",
+      "type": "library",
+      "version": "1.55.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/typed-path@0.13.0",
+      "name": "typed-path",
+      "purl": "pkg:cargo/typed-path@0.13.0",
+      "type": "library",
+      "version": "0.13.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/typenum@1.20.1",
+      "name": "typenum",
+      "purl": "pkg:cargo/typenum@1.20.1",
+      "type": "library",
+      "version": "1.20.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/unarray@0.1.4",
+      "name": "unarray",
+      "purl": "pkg:cargo/unarray@0.1.4",
+      "type": "library",
+      "version": "0.1.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/unicode-ident@1.0.27",
+      "name": "unicode-ident",
+      "purl": "pkg:cargo/unicode-ident@1.0.27",
+      "type": "library",
+      "version": "1.0.27"
+    },
+    {
+      "bom-ref": "pkg:cargo/unsafe-libyaml@0.2.11",
+      "name": "unsafe-libyaml",
+      "purl": "pkg:cargo/unsafe-libyaml@0.2.11",
+      "type": "library",
+      "version": "0.2.11"
+    },
+    {
+      "bom-ref": "pkg:cargo/untrusted@0.9.0",
+      "name": "untrusted",
+      "purl": "pkg:cargo/untrusted@0.9.0",
+      "type": "library",
+      "version": "0.9.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/ureq@2.12.1",
+      "name": "ureq",
+      "purl": "pkg:cargo/ureq@2.12.1",
+      "type": "library",
+      "version": "2.12.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/url@2.5.9",
+      "name": "url",
+      "purl": "pkg:cargo/url@2.5.9",
+      "type": "library",
+      "version": "2.5.9"
+    },
+    {
+      "bom-ref": "pkg:cargo/utf8_iter@1.1.0",
+      "name": "utf8_iter",
+      "purl": "pkg:cargo/utf8_iter@1.1.0",
+      "type": "library",
+      "version": "1.1.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/utf8parse@0.2.2",
+      "name": "utf8parse",
+      "purl": "pkg:cargo/utf8parse@0.2.2",
+      "type": "library",
+      "version": "0.2.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/utf_types@1.0.0",
+      "name": "utf_types",
+      "purl": "pkg:cargo/utf_types@1.0.0",
+      "type": "library",
+      "version": "1.0.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/wait-timeout@0.2.1",
+      "name": "wait-timeout",
+      "purl": "pkg:cargo/wait-timeout@0.2.1",
+      "type": "library",
+      "version": "0.2.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/walkdir@2.5.1",
+      "name": "walkdir",
+      "purl": "pkg:cargo/walkdir@2.5.1",
+      "type": "library",
+      "version": "2.5.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/wasi@0.11.1+wasi-snapshot-preview1",
+      "name": "wasi",
+      "purl": "pkg:cargo/wasi@0.11.1+wasi-snapshot-preview1",
+      "type": "library",
+      "version": "0.11.1+wasi-snapshot-preview1"
+    },
+    {
+      "bom-ref": "pkg:cargo/wasip2@1.0.1+wasi-0.2.4",
+      "name": "wasip2",
+      "purl": "pkg:cargo/wasip2@1.0.1+wasi-0.2.4",
+      "type": "library",
+      "version": "1.0.1+wasi-0.2.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/wasm-bindgen@0.2.131",
+      "name": "wasm-bindgen",
+      "purl": "pkg:cargo/wasm-bindgen@0.2.131",
+      "type": "library",
+      "version": "0.2.131"
+    },
+    {
+      "bom-ref": "pkg:cargo/wasm-bindgen-futures@0.4.81",
+      "name": "wasm-bindgen-futures",
+      "purl": "pkg:cargo/wasm-bindgen-futures@0.4.81",
+      "type": "library",
+      "version": "0.4.81"
+    },
+    {
+      "bom-ref": "pkg:cargo/wasm-bindgen-macro@0.2.131",
+      "name": "wasm-bindgen-macro",
+      "purl": "pkg:cargo/wasm-bindgen-macro@0.2.131",
+      "type": "library",
+      "version": "0.2.131"
+    },
+    {
+      "bom-ref": "pkg:cargo/wasm-bindgen-macro-support@0.2.131",
+      "name": "wasm-bindgen-macro-support",
+      "purl": "pkg:cargo/wasm-bindgen-macro-support@0.2.131",
+      "type": "library",
+      "version": "0.2.131"
+    },
+    {
+      "bom-ref": "pkg:cargo/wasm-bindgen-shared@0.2.131",
+      "name": "wasm-bindgen-shared",
+      "purl": "pkg:cargo/wasm-bindgen-shared@0.2.131",
+      "type": "library",
+      "version": "0.2.131"
+    },
+    {
+      "bom-ref": "pkg:cargo/wasm-bindgen-test@0.3.81",
+      "name": "wasm-bindgen-test",
+      "purl": "pkg:cargo/wasm-bindgen-test@0.3.81",
+      "type": "library",
+      "version": "0.3.81"
+    },
+    {
+      "bom-ref": "pkg:cargo/wasm-bindgen-test-macro@0.3.81",
+      "name": "wasm-bindgen-test-macro",
+      "purl": "pkg:cargo/wasm-bindgen-test-macro@0.3.81",
+      "type": "library",
+      "version": "0.3.81"
+    },
+    {
+      "bom-ref": "pkg:cargo/wasm-bindgen-test-shared@0.2.131",
+      "name": "wasm-bindgen-test-shared",
+      "purl": "pkg:cargo/wasm-bindgen-test-shared@0.2.131",
+      "type": "library",
+      "version": "0.2.131"
+    },
+    {
+      "bom-ref": "pkg:cargo/webpki-roots@0.26.11",
+      "name": "webpki-roots",
+      "purl": "pkg:cargo/webpki-roots@0.26.11",
+      "type": "library",
+      "version": "0.26.11"
+    },
+    {
+      "bom-ref": "pkg:cargo/webpki-roots@1.0.12",
+      "name": "webpki-roots",
+      "purl": "pkg:cargo/webpki-roots@1.0.12",
+      "type": "library",
+      "version": "1.0.12"
+    },
+    {
+      "bom-ref": "pkg:cargo/wide@1.8.0",
+      "name": "wide",
+      "purl": "pkg:cargo/wide@1.8.0",
+      "type": "library",
+      "version": "1.8.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/winapi-util@0.1.11",
+      "name": "winapi-util",
+      "purl": "pkg:cargo/winapi-util@0.1.11",
+      "type": "library",
+      "version": "0.1.11"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows-link@0.101.0",
+      "name": "windows-link",
+      "purl": "pkg:cargo/windows-link@0.101.0",
+      "type": "library",
+      "version": "0.101.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows-link@0.2.1",
+      "name": "windows-link",
+      "purl": "pkg:cargo/windows-link@0.2.1",
+      "type": "library",
+      "version": "0.2.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows-sys@0.101.0",
+      "name": "windows-sys",
+      "purl": "pkg:cargo/windows-sys@0.101.0",
+      "type": "library",
+      "version": "0.101.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows-sys@0.52.0",
+      "name": "windows-sys",
+      "purl": "pkg:cargo/windows-sys@0.52.0",
+      "type": "library",
+      "version": "0.52.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows-sys@0.61.2",
+      "name": "windows-sys",
+      "purl": "pkg:cargo/windows-sys@0.61.2",
+      "type": "library",
+      "version": "0.61.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows-targets@0.52.6",
+      "name": "windows-targets",
+      "purl": "pkg:cargo/windows-targets@0.52.6",
+      "type": "library",
+      "version": "0.52.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows_aarch64_gnullvm@0.52.6",
+      "name": "windows_aarch64_gnullvm",
+      "purl": "pkg:cargo/windows_aarch64_gnullvm@0.52.6",
+      "type": "library",
+      "version": "0.52.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows_aarch64_msvc@0.52.6",
+      "name": "windows_aarch64_msvc",
+      "purl": "pkg:cargo/windows_aarch64_msvc@0.52.6",
+      "type": "library",
+      "version": "0.52.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows_i686_gnu@0.52.6",
+      "name": "windows_i686_gnu",
+      "purl": "pkg:cargo/windows_i686_gnu@0.52.6",
+      "type": "library",
+      "version": "0.52.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows_i686_gnullvm@0.52.6",
+      "name": "windows_i686_gnullvm",
+      "purl": "pkg:cargo/windows_i686_gnullvm@0.52.6",
+      "type": "library",
+      "version": "0.52.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows_i686_msvc@0.52.6",
+      "name": "windows_i686_msvc",
+      "purl": "pkg:cargo/windows_i686_msvc@0.52.6",
+      "type": "library",
+      "version": "0.52.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows_x86_64_gnu@0.52.6",
+      "name": "windows_x86_64_gnu",
+      "purl": "pkg:cargo/windows_x86_64_gnu@0.52.6",
+      "type": "library",
+      "version": "0.52.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows_x86_64_gnullvm@0.52.6",
+      "name": "windows_x86_64_gnullvm",
+      "purl": "pkg:cargo/windows_x86_64_gnullvm@0.52.6",
+      "type": "library",
+      "version": "0.52.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/windows_x86_64_msvc@0.52.6",
+      "name": "windows_x86_64_msvc",
+      "purl": "pkg:cargo/windows_x86_64_msvc@0.52.6",
+      "type": "library",
+      "version": "0.52.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/wit-bindgen@0.46.0",
+      "name": "wit-bindgen",
+      "purl": "pkg:cargo/wit-bindgen@0.46.0",
+      "type": "library",
+      "version": "0.46.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/writeable@0.6.4",
+      "name": "writeable",
+      "purl": "pkg:cargo/writeable@0.6.4",
+      "type": "library",
+      "version": "0.6.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/yoke@0.8.4",
+      "name": "yoke",
+      "purl": "pkg:cargo/yoke@0.8.4",
+      "type": "library",
+      "version": "0.8.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/yoke-derive@0.8.4",
+      "name": "yoke-derive",
+      "purl": "pkg:cargo/yoke-derive@0.8.4",
+      "type": "library",
+      "version": "0.8.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/zerocopy@0.8.66",
+      "name": "zerocopy",
+      "purl": "pkg:cargo/zerocopy@0.8.66",
+      "type": "library",
+      "version": "0.8.66"
+    },
+    {
+      "bom-ref": "pkg:cargo/zerocopy-derive@0.8.66",
+      "name": "zerocopy-derive",
+      "purl": "pkg:cargo/zerocopy-derive@0.8.66",
+      "type": "library",
+      "version": "0.8.66"
+    },
+    {
+      "bom-ref": "pkg:cargo/zerofrom@0.1.8",
+      "name": "zerofrom",
+      "purl": "pkg:cargo/zerofrom@0.1.8",
+      "type": "library",
+      "version": "0.1.8"
+    },
+    {
+      "bom-ref": "pkg:cargo/zerofrom-derive@0.1.8",
+      "name": "zerofrom-derive",
+      "purl": "pkg:cargo/zerofrom-derive@0.1.8",
+      "type": "library",
+      "version": "0.1.8"
+    },
+    {
+      "bom-ref": "pkg:cargo/zeroize@1.9.2",
+      "name": "zeroize",
+      "purl": "pkg:cargo/zeroize@1.9.2",
+      "type": "library",
+      "version": "1.9.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/zeroize_derive@1.5.0",
+      "name": "zeroize_derive",
+      "purl": "pkg:cargo/zeroize_derive@1.5.0",
+      "type": "library",
+      "version": "1.5.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/zerotrie@0.2.5",
+      "name": "zerotrie",
+      "purl": "pkg:cargo/zerotrie@0.2.5",
+      "type": "library",
+      "version": "0.2.5"
+    },
+    {
+      "bom-ref": "pkg:cargo/zerovec@0.11.9",
+      "name": "zerovec",
+      "purl": "pkg:cargo/zerovec@0.11.9",
+      "type": "library",
+      "version": "0.11.9"
+    },
+    {
+      "bom-ref": "pkg:cargo/zerovec-derive@0.11.7",
+      "name": "zerovec-derive",
+      "purl": "pkg:cargo/zerovec-derive@0.11.7",
+      "type": "library",
+      "version": "0.11.7"
+    },
+    {
+      "bom-ref": "pkg:cargo/zip@9.10.1",
+      "name": "zip",
+      "purl": "pkg:cargo/zip@9.10.1",
+      "type": "library",
+      "version": "9.10.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/zlib-rs@0.6.10",
+      "name": "zlib-rs",
+      "purl": "pkg:cargo/zlib-rs@0.6.10",
+      "type": "library",
+      "version": "0.6.10"
+    },
+    {
+      "bom-ref": "pkg:cargo/zmij@1.0.23",
+      "name": "zmij",
+      "purl": "pkg:cargo/zmij@1.0.23",
+      "type": "library",
+      "version": "1.0.23"
+    },
+    {
+      "bom-ref": "pkg:cargo/zopfli@0.8.3",
+      "name": "zopfli",
+      "purl": "pkg:cargo/zopfli@0.8.3",
+      "type": "library",
+      "version": "0.8.3"
+    }
+  ],
+  "metadata": {
+    "component": {
+      "bom-ref": "pkg:cargo/omnizip@0.21.160",
+      "name": "omnizip",
+      "purl": "pkg:cargo/omnizip@0.21.160",
+      "type": "application",
+      "version": "0.21.160"
+    },
+    "timestamp": "2027-01-01T00:00:00Z",
+    "tools": [
+      {
+        "name": "scripts/generate_sbom.py",
+        "vendor": "Omnizip",
+        "version": "1"
+      }
+    ]
+  },
+  "serialNumber": "urn:uuid:e6c7591e-8b01-5cb4-ad66-c0269073cc40",
+  "specVersion": "1.5",
+  "version": 1
+}
