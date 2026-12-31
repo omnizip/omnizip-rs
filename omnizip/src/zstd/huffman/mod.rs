@@ -425,8 +425,9 @@ impl<'t, 'b> HuffmanDecoder<'t, 'b> {
         // See `simd::decode_eight_symbols` for the implementation and
         // the rationale for what is and isn't vectorisable.
         #[cfg(feature = "simd-huffman")]
+        let mut i = 0;
+        #[cfg(feature = "simd-huffman")]
         {
-            let mut i = 0;
             while i + 8 <= out.len() {
                 let chunk = &mut out[i..i + 8];
                 self.decode_eight_simd(chunk)?;
