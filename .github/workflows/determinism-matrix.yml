@@ -44,7 +44,7 @@ jobs:
       - name: Run determinism matrix
         shell: bash
         run: |
-          python3 scripts/determinism_matrix.py \
+          python scripts/determinism_matrix.py \
             --ozip target/release/ozip \
             --node-module "$RUNNER_TEMP/omni-node/node_modules/omnizip" \
             --output determinism-matrix.json

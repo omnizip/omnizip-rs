@@ -51,19 +51,12 @@ def python_encode(codec, level, data):
 def ruby_encode(codec, level, data):
     code = (
         'require "omnizip"; '
-        'c = ARGV[0]; l = ARGV[1].to_s.empty? ? nil : ARGV[1].to_i; '
+        'c = ARGV[0]; l = ARGV[1].to_s.empty? ? 6 : ARGV[1].to_i; '
         'data = $stdin.binmode.read; '
-        'klass = case c when "zstd" then Omnizip::Algorithms::Zstandard '
-        'when "xz" then Omnizip::Algorithms::Lzma '
-        'when "gzip" then Omnizip::Algorithms::Gzip '
-        'when "bzip2" then Omnizip::Algorithms::Bzip2 '
-        'when "deflate" then Omnizip::Algorithms::Deflate '
-        'else raise "unsupported codec #{c}" end; '
-        'out = l.nil? ? klass.compress(data) : klass.compress(data, level: l); '
+        'out = Omnizip::Backends.compress(c, data, l) { raise "ruby core fallback unavailable" }; '
         '$stdout.binmode.write(out)'
     )
     return run_bytes(["ruby", "-e", code, codec, "" if level is None else str(level)], data)
-
 
 def node_encode(node_module, codec, level, data):
     script = ROOT / "scripts" / "determinism_node.mjs"
@@ -111,6 +104,9 @@ def main():
             continue
         data = fixture_bytes(vec["fixture"])
         for runtime, encode in sorted(runtimes.items()):
+            if runtime == "ruby" and vec["codec"] == "lz4":
+                rows.append({"fixture": vec["fixture"], "codec": vec["codec"], "level": vec["level"], "runtime": runtime, "skipped": True, "reason": "Ruby binding does not expose LZ4"})
+                continue
             try:
                 out = encode(vec["codec"], vec["level"], data)
                 digest = hashlib.sha256(out).hexdigest()
