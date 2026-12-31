@@ -1,0 +1,35 @@
+name: SBOM
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["omnizip-v*"]
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "scripts/generate_sbom.py"
+      - ".github/workflows/sbom.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  sbom:
+    name: Generate CycloneDX SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Resolve dependencies (Cargo.lock is untracked in this repo)
+        run: cargo generate-lockfile
+      - name: Generate SBOM
+        run: python3 scripts/generate_sbom.py --lockfile Cargo.lock --output sbom/omnizip-rs.cdx.json
+      - name: Validate JSON
+        run: python3 -m json.tool sbom/omnizip-rs.cdx.json > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom-omnizip-rs
+          path: sbom/omnizip-rs.cdx.json
+          if-no-files-found: error
