@@ -193,21 +193,26 @@ fn deflate_wire(plaintext: &[u8], level: u8) -> Result<Vec<u8>, OmnizipError> {
     };
     // One LZ77 parse feeds both the dynamic- and fixed-Huffman
     // candidates (previously each re-ran the match finder).
+    let mut observed_blocks: Option<Vec<usize>> = None;
     let tokens = if plaintext.len() >= 32 {
         if tier >= 5 {
-            deflate_lz77::collect_tokens_libdeflate(
+            let (tokens, ends) = deflate_lz77::collect_tokens_libdeflate_with_blocks(
                 plaintext,
                 &deflate_lz77::libdeflate_params_for_level(tier),
-            )
+            );
+            observed_blocks = Some(ends);
+            tokens
         } else {
             deflate_lz77::collect_tokens_with(plaintext, &deflate_lz77::params_for_level(tier))
         }
     } else {
         Vec::new()
     };
-    pick(deflate_dynamic::deflate_dynamic_huffman_from_tokens(
-        &tokens,
-    )?);
+    pick(if let Some(ends) = observed_blocks.as_deref() {
+        deflate_dynamic::deflate_dynamic_huffman_from_tokens_with_blocks(&tokens, ends)?
+    } else {
+        deflate_dynamic::deflate_dynamic_huffman_from_tokens(&tokens)?
+    });
     pick(if plaintext.len() >= deflate_lz77::LZ77_MIN_INPUT {
         Some(deflate_lz77::deflate_fixed_huffman_from_tokens(
             plaintext.len(),

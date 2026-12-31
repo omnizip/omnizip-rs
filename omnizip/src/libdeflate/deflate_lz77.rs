@@ -1085,116 +1085,185 @@ pub const fn libdeflate_params_for_level(level: u8) -> DeflateParams {
 /// libdeflate does.
 #[must_use]
 pub fn collect_tokens_libdeflate(input: &[u8], params: &DeflateParams) -> Vec<Lz77Token> {
+    collect_tokens_libdeflate_with_blocks(input, params).0
+}
+
+/// The libdeflate parser plus the dynamic block boundaries it observes
+/// while parsing (libdeflate ends blocks during the parse loop, resets
+/// its literal frequencies at each boundary, and recalculates the
+/// minimum match length every ~10 KiB from the block's running literal
+/// distribution).
+pub(crate) fn collect_tokens_libdeflate_with_blocks(
+    input: &[u8],
+    params: &DeflateParams,
+) -> (Vec<Lz77Token>, Vec<usize>) {
+    use crate::libdeflate::deflate_dynamic::{
+        BlockSplitStats, MAX_BLOCK_SEQUENCES, MIN_BLOCK_LENGTH, SOFT_MAX_BLOCK_LENGTH,
+    };
+
+    fn choose_max_block_end(block_begin: usize, in_end: usize) -> usize {
+        if in_end - block_begin < SOFT_MAX_BLOCK_LENGTH + MIN_BLOCK_LENGTH {
+            in_end
+        } else {
+            block_begin + SOFT_MAX_BLOCK_LENGTH
+        }
+    }
+
     let n = input.len();
     if n == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let mut mf = HcMatchFinder::new(n);
     let mut out = Vec::with_capacity(n / 2);
-    let min_len = calculate_min_match_len(input, params.max_search_depth);
+    let mut block_ends = Vec::new();
     let mut in_next = 0usize;
 
     while in_next < n {
-        let max_len = MAX_MATCH.min(n - in_next);
-        let nice_len = params.nice_match_length.min(max_len);
-        let (mut cur_len, mut cur_off) = mf.longest_match(
+        let in_block_begin = in_next;
+        let in_max_block_end = choose_max_block_end(in_block_begin, n);
+        let mut stats = BlockSplitStats::new();
+        let mut lit_freq = [0u32; 256];
+        let mut sequences = 0usize;
+        let mut min_len = calculate_min_match_len(
             input,
-            in_next,
-            min_len - 1,
-            max_len,
-            nice_len,
+            in_block_begin,
+            in_max_block_end - in_block_begin,
             params.max_search_depth,
         );
-        if cur_len < min_len || (cur_len == MIN_MATCH && cur_off > 8192) {
-            // No match found.  Choose a literal.
-            out.push(Lz77Token::Literal(input[in_next]));
-            in_next += 1;
-            continue;
-        }
-        in_next += 1;
+        let mut next_recalc_min_len = in_next + (n - in_next).min(10_000);
 
-        // We have a match starting at `in_next - 1`.
         loop {
-            let match_start = in_next - 1;
-            let max_len = MAX_MATCH.min(n - match_start);
-            let nice_len = params.nice_match_length.min(max_len);
-            if cur_len >= nice_len {
-                // Very long match: choose it immediately.
-                out.push(match_token(cur_len, cur_off));
-                mf.skip_bytes(input, in_next, cur_len - 1);
-                in_next += cur_len - 1;
-                break;
+            if in_next >= next_recalc_min_len {
+                min_len = recalculate_min_match_len(&lit_freq, params.max_search_depth);
+                let remaining = n.saturating_sub(next_recalc_min_len);
+                let elapsed = in_next - in_block_begin;
+                next_recalc_min_len += remaining.min(elapsed);
             }
 
-            // Try to find a better match at the next position, with
-            // half the search depth.
-            let next_max = MAX_MATCH.min(n - in_next);
-            let next_nice = params.nice_match_length.min(next_max);
-            let (next_len, next_off) = mf.longest_match(
+            let max_len = MAX_MATCH.min(n - in_next);
+            let nice_len = params.nice_match_length.min(max_len);
+            let (mut cur_len, mut cur_off) = mf.longest_match(
                 input,
                 in_next,
-                cur_len - 1,
-                next_max,
-                next_nice,
-                params.max_search_depth / 2,
+                min_len - 1,
+                max_len,
+                nice_len,
+                params.max_search_depth,
             );
-            in_next += 1;
-            if next_len >= cur_len
-                && 4 * (next_len - cur_len) as i64 + i64::from(bsr32(cur_off))
-                    - i64::from(bsr32(next_off))
-                    > 2
+            if cur_len < min_len || (cur_len == MIN_MATCH && cur_off > 8192) {
+                // No match found.  Choose a literal.
+                let literal = input[in_next];
+                out.push(Lz77Token::Literal(literal));
+                lit_freq[usize::from(literal)] += 1;
+                stats.observe_literal(literal);
+                in_next += 1;
+            } else {
+                in_next += 1;
+
+                // We have a match starting at `in_next - 1`.
+                loop {
+                    let match_start = in_next - 1;
+                    let max_len = MAX_MATCH.min(n - match_start);
+                    let nice_len = params.nice_match_length.min(max_len);
+                    if cur_len >= nice_len {
+                        // Very long match: choose it immediately.
+                        out.push(match_token(cur_len, cur_off));
+                        stats.observe_match(cur_len);
+                        sequences += 1;
+                        mf.skip_bytes(input, in_next, cur_len - 1);
+                        in_next += cur_len - 1;
+                        break;
+                    }
+
+                    // Try to find a better match at the next position, with
+                    // half the search depth.
+                    let next_max = MAX_MATCH.min(n - in_next);
+                    let next_nice = params.nice_match_length.min(next_max);
+                    let (next_len, next_off) = mf.longest_match(
+                        input,
+                        in_next,
+                        cur_len - 1,
+                        next_max,
+                        next_nice,
+                        params.max_search_depth / 2,
+                    );
+                    in_next += 1;
+                    if next_len >= cur_len
+                        && 4 * (next_len - cur_len) as i64 + i64::from(bsr32(cur_off))
+                            - i64::from(bsr32(next_off))
+                            > 2
+                    {
+                        // Much better match at the next position: output a
+                        // literal, then the next match becomes the current one.
+                        let literal = input[in_next - 2];
+                        out.push(Lz77Token::Literal(literal));
+                        lit_freq[usize::from(literal)] += 1;
+                        stats.observe_literal(literal);
+                        cur_len = next_len;
+                        cur_off = next_off;
+                        continue;
+                    }
+
+                    if params.lazy2 {
+                        // Look ahead another position, with a quarter of the
+                        // search depth.
+                        let next2_max = MAX_MATCH.min(n - in_next);
+                        let next2_nice = params.nice_match_length.min(next2_max);
+                        let (next2_len, next2_off) = mf.longest_match(
+                            input,
+                            in_next,
+                            cur_len - 1,
+                            next2_max,
+                            next2_nice,
+                            params.max_search_depth / 4,
+                        );
+                        in_next += 1;
+                        if next2_len >= cur_len
+                            && 4 * (next2_len - cur_len) as i64 + i64::from(bsr32(cur_off))
+                                - i64::from(bsr32(next2_off))
+                                > 6
+                        {
+                            // Much better match two positions ahead: two literals.
+                            for literal in [input[in_next - 3], input[in_next - 2]] {
+                                out.push(Lz77Token::Literal(literal));
+                                lit_freq[usize::from(literal)] += 1;
+                                stats.observe_literal(literal);
+                            }
+                            cur_len = next2_len;
+                            cur_off = next2_off;
+                            continue;
+                        }
+                        // No better match at either of the next two positions.
+                        out.push(match_token(cur_len, cur_off));
+                        stats.observe_match(cur_len);
+                        sequences += 1;
+                        if cur_len > 3 {
+                            mf.skip_bytes(input, in_next, cur_len - 3);
+                            in_next += cur_len - 3;
+                        }
+                    } else {
+                        // No better match at the next position.
+                        out.push(match_token(cur_len, cur_off));
+                        stats.observe_match(cur_len);
+                        sequences += 1;
+                        mf.skip_bytes(input, in_next, cur_len - 2);
+                        in_next += cur_len - 2;
+                    }
+                    break;
+                }
+            }
+
+            if in_next < in_max_block_end
+                && sequences < MAX_BLOCK_SEQUENCES
+                && !stats.should_end_block(in_block_begin, in_next, n)
             {
-                // Much better match at the next position: output a
-                // literal, then the next match becomes the current one.
-                out.push(Lz77Token::Literal(input[in_next - 2]));
-                cur_len = next_len;
-                cur_off = next_off;
                 continue;
             }
-
-            if params.lazy2 {
-                // Look ahead another position, with a quarter of the
-                // search depth.
-                let next2_max = MAX_MATCH.min(n - in_next);
-                let next2_nice = params.nice_match_length.min(next2_max);
-                let (next2_len, next2_off) = mf.longest_match(
-                    input,
-                    in_next,
-                    cur_len - 1,
-                    next2_max,
-                    next2_nice,
-                    params.max_search_depth / 4,
-                );
-                in_next += 1;
-                if next2_len >= cur_len
-                    && 4 * (next2_len - cur_len) as i64 + i64::from(bsr32(cur_off))
-                        - i64::from(bsr32(next2_off))
-                        > 6
-                {
-                    // Much better match two positions ahead: two literals.
-                    out.push(Lz77Token::Literal(input[in_next - 3]));
-                    out.push(Lz77Token::Literal(input[in_next - 2]));
-                    cur_len = next2_len;
-                    cur_off = next2_off;
-                    continue;
-                }
-                // No better match at either of the next two positions.
-                out.push(match_token(cur_len, cur_off));
-                if cur_len > 3 {
-                    mf.skip_bytes(input, in_next, cur_len - 3);
-                    in_next += cur_len - 3;
-                }
-                break;
-            }
-
-            // No better match at the next position.
-            out.push(match_token(cur_len, cur_off));
-            mf.skip_bytes(input, in_next, cur_len - 2);
-            in_next += cur_len - 2;
+            block_ends.push(out.len());
             break;
         }
     }
-    out
+    (out, block_ends)
 }
 
 fn match_token(len: usize, off: usize) -> Lz77Token {
@@ -1233,13 +1302,19 @@ fn choose_min_match_len(num_used_literals: usize, max_search_depth: usize) -> us
     min_len
 }
 
-/// libdeflate's `calculate_min_match_len`: scan the first 4 KiB (or the
-/// whole input if shorter) for distinct literals.
-fn calculate_min_match_len(input: &[u8], max_search_depth: usize) -> usize {
-    if input.len() < 512 {
+/// libdeflate's `calculate_min_match_len`: scan the first 4 KiB of the
+/// upcoming block (or the whole block if shorter) for distinct literals.
+fn calculate_min_match_len(
+    input: &[u8],
+    start: usize,
+    data_len: usize,
+    max_search_depth: usize,
+) -> usize {
+    if data_len < 512 {
         return MIN_MATCH;
     }
-    let scan = &input[..input.len().min(4096)];
+    let scan_len = data_len.min(4096);
+    let scan = &input[start..start + scan_len];
     let mut used = [false; 256];
     let mut num_used = 0usize;
     for &b in scan {
@@ -1249,6 +1324,16 @@ fn calculate_min_match_len(input: &[u8], max_search_depth: usize) -> usize {
             num_used += 1;
         }
     }
+    choose_min_match_len(num_used, max_search_depth)
+}
+
+/// libdeflate's `recalculate_min_match_len`: update the minimum match
+/// length from the literals actually chosen in the current block,
+/// ignoring literals that occur less than 1/1024 of the time.
+fn recalculate_min_match_len(lit_freq: &[u32; 256], max_search_depth: usize) -> usize {
+    let literal_freq: u32 = lit_freq.iter().sum();
+    let cutoff = literal_freq >> 10;
+    let num_used = lit_freq.iter().filter(|&&freq| freq > cutoff).count();
     choose_min_match_len(num_used, max_search_depth)
 }
 
@@ -1701,5 +1786,54 @@ mod tests {
         assert_eq!(choose_min_match_len(0, 4), 4);
         assert_eq!(choose_min_match_len(0, 8), 5);
         assert_eq!(choose_min_match_len(0, 12), 7);
+    }
+
+    #[test]
+    fn recalc_min_match_len_ignores_rare_literals() {
+        let mut freqs = [0u32; 256];
+        // 5000 literals spread evenly across 100 symbols: each is above
+        // the 1/1024 cutoff, so all 100 count -> min_len 3.
+        for byte in 0..100u8 {
+            freqs[usize::from(byte)] = 50;
+        }
+        assert_eq!(recalculate_min_match_len(&freqs, 600), 3);
+        // Concentrate the mass in 6 symbols: only those exceed cutoff.
+        let mut freqs = [0u32; 256];
+        for byte in 0..5u8 {
+            freqs[usize::from(byte)] = 1000;
+        }
+        freqs[200] = 1; // below cutoff (5001 >> 10), ignored
+        assert_eq!(recalculate_min_match_len(&freqs, 600), 9);
+    }
+
+    #[test]
+    fn initial_single_literal_open_does_not_lock_min_len_for_later_blocks() {
+        // The first 4 KiB contain one distinct byte, so the block-start
+        // estimate picks min_len 9.  Once the parser reaches the mixed
+        // region and recalculates from the block's chosen literals, the
+        // minimum length must drop and short matches become available.
+        let mut payload = vec![0u8; 5_000];
+        payload.extend_from_slice(&mixed_payload(80_000));
+        let params = libdeflate_params_for_level(9);
+        let (tokens, block_ends) = collect_tokens_libdeflate_with_blocks(&payload, &params);
+        assert_eq!(block_ends.last().copied(), Some(tokens.len()));
+        let mut pos = 0usize;
+        let mut short_after_transition = 0usize;
+        for tok in &tokens {
+            match *tok {
+                Lz77Token::Literal(_) => pos += 1,
+                Lz77Token::Match { length, .. } => {
+                    if pos >= 10_000 && (4..9).contains(&usize::from(length)) {
+                        short_after_transition += 1;
+                    }
+                    pos += usize::from(length);
+                }
+            }
+        }
+        assert_eq!(pos, payload.len());
+        assert!(
+            short_after_transition > 0,
+            "recalculated min_len never took effect"
+        );
     }
 }

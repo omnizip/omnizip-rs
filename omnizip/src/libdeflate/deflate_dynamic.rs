@@ -47,9 +47,9 @@ const CL_ORDER: [usize; 19] = [
 ];
 
 /// libdeflate's adaptive block-splitting constants.
-const SOFT_MAX_BLOCK_LENGTH: usize = 300_000;
-const MIN_BLOCK_LENGTH: usize = 5_000;
-const MAX_BLOCK_SEQUENCES: usize = 50_000;
+pub(crate) const SOFT_MAX_BLOCK_LENGTH: usize = 300_000;
+pub(crate) const MIN_BLOCK_LENGTH: usize = 5_000;
+pub(crate) const MAX_BLOCK_SEQUENCES: usize = 50_000;
 const NUM_LITERAL_OBSERVATION_TYPES: usize = 8;
 const NUM_OBSERVATION_TYPES: usize = 10;
 const NUM_OBSERVATIONS_PER_BLOCK_CHECK: u64 = 512;
@@ -59,7 +59,7 @@ const NUM_OBSERVATIONS_PER_BLOCK_CHECK: u64 = 512;
 /// and long matches) compared between the block so far and the recent
 /// window. When the distributions diverge enough, a new block starts so
 /// each half gets its own Huffman tables.
-struct BlockSplitStats {
+pub(crate) struct BlockSplitStats {
     new_observations: [u64; NUM_OBSERVATION_TYPES],
     observations: [u64; NUM_OBSERVATION_TYPES],
     num_new_observations: u64,
@@ -67,7 +67,7 @@ struct BlockSplitStats {
 }
 
 impl BlockSplitStats {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             new_observations: [0; NUM_OBSERVATION_TYPES],
             observations: [0; NUM_OBSERVATION_TYPES],
@@ -76,13 +76,13 @@ impl BlockSplitStats {
         }
     }
 
-    fn observe_literal(&mut self, lit: u8) {
+    pub(crate) fn observe_literal(&mut self, lit: u8) {
         let bucket = usize::from(((lit >> 5) & 0x6) | (lit & 1));
         self.new_observations[bucket] += 1;
         self.num_new_observations += 1;
     }
 
-    fn observe_match(&mut self, length: usize) {
+    pub(crate) fn observe_match(&mut self, length: usize) {
         let bucket = NUM_LITERAL_OBSERVATION_TYPES + usize::from(length >= 9);
         self.new_observations[bucket] += 1;
         self.num_new_observations += 1;
@@ -125,6 +125,24 @@ impl BlockSplitStats {
         }
         self.merge_new_observations();
         false
+    }
+
+    /// libdeflate's `should_end_block`: only check once enough input
+    /// exists on both sides of the boundary, and only when at least
+    /// `NUM_OBSERVATIONS_PER_BLOCK_CHECK` new observations accumulated.
+    pub(crate) fn should_end_block(
+        &mut self,
+        block_begin: usize,
+        in_next: usize,
+        in_end: usize,
+    ) -> bool {
+        if self.num_new_observations < NUM_OBSERVATIONS_PER_BLOCK_CHECK
+            || in_next - block_begin < MIN_BLOCK_LENGTH
+            || in_end - in_next < MIN_BLOCK_LENGTH
+        {
+            return false;
+        }
+        self.do_end_block_check(in_next - block_begin)
     }
 }
 
@@ -232,9 +250,22 @@ pub fn deflate_dynamic_huffman_from_tokens(
     if tokens.is_empty() {
         return Ok(None);
     }
-
-    let mut writer = BitWriter::new();
     let ends = plan_blocks(tokens);
+    deflate_dynamic_huffman_from_tokens_with_blocks(tokens, &ends)
+}
+
+/// Encode a token stream with block boundaries chosen by the parser
+/// (libdeflate's block splitter observes tokens as they are produced,
+/// and its minimum match length is recalculated per block).
+pub(crate) fn deflate_dynamic_huffman_from_tokens_with_blocks(
+    tokens: &[Lz77Token],
+    ends: &[usize],
+) -> Result<Option<Vec<u8>>, OmnizipError> {
+    if tokens.is_empty() {
+        return Ok(None);
+    }
+    debug_assert_eq!(ends.last().copied(), Some(tokens.len()));
+    let mut writer = BitWriter::new();
     let mut start = 0usize;
     for (block, &end) in ends.iter().enumerate() {
         emit_dynamic_block(&mut writer, &tokens[start..end], block + 1 == ends.len());
