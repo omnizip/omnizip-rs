@@ -39,12 +39,14 @@ const RECORD_PARAMS: [(usize, u32); 4] = [(43, 8), (11, 9), (5, 10), (1, 10)];
 /// (`splitLevels[]` indexed by `ZSTD_strategy` value with `auto` = 0).
 #[must_use]
 pub(crate) fn split_level_for(strategy: Strategy) -> u32 {
+    // Reference splitLevels[] = {0, 0, 1, 2, 2, 3, 3, 4, 4, 4},
+    // indexed by ZSTD_strategy (fast=1 .. btultra2=9).
     match strategy {
-        Strategy::Fast | Strategy::DoubleFast => 0,
-        Strategy::Greedy => 1,
-        Strategy::Lazy | Strategy::Lazy2 => 2,
-        Strategy::Btlazy2 | Strategy::Btopt => 3,
-        Strategy::Btultra | Strategy::Btultra2 => 4,
+        Strategy::Fast => 0,
+        Strategy::DoubleFast => 1,
+        Strategy::Greedy | Strategy::Lazy => 2,
+        Strategy::Lazy2 | Strategy::Btlazy2 => 3,
+        Strategy::Btopt | Strategy::Btultra | Strategy::Btultra2 => 4,
     }
 }
 
@@ -263,11 +265,13 @@ mod tests {
     #[test]
     fn level_mapping_matches_reference_table() {
         assert_eq!(split_level_for(Strategy::Fast), 0);
-        assert_eq!(split_level_for(Strategy::DoubleFast), 0);
-        assert_eq!(split_level_for(Strategy::Greedy), 1);
+        assert_eq!(split_level_for(Strategy::DoubleFast), 1);
+        assert_eq!(split_level_for(Strategy::Greedy), 2);
         assert_eq!(split_level_for(Strategy::Lazy), 2);
-        assert_eq!(split_level_for(Strategy::Lazy2), 2);
-        assert_eq!(split_level_for(Strategy::Btopt), 3);
+        assert_eq!(split_level_for(Strategy::Lazy2), 3);
+        assert_eq!(split_level_for(Strategy::Btlazy2), 3);
+        assert_eq!(split_level_for(Strategy::Btopt), 4);
+        assert_eq!(split_level_for(Strategy::Btultra), 4);
         assert_eq!(split_level_for(Strategy::Btultra2), 4);
     }
 }
