@@ -1,4 +1,4 @@
-# SOTA 2027 scope decisions and boundaries
+# 2027 scope decisions and boundaries
 
 This note records what the Omnizip 2027 program implemented and which
 proposals are explicitly bounded or deferred, with rationale. It is updated
