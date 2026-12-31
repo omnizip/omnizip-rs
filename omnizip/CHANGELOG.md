@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Faster level 3 packing and Huffman coding, same output bytes by @[object]
+- Keep the Huffman loop in registers and rerun it to the end of the stream by @[object]
+- Cheaper prices, tree updates and probes when packing, same output bytes by @[object]
+- Decode literals, sequences and matches in batches, safe code only by @[object]
+- Check the parser's distance code against the ring before writing it by @[object]
+
+### Other
+
 - History-only far matcher with improving-length ladder for large window by @[object]
 - Encode large-window distances beyond the 24-bit cap by @[object]
 - Add large-window encoding for WBITS 25..=30 by @[object]
