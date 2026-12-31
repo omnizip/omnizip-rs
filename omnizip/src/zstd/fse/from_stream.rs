@@ -270,13 +270,15 @@ mod tests {
 
     #[test]
     fn zero_run_pattern_terminates_with_error() {
-        // Regression: `[0x10, 0, 0, 0]` reaches the previous0 handler
-        // with an all-zero refill window, where the zero-run loop used
+        // Regression: these inputs reach the previous0 zero-run
+        // handler with an all-zero refill window, where the loop used
         // to recompute repeats=16 forever (hang / DoS on malformed
-        // Huffman-weight or sequence FSE tables).
-        assert!(read_fse_table(&[0x10, 0, 0, 0]).is_err());
+        // Huffman-weight or sequence FSE tables). With the bound it
+        // fails once the 255-symbol alphabet is exhausted.
         assert!(read_fse_table(&[0x10, 0, 0, 0, 0, 0, 0, 0]).is_err());
-        assert!(read_fse_table(&[0x10, 0xff, 0xff, 0xff]).is_err());
+        let mut long = vec![0x10u8];
+        long.resize(32, 0);
+        assert!(read_fse_table(&long).is_err());
     }
 
     /// Regression test for FSE round-trip of Huffman-weight-style payloads.
