@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors = ["Ribose Inc."]
-description = "Pure-Rust compression engine — codecs, archive containers, Microsoft formats (CAB/CHM/HLP/LIT/KWAJ/SZDD/OAB/InstallShield), and nested-archive extraction"
+description = "Pure-Rust compression engine — codecs, archive formats (including CAB, CHM, HLP, LIT, KWAJ, SZDD, OAB and InstallShield), and nested-archive extraction"
 keywords = ["compression", "archive", "zip", "zstd", "cab"]
 categories = ["compression"]
 
@@ -18,7 +18,7 @@ path = "src/lib.rs"
 [features]
 default = ["all"]
 # Every module. `default-features = false` + the modules you need instead.
-all = ["archive_core", "blosc", "brotli", "bzip2", "checksum", "codecs", "cpio", "crypto", "deflate", "deflate64", "filters", "flac", "fsst", "glza", "iso", "libdeflate", "lz4", "lzma", "microsoft", "nested", "ole", "par2", "ppmd", "rar", "ricepp", "rpm", "sevenzip", "snappy", "tar", "xar", "zip", "zpaq", "zstd"]
+all = ["archive_core", "blosc", "brotli", "bzip2", "cab", "checksum", "chm", "codecs", "cpio", "crypto", "deflate", "deflate64", "filters", "flac", "fsst", "glza", "hlp", "installshield", "iso", "kwaj", "libdeflate", "lit", "lz4", "lzma", "nested", "oab", "ole", "par2", "ppmd", "rar", "ricepp", "rpm", "sevenzip", "snappy", "szdd", "tar", "xar", "zip", "zpaq", "zstd"]
 
 archive_core = ["bzip2", "libdeflate", "lzma"]
 blosc = ["codecs", "lz4"]
@@ -41,9 +41,16 @@ iso = ["archive_core"]
 libdeflate = ["codecs"]
 lz4 = ["codecs"]
 lzma = ["checksum", "codecs", "crypto", "filters"]
-microsoft = []
-nested = ["archive_core", "cpio", "lzma", "microsoft", "ole", "rpm", "sevenzip", "tar", "xar", "zip", "dep:flate2"]
-ole = ["archive_core", "microsoft"]
+cab = []
+chm = ["cab"]
+hlp = []
+installshield = ["cab"]
+kwaj = []
+lit = ["cab"]
+oab = ["cab"]
+szdd = []
+nested = ["archive_core", "cpio", "lzma", "cab", "ole", "rpm", "sevenzip", "tar", "xar", "zip", "dep:flate2"]
+ole = ["archive_core", "cab"]
 par2 = ["archive_core", "crypto-md5"]
 ppmd = ["codecs"]
 rar = ["archive_core", "crypto-aes"]

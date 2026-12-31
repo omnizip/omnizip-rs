@@ -148,7 +148,7 @@ jobs:
         run: |
           set -euo pipefail
           for f in codecs checksum crypto crypto-sha1 crypto-aes crypto-md5 filters lzma \
-                   par2 xar zip rar sevenzip rpm nested microsoft; do
+                   par2 xar zip rar sevenzip rpm nested cab chm hlp lit kwaj oab szdd installshield; do
             echo "::group::$f"
             cargo check -q -p omnizip --no-default-features --features "$f"
             echo "::endgroup::"
@@ -243,16 +243,14 @@ jobs:
           - name: containers-b
             unit: "--lib -- iso:: xar:: ole:: par2:: rar::"
           - name: formats
-            unit: "--lib -- microsoft:: nested::"
+            unit: "--lib -- cab:: chm:: hlp:: lit:: kwaj:: oab:: szdd:: installshield:: format_support:: nested::"
           - name: integration-formats
             tests: >-
-              microsoft_cab_lzx microsoft_cab_mszip microsoft_cab_quantum
-              microsoft_cab_stored microsoft_cab_writer microsoft_chm
-              microsoft_chm_writer microsoft_fuzz_smoke microsoft_hlp
-              microsoft_hlp_writer microsoft_installshield microsoft_lit
-              microsoft_lit_writer microsoft_lzx_compress microsoft_mszip_compress
-              microsoft_quantum_compress microsoft_salvage microsoft_search
-              microsoft_small_formats microsoft_testsuite microsoft_tools
+              cab_lzx cab_mszip cab_quantum cab_stored cab_writer
+              cab_lzx_compress cab_mszip_compress cab_quantum_compress
+              cab_salvage cab_search cab_testsuite chm chm_writer hlp
+              hlp_writer installshield lit lit_writer kwaj_szdd_oab
+              format_fuzz_smoke format_tools
               nested_archive nested_recursive nested_testsuite
               bzip2_round_trip codecs_tree_mf zstd_seq_exec_match_copy
               zstd_seq_split_env zstd_warm zstd_z315_regression
@@ -299,7 +297,7 @@ jobs:
       - name: Run tests
         shell: bash
         env:
-          MICROSOFT_TESTSUITE_DIR: ${{ github.workspace }}/../microsoft-testsuite
+          CAB_TESTSUITE_DIR: ${{ github.workspace }}/../cab-testsuite
           NESTED_TESTSUITE_DIR: ${{ github.workspace }}/../nested-testsuite
         run: |
           # Corpus fixtures for container-format conformance tests; the
@@ -308,7 +306,7 @@ jobs:
           # cabriolet-testsuite / excavate-testsuite.
           git -c core.autocrlf=false clone --depth 1 https://github.com/omnizip/excavate-testsuite ../nested-testsuite \
             || echo "corpus clone failed; corpus tests will skip"
-          git -c core.autocrlf=false clone --depth 1 https://github.com/omnizip/cabriolet-testsuite ../microsoft-testsuite \
+          git -c core.autocrlf=false clone --depth 1 https://github.com/omnizip/cabriolet-testsuite ../cab-testsuite \
             || echo "corpus clone failed; corpus tests will skip"
           if [ -n "${{ matrix.group.unit }}" ]; then
             echo "::group::cargo test -p omnizip ${{ matrix.group.unit }}"

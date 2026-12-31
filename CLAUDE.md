@@ -57,7 +57,9 @@ omnizip/src/snappy/       Snappy
 omnizip/src/lz4/          LZ4 + LZ4 HC
 omnizip/src/zip/ tar/ sevenzip/ rar/ cpio/ iso/ xar/ rpm/ ole/ par2/
 omnizip/src/archive_core/ shared container layer
-omnizip/src/microsoft/    Microsoft formats — CAB, CHM, HLP, LIT, KWAJ, SZDD, OAB, InstallShield
+omnizip/src/cab/ chm/ hlp/ lit/ kwaj.rs oab.rs szdd.rs installshield.rs
+                          archive formats — CAB, CHM, HLP, LIT, KWAJ, SZDD, OAB, InstallShield
+omnizip/src/format_support/ shared format detection, errors, validation, streaming
 omnizip/src/nested/       recursive nested-archive extraction
 ```
 

@@ -1,9 +1,9 @@
 # omnizip-rs — pure-Rust compression engine
 
-The omnizip engine in pure Rust: compression codecs, archive containers,
-Microsoft container formats (CAB/CHM/HLP/LIT/KWAJ/SZDD/OAB/InstallShield),
-and nested-archive extraction — all in **one crate**, `omnizip`, with one
-module per family. Ported line-by-line from the
+The omnizip engine in pure Rust: compression codecs, archive formats
+(including CAB, CHM, HLP, LIT, KWAJ, SZDD, OAB and InstallShield), and
+nested-archive extraction — all in **one crate**, `omnizip`, with one
+module per format. Ported line-by-line from the
 [omnizip](https://github.com/omnizip/omnizip) Ruby reference
 implementations (the C references — xz, zstd — were consulted for
 performance tuning only, never as the porting basis). MIT OR Apache-2.0.
@@ -36,11 +36,11 @@ automatically):
 - **codecs** — `lzma`, `zstd`, `brotli`, `deflate`, `deflate64`,
   `libdeflate`, `bzip2`, `lz4`, `snappy`, `ppmd`, `zpaq`, `glza`, `fsst`,
   `ricepp`, `flac`, `blosc`
-- **containers** — `zip`, `tar`, `sevenzip`, `rar`, `cpio`, `iso`, `xar`,
-  `rpm`, `ole`, `par2`, `archive_core`
-- **formats & extraction** — `microsoft` (CAB none/MSZIP/LZX/Quantum/LZSS,
-  CHM, HLP, LIT, KWAJ, SZDD, OAB, InstallShield), `nested` (recursive
-  nested-archive extraction over zip/tar/gzip/xz/cpio/rpm/xar/OLE/CAB/7z)
+- **archive formats** — `zip`, `tar`, `sevenzip`, `rar`, `cpio`, `iso`,
+  `xar`, `rpm`, `ole`, `par2`, `cab` (none/MSZIP/LZX/Quantum/LZSS), `chm`,
+  `hlp`, `lit`, `kwaj`, `szdd`, `oab`, `installshield`, `archive_core`
+- **extraction** — `nested` (recursive nested-archive extraction over
+  zip/tar/gzip/xz/cpio/rpm/xar/OLE/CAB/7z)
 - **infrastructure** — `codecs` (trait + registry), `filters` (BCJ, delta,
   shuffle), `checksum`, `crypto` (the sha2 base the xz container needs;
   `crypto-sha1`, `crypto-aes` and `crypto-md5` add SHA-1, the AES/HMAC/PBKDF2

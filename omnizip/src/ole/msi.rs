@@ -519,7 +519,7 @@ impl MsiReader {
             let Some(data) = self.cabinet_data(&media.cabinet, msi_path) else {
                 continue;
             };
-            let cab = crate::microsoft::Cabinet::parse(data)
+            let cab = crate::cab::Cabinet::parse(data)
                 .map_err(|e| ArchiveError::InvalidArchive(format!("msi: cabinet: {e}")))?;
             // One decode per folder (extract_all): the per-file API
             // re-decodes the whole folder on every call and made

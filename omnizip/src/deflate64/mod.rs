@@ -1,7 +1,7 @@
 //! Pure-Rust Deflate64 codec — port of omnizip's Ruby reference at
 //! `omnizip/lib/omnizip/algorithms/deflate64/` (5 files, 783 LOC).
 //!
-//! Deflate64 is Microsoft's enhanced variant of DEFLATE (ZIP method 9).
+//! Deflate64 is an extended variant of DEFLATE (ZIP method 9) with a 64 KiB window.
 //! The defining differences from RFC 1951 DEFLATE:
 //!
 //! - **64 KB sliding window** (vs 32 KB)

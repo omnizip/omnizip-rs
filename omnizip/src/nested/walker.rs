@@ -74,7 +74,7 @@ pub fn extract_once(
         Some("cab") => extract_cab_data(data, out),
         // Ruby `SevenZipExtractor` handles both: a plain 7z parses at
         // offset zero, a self-extracting executable is located through
-        // the embedded-signature scan, and older Microsoft cab-SFX
+        // the embedded-signature scan, and older cab-SFX
         // toolchains fall back to the cab search (NestedCabFallback).
         Some("seven_zip" | "exe") => extract_seven_zip_or_cab(data, out),
         _ => Err(Error::UnknownArchive {
@@ -207,7 +207,7 @@ fn extract_msi_files(data: &[u8]) -> std::result::Result<Vec<ExtractedFile>, ()>
         let Some(cab_data) = embedded_cabinet(&ole, &streams, &row.cabinet) else {
             continue;
         };
-        let Ok(cab) = crate::microsoft::Cabinet::parse(cab_data) else {
+        let Ok(cab) = crate::cab::Cabinet::parse(cab_data) else {
             continue;
         };
         let Ok(contents) = cab.extract_all() else {
@@ -379,9 +379,9 @@ fn extract_rpm(data: &[u8], source_name: &str, out: &mut Vec<ExtractedFile>) -> 
 /// Ruby `CabExtractor`: search for an embedded cabinet first
 /// (self-extracting archives), then parse directly.
 fn extract_cab_data(data: &[u8], out: &mut Vec<ExtractedFile>) -> Result<()> {
-    let mut cabinets = crate::microsoft::Cabinet::search(data);
+    let mut cabinets = crate::cab::Cabinet::search(data);
     if cabinets.is_empty() {
-        cabinets.push(crate::microsoft::Cabinet::parse(data.to_vec()).map_err(cab_error)?);
+        cabinets.push(crate::cab::Cabinet::parse(data.to_vec()).map_err(cab_error)?);
     }
     for cabinet in &cabinets {
         extract_cabinet(cabinet, out)?;
@@ -405,7 +405,7 @@ fn extract_seven_zip_or_cab(data: &[u8], out: &mut Vec<ExtractedFile>) -> Result
             Err(e) => seven_zip_error = Some(e),
         }
     }
-    let cabinets = crate::microsoft::Cabinet::search(data);
+    let cabinets = crate::cab::Cabinet::search(data);
     if cabinets.is_empty() {
         return Err(seven_zip_error.unwrap_or(Error::UnknownArchive {
             path: "7z or embedded cab payload".to_string(),
@@ -424,10 +424,7 @@ fn seven_zip_signature_offset(data: &[u8]) -> Option<usize> {
         .find(|&i| data[i..i + SIGNATURE.len()] == SIGNATURE)
 }
 
-fn extract_cabinet(
-    cabinet: &crate::microsoft::Cabinet,
-    out: &mut Vec<ExtractedFile>,
-) -> Result<()> {
+fn extract_cabinet(cabinet: &crate::cab::Cabinet, out: &mut Vec<ExtractedFile>) -> Result<()> {
     for folder_idx in 0..cabinet.folders.len() {
         let stream = cabinet.folder_stream(folder_idx).map_err(cab_error)?;
         for file in cabinet

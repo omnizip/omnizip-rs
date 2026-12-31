@@ -44,7 +44,7 @@ impl CodecId {
     pub const BROTLI: CodecId = Self::new(0x0004);
     /// 0x0005: DEFLATE (RFC 1951).
     pub const DEFLATE: CodecId = Self::new(0x0005);
-    /// 0x0006: DEFLATE64 (Microsoft extended).
+    /// 0x0006: DEFLATE64 (extended 64 KiB DEFLATE).
     pub const DEFLATE64: CodecId = Self::new(0x0006);
     /// 0x0007: bzip2.
     pub const BZIP2: CodecId = Self::new(0x0007);

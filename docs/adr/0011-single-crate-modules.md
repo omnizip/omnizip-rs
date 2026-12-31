@@ -14,7 +14,7 @@ of crates at once. Users who wanted "omnizip" had to depend on the umbrella
 crate (a thin re-export of the 33 library crates) while the individual
 crates became a fragmented public surface.
 
-At the same time the Microsoft-format library (`cabriolet`) and the
+At the same time the archive-format library (`cabriolet`) and the
 nested-archive extractor (`excavate-rs`) were folded into the omnizip
 family, keeping legacy library names as their public namespaces.
 
@@ -25,10 +25,11 @@ family, keeping legacy library names as their public namespaces.
    codecs (`lzma`, `zstd`, ...), containers (`zip`, `tar`, ...), shared
    layers (`codecs`, `filters`, `checksum`, `crypto`, `archive_core`),
    and the two former libraries under domain names:
-   - `cabriolet` -> `omnizip::microsoft` (CAB, CHM, HLP, LIT, KWAJ, SZDD,
-     OAB, InstallShield)
+   - `cabriolet` -> top-level format modules `omnizip::cab`, `chm`, `hlp`,
+     `lit`, `kwaj`, `szdd`, `oab` and `installshield` (one module per format;
+     the vendor grouping was removed on 2026-12-31)
    - `excavate-rs` (lib `excavate`) -> `omnizip::nested` (recursive
-     nested-archive extraction)
+     nested-archive extraction, a separate feature)
 2. **Per-module Cargo features.** `default = ["all"]` preserves the
    one-dependency-gives-everything experience. `default-features = false`
    + any subset of module features builds a trimmed crate; feature
