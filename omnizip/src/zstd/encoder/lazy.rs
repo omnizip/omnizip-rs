@@ -357,6 +357,7 @@ fn compress_block_lazy_generic_impl<const MLS: usize, const ROW: bool>(
     let mut offset_saved1 = 0u32;
     let mut offset_saved2 = 0u32;
 
+    ms.lazy_skipping = false;
     let mut anchor = block_start;
     let mut ip = block_start + usize::from(block_start == 0);
 
