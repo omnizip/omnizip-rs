@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Fix pre-block-split level mapping by @[object]
+- Recalculate min match length per block by @[object]
+- Raise level 9 nice_len to 273 (xz -9e extreme) by @[object]
+- Port the reference pre-block splitter and use 128 KiB blocks by @[object]
+
+### Other
+
 - Faster level 3 packing and Huffman coding, same output bytes by @[object]
 - Keep the Huffman loop in registers and rerun it to the end of the stream by @[object]
 - Cheaper prices, tree updates and probes when packing, same output bytes by @[object]
