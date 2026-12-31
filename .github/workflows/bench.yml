@@ -1,0 +1,90 @@
+name: Benchmarks
+
+# Cross-platform archive competitor and memory-scaling benchmark data.
+# Produces per-platform JSON artifacts; does not gate pull requests.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+  push:
+    branches: [main]
+    paths:
+      - "omnizip-bench/**"
+      - "omnizip/src/**"
+      - ".github/workflows/bench.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: Bench (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-${{ matrix.os }}
+
+      - name: Install reference archive tools (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools time p7zip-full
+          if ! command -v 7zz >/dev/null 2>&1; then
+            sudo ln -sf "$(command -v 7z)" /usr/local/bin/7zz || true
+          fi
+          bsdtar --version || true
+          7zz --version || true
+
+      - name: Install reference archive tools (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install 7zip libarchive || true
+          command -v bsdtar || true
+          command -v 7zz || true
+
+      - name: Install reference archive tools (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          choco install 7zip -y || true
+          choco install libarchive -y || true
+          echo "bsdtar/7zz will be detected by the benchmark if present"
+
+      - name: Build benchmark binary
+        run: cargo build --release -p omnizip-bench
+
+      - name: Archive competitor comparison (JSON)
+        shell: bash
+        run: |
+          cargo run --release -p omnizip-bench -- --compare-archives --iterations 3 --format json > archive-compare.json
+          cat archive-compare.json
+
+      - name: Memory scaling (JSON)
+        shell: bash
+        run: |
+          cargo run --release -p omnizip-bench -- --memory-scaling --memory-sizes 1,16,64 --iterations 1 --format json > memory-scaling.json
+          cat memory-scaling.json
+
+      - name: Upload benchmark JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            archive-compare.json
+            memory-scaling.json
+          if-no-files-found: error
