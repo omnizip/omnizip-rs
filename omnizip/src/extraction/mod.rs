@@ -1,7 +1,7 @@
-//! Rust port of omnizip::nested — recursive nested-archive extraction.
+//! Recursive archive extraction.
 //!
 //! Detection → extraction → replace-with-contents → recursion, with the
-//! nested-CAB fallback for self-extracting executables. Extractors for
+//! CAB fallback for self-extracting executables. Extractors for
 //! CAB and MSI formats delegate to the crate CAB and OLE/MSI modules.
 
 pub mod archive;

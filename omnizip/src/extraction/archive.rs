@@ -1,10 +1,10 @@
 //! Filesystem-facing walker: the Rust port of `Nested::Archive`
 //! (`extract`, `files`, selection, and target-directory policy).
 
-use crate::nested::detect_bytes;
-use crate::nested::error::{Error, Result};
-use crate::nested::selection::{select_files, select_filter};
-use crate::nested::walker::{expand_recursive, extract_once, extract_recursive, ExtractedFile};
+use crate::extraction::detect_bytes;
+use crate::extraction::error::{Error, Result};
+use crate::extraction::selection::{select_files, select_filter};
+use crate::extraction::walker::{expand_recursive, extract_once, extract_recursive, ExtractedFile};
 use std::path::{Path, PathBuf};
 
 /// An archive (or plain file / directory) on disk.

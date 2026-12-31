@@ -1,7 +1,7 @@
-#![cfg(all(feature = "archive_core", feature = "nested", feature = "sevenzip"))]
-//! Conformance against the nested-testsuite corpus for the 7z
+#![cfg(all(feature = "archive_core", feature = "extraction", feature = "sevenzip"))]
+//! Conformance against the extraction-testsuite corpus for the 7z
 //! formats the reader covers, including the BCJ2 multi-stream folder
-//! path. Locates the corpus via `NESTED_TESTSUITE_DIR` or the
+//! path. Locates the corpus via `EXTRACTION_TESTSUITE_DIR` or the
 //! sibling checkout; skips when it is absent (CI clones it).
 
 use omnizip::archive_core::ArchiveReader;
@@ -11,9 +11,11 @@ use std::path::PathBuf;
 const SIGNATURE: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 
 fn fixtures_dir() -> PathBuf {
-    std::env::var_os("NESTED_TESTSUITE_DIR")
+    std::env::var_os("EXTRACTION_TESTSUITE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../nested-testsuite"))
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extraction-testsuite")
+        })
         .join("reference-docs")
         .join("archives")
         .join("fixtures")

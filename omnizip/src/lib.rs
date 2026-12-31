@@ -1,7 +1,7 @@
 //! # omnizip
 //!
 //! One crate for the whole omnizip engine: compression codecs, archive
-//! formats, and nested-archive extraction.
+//! formats, and recursive archive extraction.
 //!
 //! ```
 //! use omnizip::codecs::{Codec, CompressionLevel};
@@ -22,7 +22,7 @@
 //! - archive formats: [`zip`], [`tar`], [`sevenzip`], [`rar`], [`cpio`],
 //!   [`iso`], [`xar`], [`rpm`], [`ole`], [`cab`], [`chm`], [`hlp`], [`lit`],
 //!   [`kwaj`], [`szdd`], [`oab`], [`installshield`], [`par2`], [`archive_core`]
-//! - extraction: [`nested`] (recursive nested-archive extraction)
+//! - extraction: [`extraction`] (recursive archive extraction)
 //! - infrastructure: [`codecs`], [`filters`], [`checksum`], [`crypto`],
 //!   [`format_support`]
 
@@ -57,6 +57,8 @@ pub mod crypto;
 pub mod deflate;
 #[cfg(feature = "deflate64")]
 pub mod deflate64;
+#[cfg(feature = "extraction")]
+pub mod extraction;
 #[cfg(feature = "filters")]
 pub mod filters;
 #[cfg(feature = "flac")]
@@ -81,8 +83,6 @@ pub mod lit;
 pub mod lz4;
 #[cfg(feature = "lzma")]
 pub mod lzma;
-#[cfg(feature = "nested")]
-pub mod nested;
 #[cfg(feature = "oab")]
 pub mod oab;
 #[cfg(feature = "ole")]

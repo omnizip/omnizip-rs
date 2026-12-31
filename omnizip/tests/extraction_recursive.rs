@@ -1,13 +1,13 @@
-#![cfg(feature = "nested")]
-//! Recursive extraction and selection against the Ruby omnizip::nested
+#![cfg(feature = "extraction")]
+//! Recursive extraction and selection against the Ruby omnizip::extraction
 //! example archives (`../omnizip/spec/examples/archives`).
 
-use omnizip::nested::selection::{fnmatch, select_files, select_filter};
-use omnizip::nested::{extract_recursive, extract_selected, Error};
+use omnizip::extraction::selection::{fnmatch, select_files, select_filter};
+use omnizip::extraction::{extract_recursive, extract_selected, Error};
 use std::path::PathBuf;
 
 fn examples_dir() -> PathBuf {
-    std::env::var_os("NESTED_EXAMPLES_DIR")
+    std::env::var_os("EXTRACTION_EXAMPLES_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../omnizip/spec/examples/archives")
@@ -25,7 +25,7 @@ fn load(name: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn paths(files: &[omnizip::nested::ExtractedFile]) -> Vec<String> {
+fn paths(files: &[omnizip::extraction::ExtractedFile]) -> Vec<String> {
     files.iter().map(|f| f.path.clone()).collect()
 }
 
@@ -116,15 +116,15 @@ fn recursive_multi_nested_deep_selection() {
 fn recursive_filter_and_globs() {
     let dir = examples_dir();
     let all = vec![
-        omnizip::nested::ExtractedFile {
+        omnizip::extraction::ExtractedFile {
             path: "a/x.txt".into(),
             content: Vec::new(),
         },
-        omnizip::nested::ExtractedFile {
+        omnizip::extraction::ExtractedFile {
             path: "b/y.txt".into(),
             content: Vec::new(),
         },
-        omnizip::nested::ExtractedFile {
+        omnizip::extraction::ExtractedFile {
             path: "ignore".into(),
             content: Vec::new(),
         },
@@ -200,18 +200,18 @@ fn ole_msi_dump_and_recursive_cab_expansion() {
 
 fn extract_once_for_test(data: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
-    omnizip::nested::extract_once(data, "fonts.msi", 0, &mut out).expect("extract_once");
+    omnizip::extraction::extract_once(data, "fonts.msi", 0, &mut out).expect("extract_once");
     paths(&out)
 }
 
 #[test]
 fn select_files_preserves_request_order() {
     let files = vec![
-        omnizip::nested::ExtractedFile {
+        omnizip::extraction::ExtractedFile {
             path: "a.txt".into(),
             content: vec![1],
         },
-        omnizip::nested::ExtractedFile {
+        omnizip::extraction::ExtractedFile {
             path: "b.txt".into(),
             content: vec![2],
         },

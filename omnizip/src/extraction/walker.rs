@@ -1,5 +1,5 @@
 //! Single-level archive extraction: the Rust port of the Ruby
-//! omnizip::nested `Archive#extract` (non-recursive) flow.
+//! extraction `Archive#extract` (non-recursive) flow.
 //!
 //! Mirrors the Ruby extractor registry: gzip/xz decompress and chain
 //! into the inner format (raw fallback named after the source file);
@@ -9,8 +9,8 @@
 //! embedded-cabinet search. Nested archive entries stay as raw leaf
 //! files, exactly like the Ruby single-level flow.
 
-use crate::nested::detect_bytes;
-use crate::nested::error::{Error, Result};
+use crate::extraction::detect_bytes;
+use crate::extraction::error::{Error, Result};
 
 /// Maximum composite-chain depth (gz/xz wrapping), bounding hostile
 /// inputs.

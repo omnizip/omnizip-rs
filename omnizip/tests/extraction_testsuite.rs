@@ -1,16 +1,18 @@
-#![cfg(feature = "nested")]
-//! Conformance against the nested-testsuite corpus: the same YAML
+#![cfg(feature = "extraction")]
+//! Conformance against the extraction-testsuite corpus: the same YAML
 //! cases the Ruby, Python, and TS/WASM implementations run.
 
-use omnizip::nested::walker::extract_once;
+use omnizip::extraction::walker::extract_once;
 use serde_yaml::Value;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 fn testsuite_dir() -> PathBuf {
-    std::env::var_os("NESTED_TESTSUITE_DIR")
+    std::env::var_os("EXTRACTION_TESTSUITE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../nested-testsuite"))
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extraction-testsuite")
+        })
 }
 
 fn fixtures_dir() -> PathBuf {

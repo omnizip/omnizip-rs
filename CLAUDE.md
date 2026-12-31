@@ -60,7 +60,7 @@ omnizip/src/archive_core/ shared container layer
 omnizip/src/cab/ chm/ hlp/ lit/ kwaj.rs oab.rs szdd.rs installshield.rs
                           archive formats — CAB, CHM, HLP, LIT, KWAJ, SZDD, OAB, InstallShield
 omnizip/src/format_support/ shared format detection, errors, validation, streaming
-omnizip/src/nested/       recursive nested-archive extraction
+omnizip/src/extraction/   recursive archive extraction
 ```
 
 Every module is also a Cargo feature; `default = ["all"]` enables everything,
