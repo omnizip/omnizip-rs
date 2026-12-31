@@ -8,9 +8,19 @@
 //! cab extracts directly or, for self-extracting executables, via the
 //! embedded-cabinet search. Nested archive entries stay as raw leaf
 //! files, exactly like the Ruby single-level flow.
+//!
+//! Every produced file passes the shared
+//! [`SecurityPolicy`](crate::archive_core::security::SecurityPolicy)
+//! guards (entry count, duplicate/case collisions, per-entry and
+//! cumulative size budgets, ratio with grace floor) and a shared
+//! [`ExtractionBudget`] that recursive extraction threads through
+//! nested archives.
 
+use crate::archive_core::security::{ExtractionBudget, PathCollisionTracker, SecurityPolicy};
+use crate::archive_core::{ArchiveEntry, ArchiveError};
 use crate::extraction::detect_bytes;
 use crate::extraction::error::{Error, Result};
+use std::io::Read;
 
 /// Maximum composite-chain depth (gz/xz wrapping), bounding hostile
 /// inputs.
@@ -24,6 +34,48 @@ pub struct ExtractedFile {
     pub content: Vec<u8>,
 }
 
+/// Shared policy + budget sink for files produced at one extraction
+/// layer. Receives files in production order, enforcing collision
+/// rules and decompression budgets before any entry is appended.
+struct WalkSink<'a> {
+    out: &'a mut Vec<ExtractedFile>,
+    policy: &'a SecurityPolicy,
+    budget: &'a ExtractionBudget,
+    tracker: PathCollisionTracker,
+}
+
+impl<'a> WalkSink<'a> {
+    fn new(
+        out: &'a mut Vec<ExtractedFile>,
+        policy: &'a SecurityPolicy,
+        budget: &'a ExtractionBudget,
+    ) -> Self {
+        Self {
+            out,
+            policy,
+            budget,
+            tracker: PathCollisionTracker::new(),
+        }
+    }
+
+    /// Push one file, enforcing collisions and decompression budgets.
+    /// `entry` supplies the format-declared metadata (compressed size,
+    /// name) when available; synthetic metadata is used otherwise.
+    fn push(&mut self, path: String, content: Vec<u8>, entry: Option<&ArchiveEntry>) -> Result<()> {
+        self.tracker.register(self.policy, &path)?;
+        let len = content.len() as u64;
+        if let Some(entry) = entry {
+            self.policy.check_decompression_budget(len, entry)?;
+        } else {
+            let synthetic = ArchiveEntry::file(path.clone(), len);
+            self.policy.check_decompression_budget(len, &synthetic)?;
+        }
+        self.budget.charge_bytes(self.policy, &path, len)?;
+        self.out.push(ExtractedFile { path, content });
+        Ok(())
+    }
+}
+
 /// Extract `data` (whose file name is `source_name`) into `out`, once.
 /// Nested archive entries stay as raw leaf files.
 pub fn extract_once(
@@ -31,6 +83,39 @@ pub fn extract_once(
     source_name: &str,
     depth: usize,
     out: &mut Vec<ExtractedFile>,
+) -> Result<()> {
+    let policy = SecurityPolicy::default();
+    let budget = ExtractionBudget::new();
+    budget.set_input_bytes(data.len() as u64);
+    extract_once_inner(data, source_name, depth, out, &policy, &budget)
+}
+
+/// [`extract_once`] under an explicit policy and shared budget. The
+/// caller is responsible for arming ratio accounting on `budget`
+/// (`set_input_bytes` / `add_input_bytes`) when it knows the archive
+/// input size.
+///
+/// # Errors
+///
+/// Propagates extraction and security-policy errors.
+pub fn extract_once_with_policy(
+    data: &[u8],
+    source_name: &str,
+    depth: usize,
+    out: &mut Vec<ExtractedFile>,
+    policy: &SecurityPolicy,
+    budget: &ExtractionBudget,
+) -> Result<()> {
+    extract_once_inner(data, source_name, depth, out, policy, budget)
+}
+
+fn extract_once_inner(
+    data: &[u8],
+    source_name: &str,
+    depth: usize,
+    out: &mut Vec<ExtractedFile>,
+    policy: &SecurityPolicy,
+    budget: &ExtractionBudget,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
         return Err(Error::Io(std::io::Error::new(
@@ -40,43 +125,64 @@ pub fn extract_once(
     }
     match detect_bytes(data) {
         Some("gzip") => {
-            let mut decoder = flate2::read::GzDecoder::new(data);
-            let mut inner = Vec::new();
-            std::io::Read::read_to_end(&mut decoder, &mut inner)?;
-            extract_inner(&inner, source_name, depth + 1, out)
+            let limit = budget.remaining_stream_limit(policy);
+            let decoder = flate2::read::GzDecoder::new(data);
+            let inner = read_bounded(decoder, limit, "gzip payload")?;
+            extract_inner(&inner, source_name, depth + 1, out, policy, budget)
         }
         Some("xz") => {
-            let inner = crate::lzma::xz_container::xz_decompress(data).map_err(|e| {
-                Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("xz: {e}"),
-                ))
-            })?;
-            extract_inner(&inner, source_name, depth + 1, out)
+            let inner = decompress_xz(data, budget.remaining_stream_limit(policy))?;
+            extract_inner(&inner, source_name, depth + 1, out, policy, budget)
         }
-        Some("zip") => extract_entries(crate::zip::ZipReader::from_bytes(data)?, out),
-        Some("tar") => extract_entries(crate::tar::TarReader::from_bytes(data)?, out),
-        Some("cpio") => extract_entries(crate::cpio::CpioReader::from_bytes(data)?, out),
+        Some("zip") => {
+            let mut sink = WalkSink::new(out, policy, budget);
+            extract_entries(crate::zip::ZipReader::from_bytes(data)?, &mut sink, |p| p)
+        }
+        Some("tar") => {
+            let mut sink = WalkSink::new(out, policy, budget);
+            extract_entries(crate::tar::TarReader::from_bytes(data)?, &mut sink, |p| p)
+        }
+        Some("cpio") => {
+            let mut sink = WalkSink::new(out, policy, budget);
+            extract_entries(crate::cpio::CpioReader::from_bytes(data)?, &mut sink, |p| p)
+        }
         Some("xar") => {
-            let before = out.len();
-            extract_entries(crate::xar::reader::XarReader::from_bytes(data)?, out)?;
-            // Ruby XarExtractor renames every extracted "Payload" file
-            // to "Payload.cpio.gz" after extraction.
-            for file in &mut out[before..] {
-                if file.path.rsplit('/').next() == Some("Payload") {
-                    file.path.push_str(".cpio.gz");
-                }
-            }
-            Ok(())
+            let mut sink = WalkSink::new(out, policy, budget);
+            extract_entries(
+                crate::xar::reader::XarReader::from_bytes(data)?,
+                &mut sink,
+                |path| {
+                    // Ruby XarExtractor renames every extracted
+                    // "Payload" file to "Payload.cpio.gz" after
+                    // extraction.
+                    if path.rsplit('/').next() == Some("Payload") {
+                        format!("{path}.cpio.gz")
+                    } else {
+                        path
+                    }
+                },
+            )
         }
-        Some("ole") => extract_ole(data, out),
-        Some("rpm") => extract_rpm(data, source_name, out),
-        Some("cab") => extract_cab_data(data, out),
+        Some("ole") => {
+            let mut sink = WalkSink::new(out, policy, budget);
+            extract_ole(data, &mut sink)
+        }
+        Some("rpm") => {
+            let mut sink = WalkSink::new(out, policy, budget);
+            extract_rpm(data, source_name, &mut sink)
+        }
+        Some("cab") => {
+            let mut sink = WalkSink::new(out, policy, budget);
+            extract_cab_data(data, &mut sink)
+        }
         // Ruby `SevenZipExtractor` handles both: a plain 7z parses at
         // offset zero, a self-extracting executable is located through
         // the embedded-signature scan, and older cab-SFX
         // toolchains fall back to the cab search (NestedCabFallback).
-        Some("seven_zip" | "exe") => extract_seven_zip_or_cab(data, out),
+        Some("seven_zip" | "exe") => {
+            let mut sink = WalkSink::new(out, policy, budget);
+            extract_seven_zip_or_cab(data, &mut sink)
+        }
         _ => Err(Error::UnknownArchive {
             path: source_name.to_string(),
         }),
@@ -91,20 +197,60 @@ fn extract_inner(
     source_name: &str,
     depth: usize,
     out: &mut Vec<ExtractedFile>,
+    policy: &SecurityPolicy,
+    budget: &ExtractionBudget,
 ) -> Result<()> {
     match detect_bytes(data) {
         Some("gzip") | Some("xz") | Some("zip") | Some("tar") | Some("cpio") | Some("xar")
         | Some("ole") | Some("rpm") | Some("cab") | Some("seven_zip") | Some("exe") => {
-            extract_once(data, source_name, depth, out)
+            extract_once_inner(data, source_name, depth, out, policy, budget)
         }
         _ => {
             let base = source_name.rsplit_once('.').map_or(source_name, |(b, _)| b);
-            out.push(ExtractedFile {
-                path: base.to_string(),
-                content: data.to_vec(),
-            });
-            Ok(())
+            let mut sink = WalkSink::new(out, policy, budget);
+            sink.push(base.to_string(), data.to_vec(), None)
         }
+    }
+}
+
+/// Read a stream to end, refusing to allocate more than `limit + 1`
+/// bytes when a limit is active.
+fn read_bounded<R: std::io::Read>(reader: R, limit: Option<u64>, what: &str) -> Result<Vec<u8>> {
+    let mut inner = Vec::new();
+    if let Some(limit) = limit {
+        let mut limited = reader.take(limit.saturating_add(1));
+        limited.read_to_end(&mut inner)?;
+        if inner.len() as u64 > limit {
+            return Err(Error::Archive(ArchiveError::Security(format!(
+                "{what} exceeds the remaining decompression budget of {limit} bytes"
+            ))));
+        }
+    } else {
+        let mut reader = reader;
+        reader.read_to_end(&mut inner)?;
+    }
+    Ok(inner)
+}
+
+/// Decompress an XZ payload under an optional output cap.
+fn decompress_xz(data: &[u8], limit: Option<u64>) -> Result<Vec<u8>> {
+    let result = if let Some(limit) = limit {
+        let cap = usize::try_from(limit).unwrap_or(usize::MAX);
+        crate::lzma::xz_container::xz_decompress_with_limit(data, cap)
+    } else {
+        crate::lzma::xz_container::xz_decompress(data)
+    };
+    match result {
+        Ok(inner) => Ok(inner),
+        Err(e) if limit.is_some() && e.to_string().contains("-byte limit") => {
+            Err(Error::Archive(ArchiveError::Security(format!(
+                "xz payload exceeds the remaining decompression budget: {e}"
+            ))))
+        }
+        Err(e) => Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("xz: {e}"),
+        ))),
     }
 }
 
@@ -121,34 +267,54 @@ fn is_dir_entry(kind: &crate::archive_core::EntryKind) -> bool {
     kind == &crate::archive_core::EntryKind::Directory
 }
 
-fn extract_entries<R: crate::archive_core::ArchiveReader>(
-    mut reader: R,
-    out: &mut Vec<ExtractedFile>,
-) -> Result<()> {
+fn extract_entries<R, F>(mut reader: R, sink: &mut WalkSink<'_>, transform: F) -> Result<()>
+where
+    R: crate::archive_core::ArchiveReader,
+    F: Fn(String) -> String,
+{
     let entries = crate::archive_core::ArchiveReader::entries(&mut reader)?;
-    for (i, entry) in entries.iter().enumerate() {
+    sink.budget
+        .charge_entries(sink.policy, entries.len() as u64)?;
+    // Pre-pass: validate every member name and its declared size
+    // before reading any entry data, so hostile duplicates/declared
+    // bombs fail without materialising payloads.
+    let mut member_tracker = PathCollisionTracker::new();
+    let mut planned: Vec<Option<String>> = Vec::with_capacity(entries.len());
+    for entry in &entries {
         if is_dir_entry(&entry.kind) {
+            planned.push(None);
             continue;
         }
         let Some(full) = join_path(&entry.name) else {
+            planned.push(None);
+            continue;
+        };
+        let full = transform(full);
+        member_tracker.register(sink.policy, &full)?;
+        if let Some(declared) = entry.size {
+            sink.policy.check_decompression_budget(declared, entry)?;
+        }
+        planned.push(Some(full));
+    }
+    for (i, entry) in entries.iter().enumerate() {
+        let Some(full) = planned[i].as_ref() else {
             continue;
         };
         let content = crate::archive_core::ArchiveReader::read_entry(&mut reader, i)?;
-        out.push(ExtractedFile {
-            path: full,
-            content,
-        });
+        sink.push(full.clone(), content, Some(entry))?;
     }
     Ok(())
 }
 
-fn extract_ole(data: &[u8], out: &mut Vec<ExtractedFile>) -> Result<()> {
+fn extract_ole(data: &[u8], sink: &mut WalkSink<'_>) -> Result<()> {
     // MSI databases extract their File-table files through the Media
     // cabinets (embedded `#name` streams); other OLE compound
     // documents keep the raw stream dump (Ruby OleExtractor).
     if let Ok(files) = extract_msi_files(data) {
         if !files.is_empty() {
-            out.extend(files);
+            for file in files {
+                sink.push(file.path, file.content, None)?;
+            }
             return Ok(());
         }
     }
@@ -168,17 +334,14 @@ fn extract_ole(data: &[u8], out: &mut Vec<ExtractedFile>) -> Result<()> {
         } else {
             base
         };
-        dumped.push(ExtractedFile {
-            path: filename,
-            content,
-        });
+        dumped.push((filename, content));
     }
     // Ruby `rename_archives`: CAB payloads get a `.cab` suffix.
-    for mut file in dumped {
-        if is_cab(&file.content) {
-            file.path.push_str(".cab");
+    for (mut filename, content) in dumped {
+        if is_cab(&content) {
+            filename.push_str(".cab");
         }
-        out.push(file);
+        sink.push(filename, content, None)?;
     }
     Ok(())
 }
@@ -318,18 +481,47 @@ fn sanitize_ole_filename(name: &str) -> String {
 /// Extract `data` and recursively expand nested archives (detected by
 /// content): a nested archive's contents replace it under a directory
 /// named after its path. Nested archives that fail to expand stay as
-/// leaf files (Ruby `extract_and_replace` rescue rule).
+/// leaf files (Ruby `extract_and_replace` rescue rule), except
+/// security-policy violations (duplicate paths, entry/size/ratio
+/// budgets), which abort the extraction.
 ///
 /// # Errors
 ///
-/// Returns the top-level extraction error.
+/// Returns the top-level extraction error, or a security-policy
+/// violation surfaced from any nesting level.
 pub fn extract_recursive(data: &[u8], source_name: &str) -> Result<Vec<ExtractedFile>> {
-    let mut once = Vec::new();
-    extract_once(data, source_name, 0, &mut once)?;
-    Ok(expand_recursive(once, 0))
+    let policy = SecurityPolicy::default();
+    extract_recursive_with_policy(data, source_name, &policy)
 }
 
-pub(crate) fn expand_recursive(files: Vec<ExtractedFile>, depth: usize) -> Vec<ExtractedFile> {
+/// [`extract_recursive`] under an explicit policy. One
+/// [`ExtractionBudget`] is shared across every nesting level, so the
+/// entry-count, total-size and ratio limits bound the whole tree.
+///
+/// # Errors
+///
+/// Propagates extraction and security-policy errors.
+pub fn extract_recursive_with_policy(
+    data: &[u8],
+    source_name: &str,
+    policy: &SecurityPolicy,
+) -> Result<Vec<ExtractedFile>> {
+    let budget = ExtractionBudget::new();
+    budget.set_input_bytes(data.len() as u64);
+    let mut once = Vec::new();
+    extract_once_inner(data, source_name, 0, &mut once, policy, &budget)?;
+    expand_recursive(once, 0, policy, &budget)
+}
+
+/// Recursive expansion over already-extracted files (also used by the
+/// directory-walk path in `extraction::archive`). The budget is shared
+/// across all nested archives.
+pub(crate) fn expand_recursive(
+    files: Vec<ExtractedFile>,
+    depth: usize,
+    policy: &SecurityPolicy,
+    budget: &ExtractionBudget,
+) -> Result<Vec<ExtractedFile>> {
     let mut out = Vec::new();
     for file in files {
         if depth >= MAX_DEPTH || detect_bytes(&file.content).is_none() {
@@ -339,8 +531,8 @@ pub(crate) fn expand_recursive(files: Vec<ExtractedFile>, depth: usize) -> Vec<E
         let child_name = basename_of(&file.path);
         let result = (|| -> Result<Vec<ExtractedFile>> {
             let mut once = Vec::new();
-            extract_once(&file.content, &child_name, 0, &mut once)?;
-            Ok(expand_recursive(once, depth + 1))
+            extract_once_inner(&file.content, &child_name, 0, &mut once, policy, budget)?;
+            expand_recursive(once, depth + 1, policy, budget)
         })();
         match result {
             Ok(children) => {
@@ -351,16 +543,17 @@ pub(crate) fn expand_recursive(files: Vec<ExtractedFile>, depth: usize) -> Vec<E
                     });
                 }
             }
+            Err(e @ Error::Archive(ArchiveError::Security(_))) => return Err(e),
             Err(_) => out.push(file),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Ruby `RpmExtractor`: the raw payload under
 /// `{basename}.{payloadformat}.{compression_ext}` (defaults cpio/gz;
 /// "gzip" compresses to the "gz" extension).
-fn extract_rpm(data: &[u8], source_name: &str, out: &mut Vec<ExtractedFile>) -> Result<()> {
+fn extract_rpm(data: &[u8], source_name: &str, sink: &mut WalkSink<'_>) -> Result<()> {
     let reader = crate::rpm::reader::RpmReader::from_bytes(data)?;
     let base = source_name.rsplit_once('.').map_or(source_name, |(b, _)| b);
     let compressor = reader.payload_compressor();
@@ -369,22 +562,19 @@ fn extract_rpm(data: &[u8], source_name: &str, out: &mut Vec<ExtractedFile>) -> 
     } else {
         compressor.as_str()
     };
-    out.push(ExtractedFile {
-        path: format!("{base}.cpio.{ext}"),
-        content: reader.raw_payload().to_vec(),
-    });
-    Ok(())
+    let path = format!("{base}.cpio.{ext}");
+    sink.push(path, reader.raw_payload().to_vec(), None)
 }
 
 /// Ruby `CabExtractor`: search for an embedded cabinet first
 /// (self-extracting archives), then parse directly.
-fn extract_cab_data(data: &[u8], out: &mut Vec<ExtractedFile>) -> Result<()> {
+fn extract_cab_data(data: &[u8], sink: &mut WalkSink<'_>) -> Result<()> {
     let mut cabinets = crate::cab::Cabinet::search(data);
     if cabinets.is_empty() {
         cabinets.push(crate::cab::Cabinet::parse(data.to_vec()).map_err(cab_error)?);
     }
     for cabinet in &cabinets {
-        extract_cabinet(cabinet, out)?;
+        extract_cabinet(cabinet, sink)?;
     }
     Ok(())
 }
@@ -394,14 +584,16 @@ fn extract_cab_data(data: &[u8], out: &mut Vec<ExtractedFile>) -> Result<()> {
 /// archives), falling back to the cab search for cab-based SFX
 /// executables. Signature-less data with neither payload surfaces as
 /// an unknown archive.
-fn extract_seven_zip_or_cab(data: &[u8], out: &mut Vec<ExtractedFile>) -> Result<()> {
+fn extract_seven_zip_or_cab(data: &[u8], sink: &mut WalkSink<'_>) -> Result<()> {
     let mut seven_zip_error = None;
     if let Some(pos) = seven_zip_signature_offset(data) {
         match extract_entries(
             crate::sevenzip::reader::SevenZipReader::from_bytes(&data[pos..])?,
-            out,
+            sink,
+            |p| p,
         ) {
             Ok(()) => return Ok(()),
+            Err(e @ Error::Archive(ArchiveError::Security(_))) => return Err(e),
             Err(e) => seven_zip_error = Some(e),
         }
     }
@@ -412,7 +604,7 @@ fn extract_seven_zip_or_cab(data: &[u8], out: &mut Vec<ExtractedFile>) -> Result
         }));
     }
     for cabinet in &cabinets {
-        extract_cabinet(cabinet, out)?;
+        extract_cabinet(cabinet, sink)?;
     }
     Ok(())
 }
@@ -424,8 +616,20 @@ fn seven_zip_signature_offset(data: &[u8]) -> Option<usize> {
         .find(|&i| data[i..i + SIGNATURE.len()] == SIGNATURE)
 }
 
-fn extract_cabinet(cabinet: &crate::cab::Cabinet, out: &mut Vec<ExtractedFile>) -> Result<()> {
+fn extract_cabinet(cabinet: &crate::cab::Cabinet, sink: &mut WalkSink<'_>) -> Result<()> {
     for folder_idx in 0..cabinet.folders.len() {
+        let declared: u64 = cabinet
+            .files
+            .iter()
+            .filter(|f| usize::from(f.folder) == folder_idx)
+            .fold(0u64, |acc, f| acc.saturating_add(u64::from(f.size)));
+        if let Some(limit) = sink.budget.remaining_stream_limit(sink.policy) {
+            if declared > limit {
+                return Err(Error::Archive(ArchiveError::Security(format!(
+                    "cab folder {folder_idx} declares {declared} bytes, over the remaining {limit}-byte budget"
+                ))));
+            }
+        }
         let stream = cabinet.folder_stream(folder_idx).map_err(cab_error)?;
         for file in cabinet
             .files
@@ -447,10 +651,7 @@ fn extract_cabinet(cabinet: &crate::cab::Cabinet, out: &mut Vec<ExtractedFile>) 
             else {
                 continue;
             };
-            out.push(ExtractedFile {
-                path: full,
-                content,
-            });
+            sink.push(full, content, None)?;
         }
     }
     Ok(())

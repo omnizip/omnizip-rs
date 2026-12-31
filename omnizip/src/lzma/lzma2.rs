@@ -84,8 +84,40 @@ pub fn decode_lzma2_stream_with_dict(
     input: &[u8],
     dict_size: u32,
 ) -> Result<(Vec<u8>, usize), LzmaError> {
-    let (output, consumed, _seed_len) = decode_lzma2_stream_seeded(input, dict_size, &[])?;
+    let (output, consumed, _seed_len) = decode_lzma2_stream_seeded(input, dict_size, &[], None)?;
     Ok((output, consumed))
+}
+
+/// Decode a complete LZMA2 stream, refusing to produce more than
+/// `max_output` decoded bytes. Each chunk's declared uncompressed
+/// size is checked BEFORE the chunk is decoded, so a decompression
+/// bomb is rejected without allocating its output.
+///
+/// # Errors
+///
+/// [`LzmaError::Corrupt`] on a malformed stream or when the output
+/// would exceed `max_output`.
+pub fn decode_lzma2_stream_with_limit(
+    input: &[u8],
+    dict_size: u32,
+    max_output: usize,
+) -> Result<(Vec<u8>, usize), LzmaError> {
+    let (output, consumed, _seed_len) =
+        decode_lzma2_stream_seeded(input, dict_size, &[], Some(max_output))?;
+    Ok((output, consumed))
+}
+
+/// [`decode_lzma2_stream_with_prefix`] with an output cap charged to
+/// the newly decoded bytes (the prefix is history, not output).
+pub(crate) fn decode_lzma2_stream_with_prefix_limit(
+    input: &[u8],
+    dict_size: u32,
+    prefix: &[u8],
+    max_output: usize,
+) -> Result<(Vec<u8>, usize), LzmaError> {
+    let (output, consumed, seed_len) =
+        decode_lzma2_stream_seeded(input, dict_size, prefix, Some(max_output))?;
+    Ok((output[seed_len..].to_vec(), consumed))
 }
 
 /// Decode a raw LZMA2 stream that was warm-started from the preset
@@ -117,18 +149,21 @@ pub fn decode_lzma2_stream_with_prefix(
     dict_size: u32,
     prefix: &[u8],
 ) -> Result<(Vec<u8>, usize), LzmaError> {
-    let (output, consumed, seed_len) = decode_lzma2_stream_seeded(input, dict_size, prefix)?;
+    let (output, consumed, seed_len) = decode_lzma2_stream_seeded(input, dict_size, prefix, None)?;
     Ok((output[seed_len..].to_vec(), consumed))
 }
 
 /// Shared decoder body: `output` starts seeded with the kept preset
 /// dictionary tail; `seed_len` tracks how many leading bytes of
-/// `output` are dict history rather than decoded data.
+/// `output` are dict history rather than decoded data. When
+/// `max_output` is set, a chunk whose declared uncompressed size would
+/// push the decoded length past the cap is rejected before decoding.
 #[allow(clippy::similar_names, clippy::too_many_lines)]
 fn decode_lzma2_stream_seeded(
     input: &[u8],
     dict_size: u32,
     prefix: &[u8],
+    max_output: Option<usize>,
 ) -> Result<(Vec<u8>, usize, usize), LzmaError> {
     let keep = prefix.len().min(dict_size as usize);
     let mut output = prefix[prefix.len() - keep..].to_vec();
@@ -217,6 +252,7 @@ fn decode_lzma2_stream_seeded(
                 output.clear();
                 seed_len = 0;
             }
+            check_output_limit(max_output, output.len().saturating_sub(seed_len), size)?;
             output.extend_from_slice(&input[cursor..cursor + size]);
             cursor += size;
             props_established = false;
@@ -295,7 +331,19 @@ fn decode_lzma2_stream_seeded(
 
         // LZMA2 chunks declare their exact uncompressed size: an
         // LZMA-level end-of-payload marker inside one is corrupt
-        // (xz-utils bad-1-lzma2-7).
+        // (xz-utils bad-1-lzma2-7). Reject an over-budget chunk
+        // BEFORE decoding: the declared size is exact, so this bounds
+        // allocation for decompression bombs.
+        let base_len = if reset_level == 3 {
+            0
+        } else {
+            output.len().saturating_sub(seed_len)
+        };
+        check_output_limit(
+            max_output,
+            base_len,
+            usize::try_from(uncompressed_size).unwrap_or(usize::MAX),
+        )?;
         // Manage decoder state based on reset level.
         match reset_level {
             0 => {
@@ -346,6 +394,26 @@ fn decode_lzma2_stream_seeded(
     }
 
     Ok((output, cursor, seed_len))
+}
+
+/// Reject a chunk whose declared output would push the decoded length
+/// past the configured cap.
+fn check_output_limit(
+    max_output: Option<usize>,
+    current: usize,
+    additional: usize,
+) -> Result<(), LzmaError> {
+    if let Some(cap) = max_output {
+        if current.saturating_add(additional) > cap {
+            return Err(LzmaError::Corrupt {
+                reason: format!(
+                    "LZMA2 output would reach {} bytes, over the {cap}-byte limit",
+                    current.saturating_add(additional)
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// A size-delimited LZMA2 chunk must consume its compressed bytes

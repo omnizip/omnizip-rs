@@ -155,7 +155,13 @@ impl Archive {
     fn collect_all(&self) -> Result<Vec<ExtractedFile>> {
         if self.path.is_dir() {
             let files = collect_dir_files(&self.path);
-            return Ok(expand_recursive(files, 0));
+            let policy = crate::archive_core::security::SecurityPolicy::default();
+            let budget = crate::archive_core::security::ExtractionBudget::new();
+            let input_bytes = files
+                .iter()
+                .fold(0u64, |acc, f| acc.saturating_add(f.content.len() as u64));
+            budget.set_input_bytes(input_bytes);
+            return expand_recursive(files, 0, &policy, &budget);
         }
         let data = self.read_source()?;
         let name = source_basename(&self.path);

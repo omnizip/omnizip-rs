@@ -6,7 +6,16 @@
 
 use crate::archive_core::error::ArchiveError;
 use crate::archive_core::ArchiveEntry;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Default cap on archive entries in one extraction operation.
+pub const DEFAULT_MAX_ENTRY_COUNT: u64 = 100_000;
+/// Default decompressed-byte floor below which `max_ratio` is not
+/// enforced — tiny archives legitimately expand (headers, CRCs,
+/// small stored blocks) at high ratios.
+pub const DEFAULT_RATIO_GRACE_BYTES: u64 = 1 << 20; // 1 MiB
 
 /// Extraction policy. All guards are ON by default; each can be
 /// relaxed explicitly by the caller that wants the footgun.
@@ -14,17 +23,31 @@ use std::path::{Component, Path};
 pub struct SecurityPolicy {
     /// Reject entries escaping the output dir (`../`, `/`, `C:\`).
     pub allow_traversal: bool,
-    /// Cap total decompressed bytes across the archive.
+    /// Cap total decompressed bytes across the archive (cumulative —
+    /// [`ExtractionBudget`] tracks the running total).
     pub max_total_size: Option<u64>,
     /// Cap single-entry decompressed size.
     pub max_entry_size: Option<u64>,
-    /// Cap the archive-wide compression ratio (total_out / archive_in).
+    /// Cap the archive-wide compression ratio (total_out / archive_in),
+    /// enforced only once decompressed output exceeds
+    /// [`Self::ratio_grace_bytes`].
     pub max_ratio: Option<u64>,
+    /// Decompressed bytes at or below which `max_ratio` is not enforced.
+    pub ratio_grace_bytes: u64,
+    /// Cap on the number of entries across one extraction operation
+    /// (including nested archives when the [`ExtractionBudget`] is shared).
+    pub max_entry_count: Option<u64>,
     /// Permit absolute entry names (leading `/`).
     pub allow_absolute_paths: bool,
     /// Permit symlink targets pointing outside the output tree, and
     /// paths that traverse a previously extracted symlink.
     pub allow_symlink_escape: bool,
+    /// Permit duplicate entry paths (after sanitization).
+    pub allow_duplicate_paths: bool,
+    /// Permit entries whose sanitized paths collide only under case
+    /// folding (e.g. `README` and `readme`), which alias on
+    /// case-insensitive filesystems.
+    pub allow_case_collisions: bool,
 }
 
 impl Default for SecurityPolicy {
@@ -34,8 +57,12 @@ impl Default for SecurityPolicy {
             max_total_size: Some(1 << 32), // 4 GiB
             max_entry_size: Some(1 << 31), // 2 GiB
             max_ratio: Some(1000),
+            ratio_grace_bytes: DEFAULT_RATIO_GRACE_BYTES,
+            max_entry_count: Some(DEFAULT_MAX_ENTRY_COUNT),
             allow_absolute_paths: false,
             allow_symlink_escape: false,
+            allow_duplicate_paths: false,
+            allow_case_collisions: false,
         }
     }
 }
@@ -213,8 +240,252 @@ impl SecurityPolicy {
                 )));
             }
         }
+        // Per-entry ratio check when the format records the compressed
+        // size. The grace floor keeps tiny stored/header-heavy entries
+        // from tripping the ratio guard.
+        if let Some(compressed) = entry.compressed_size {
+            self.check_ratio(entry_bytes, compressed)?;
+        }
         Ok(())
     }
+
+    /// Enforce [`Self::max_entry_count`] against an entry count.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::Security`] when the count exceeds the cap.
+    pub fn check_entry_count(&self, count: u64) -> Result<(), ArchiveError> {
+        if let Some(cap) = self.max_entry_count {
+            if count > cap {
+                return Err(ArchiveError::Security(format!(
+                    "archive has {count} entries, over the {cap}-entry limit"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce [`Self::max_ratio`] with the [`Self::ratio_grace_bytes`]
+    /// floor: outputs at or below the floor always pass, so small
+    /// archives never false-positive; above it, `decompressed_bytes`
+    /// must not exceed `compressed_bytes * max_ratio`.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::Security`] when the ratio exceeds the cap.
+    pub fn check_ratio(
+        &self,
+        decompressed_bytes: u64,
+        compressed_bytes: u64,
+    ) -> Result<(), ArchiveError> {
+        let Some(max_ratio) = self.max_ratio else {
+            return Ok(());
+        };
+        if decompressed_bytes <= self.ratio_grace_bytes {
+            return Ok(());
+        }
+        if decompressed_bytes > compressed_bytes.saturating_mul(max_ratio) {
+            let ratio = if compressed_bytes == 0 {
+                u64::MAX
+            } else {
+                decompressed_bytes / compressed_bytes
+            };
+            return Err(ArchiveError::Security(format!(
+                "compression ratio {ratio}:1 ({decompressed_bytes} bytes out of {compressed_bytes} bytes in) exceeds the {max_ratio}:1 limit (grace floor {} bytes)",
+                self.ratio_grace_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Tracks registered sanitized entry paths to enforce the duplicate
+/// and case-insensitive collision rules of [`SecurityPolicy`].
+///
+/// Case folding uses Unicode lowercase (`str::to_lowercase`), which
+/// catches the common `README`/`readme` aliasing case; full platform
+/// case tables (e.g. NTFS invariant upper-case) are not modelled.
+#[derive(Debug, Default)]
+pub struct PathCollisionTracker {
+    exact: HashSet<String>,
+    folded: HashMap<String, String>,
+}
+
+impl PathCollisionTracker {
+    /// A fresh, empty tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a sanitized relative path, rejecting duplicates and
+    /// case-folded collisions per `policy`.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::Security`] on a duplicate or case collision.
+    pub fn register(
+        &mut self,
+        policy: &SecurityPolicy,
+        safe_path: &str,
+    ) -> Result<(), ArchiveError> {
+        if !policy.allow_duplicate_paths && !self.exact.insert(safe_path.to_string()) {
+            return Err(ArchiveError::Security(format!(
+                "duplicate entry path: {safe_path}"
+            )));
+        }
+        if !policy.allow_case_collisions {
+            let key = safe_path.to_lowercase();
+            if let Some(previous) = self.folded.get(&key) {
+                if previous != safe_path {
+                    return Err(ArchiveError::Security(format!(
+                        "entry path case collision: '{previous}' and '{safe_path}'"
+                    )));
+                }
+            } else {
+                self.folded.insert(key, safe_path.to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Shared, thread-safe resource budget for one extraction operation.
+///
+/// Pass the same budget through nested-archive extraction (and across
+/// parallel workers) so entry-count, total-size and ratio guards apply
+/// to the whole tree rather than per archive. All methods take `&self`.
+#[derive(Debug, Default)]
+pub struct ExtractionBudget {
+    entries: AtomicU64,
+    decompressed_bytes: AtomicU64,
+    input_bytes: AtomicU64,
+    ratio_tracked: AtomicBool,
+}
+
+impl ExtractionBudget {
+    /// A fresh budget with zero usage.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Entries charged so far.
+    #[must_use]
+    pub fn entries(&self) -> u64 {
+        self.entries.load(Ordering::Relaxed)
+    }
+
+    /// Decompressed bytes charged so far.
+    #[must_use]
+    pub fn decompressed_bytes(&self) -> u64 {
+        self.decompressed_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Archive input bytes charged as the ratio denominator.
+    #[must_use]
+    pub fn input_bytes(&self) -> u64 {
+        self.input_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Whether the ratio guard is armed for this budget.
+    #[must_use]
+    pub fn ratio_tracked(&self) -> bool {
+        self.ratio_tracked.load(Ordering::Relaxed)
+    }
+
+    /// Arm ratio accounting with the total archive input size. Call
+    /// once at the top-level extraction.
+    pub fn set_input_bytes(&self, bytes: u64) {
+        self.input_bytes.store(bytes, Ordering::Relaxed);
+        self.ratio_tracked.store(true, Ordering::Relaxed);
+    }
+
+    /// Add archive input bytes to the ratio denominator (for formats
+    /// whose compressed size is summed per entry).
+    pub fn add_input_bytes(&self, bytes: u64) {
+        add_saturating(&self.input_bytes, bytes);
+        self.ratio_tracked.store(true, Ordering::Relaxed);
+    }
+
+    /// Charge `count` entries against [`SecurityPolicy::max_entry_count`].
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::Security`] when the cumulative count exceeds the cap.
+    pub fn charge_entries(&self, policy: &SecurityPolicy, count: u64) -> Result<(), ArchiveError> {
+        let total = add_saturating(&self.entries, count);
+        policy.check_entry_count(total)
+    }
+
+    /// Charge decompressed output bytes: enforces the cumulative
+    /// [`SecurityPolicy::max_total_size`] and, when ratio accounting is
+    /// armed, [`SecurityPolicy::max_ratio`] against the input bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::Security`] on a total-size or ratio violation.
+    pub fn charge_bytes(
+        &self,
+        policy: &SecurityPolicy,
+        entry_name: &str,
+        bytes: u64,
+    ) -> Result<(), ArchiveError> {
+        let total = add_saturating(&self.decompressed_bytes, bytes);
+        if let Some(cap) = policy.max_total_size {
+            if total > cap {
+                return Err(ArchiveError::Security(format!(
+                    "extraction of '{entry_name}' reaches {total} decompressed bytes, over the {cap}-byte budget"
+                )));
+            }
+        }
+        if self.ratio_tracked() {
+            let input = self.input_bytes();
+            policy.check_ratio(total, input).map_err(|err| match err {
+                ArchiveError::Security(msg) => {
+                    ArchiveError::Security(format!("extraction of '{entry_name}': {msg}"))
+                }
+                other => other,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Largest number of additional decompressed bytes a single
+    /// bounded stream decompression may produce under `policy`,
+    /// combining the per-entry cap, remaining total budget and ratio
+    /// allowance. `None` means no limit is active.
+    #[must_use]
+    pub fn remaining_stream_limit(&self, policy: &SecurityPolicy) -> Option<u64> {
+        let mut limit: Option<u64> = policy.max_entry_size;
+        let mut tighten = |cap: u64| {
+            limit = Some(limit.map_or(cap, |current| current.min(cap)));
+        };
+        if let Some(total) = policy.max_total_size {
+            tighten(total.saturating_sub(self.decompressed_bytes()));
+        }
+        if self.ratio_tracked() {
+            if let Some(ratio) = policy.max_ratio {
+                // check_ratio allows totals up to max(grace, input * ratio).
+                let allowed = self
+                    .input_bytes()
+                    .saturating_mul(ratio)
+                    .max(policy.ratio_grace_bytes);
+                tighten(allowed.saturating_sub(self.decompressed_bytes()));
+            }
+        }
+        limit
+    }
+}
+
+fn add_saturating(counter: &AtomicU64, delta: u64) -> u64 {
+    let previous = match counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_add(delta))
+    }) {
+        Ok(previous) => previous,
+        Err(current) => current,
+    };
+    previous.saturating_add(delta)
 }
 
 #[cfg(test)]
@@ -308,5 +579,164 @@ mod tests {
         let e = ArchiveEntry::file("big.bin", 0);
         assert!(p.check_decompression_budget((1 << 31) + 1, &e).is_err());
         assert!(p.check_decompression_budget(1024, &e).is_ok());
+    }
+
+    #[test]
+    fn entry_count_limit_fires_and_can_be_disabled() {
+        let p = SecurityPolicy::default();
+        assert!(p.check_entry_count(DEFAULT_MAX_ENTRY_COUNT).is_ok());
+        assert!(p.check_entry_count(DEFAULT_MAX_ENTRY_COUNT + 1).is_err());
+        let unlimited = SecurityPolicy {
+            max_entry_count: None,
+            ..SecurityPolicy::default()
+        };
+        assert!(unlimited.check_entry_count(u64::MAX).is_ok());
+    }
+
+    #[test]
+    fn ratio_grace_floor_avoids_tiny_input_false_positives() {
+        let p = SecurityPolicy {
+            max_ratio: Some(5),
+            ratio_grace_bytes: 1024,
+            ..SecurityPolicy::default()
+        };
+        // 100 bytes out of 1 byte in is a 100:1 ratio, but below the
+        // grace floor so it must pass.
+        assert!(p.check_ratio(100, 1).is_ok());
+        assert!(p.check_ratio(1024, 1).is_ok());
+        // One byte past the floor enforces the ratio.
+        assert!(p.check_ratio(1025, 1).is_err());
+        // Within the ratio above the floor.
+        assert!(p.check_ratio(2000, 1000).is_ok());
+        assert!(p.check_ratio(5001, 1000).is_err());
+        // Zero compressed bytes with output above the floor is an
+        // infinite ratio.
+        assert!(p.check_ratio(2048, 0).is_err());
+    }
+
+    #[test]
+    fn ratio_check_can_be_disabled() {
+        let p = SecurityPolicy {
+            max_ratio: None,
+            ..SecurityPolicy::default()
+        };
+        assert!(p.check_ratio(u64::MAX, 0).is_ok());
+    }
+
+    #[test]
+    fn per_entry_ratio_uses_declared_compressed_size() {
+        let p = SecurityPolicy {
+            max_ratio: Some(10),
+            ratio_grace_bytes: 64,
+            ..SecurityPolicy::default()
+        };
+        let mut e = ArchiveEntry::file("bomb.bin", 100_000);
+        e.compressed_size = Some(10);
+        assert!(p.check_decompression_budget(100_000, &e).is_err());
+        // Tiny entries under the grace floor still pass.
+        e.compressed_size = Some(1);
+        assert!(p.check_decompression_budget(32, &e).is_ok());
+        // No compressed size recorded -> per-entry ratio skipped.
+        e.compressed_size = None;
+        assert!(p.check_decompression_budget(100_000, &e).is_ok());
+    }
+
+    #[test]
+    fn duplicate_and_case_collision_rules() {
+        let p = SecurityPolicy::default();
+        let mut tracker = PathCollisionTracker::new();
+        tracker.register(&p, "dir/file.txt").unwrap();
+        assert!(tracker.register(&p, "dir/file.txt").is_err());
+        assert!(tracker.register(&p, "DIR/File.txt").is_err());
+        assert!(tracker.register(&p, "dir/other.txt").is_ok());
+    }
+
+    #[test]
+    fn collision_opt_outs_are_independent() {
+        let dup_ok = SecurityPolicy {
+            allow_duplicate_paths: true,
+            ..SecurityPolicy::default()
+        };
+        let mut tracker = PathCollisionTracker::new();
+        tracker.register(&dup_ok, "file").unwrap();
+        // Exact duplicate allowed, case collision still rejected.
+        assert!(tracker.register(&dup_ok, "file").is_ok());
+        assert!(tracker.register(&dup_ok, "FILE").is_err());
+
+        let case_ok = SecurityPolicy {
+            allow_case_collisions: true,
+            ..SecurityPolicy::default()
+        };
+        let mut tracker = PathCollisionTracker::new();
+        tracker.register(&case_ok, "file").unwrap();
+        assert!(tracker.register(&case_ok, "FILE").is_ok());
+        assert!(tracker.register(&case_ok, "file").is_err());
+    }
+
+    #[test]
+    fn shared_budget_tracks_total_entries_and_bytes() {
+        let p = SecurityPolicy {
+            max_entry_count: Some(3),
+            max_total_size: Some(100),
+            max_ratio: None,
+            ..SecurityPolicy::default()
+        };
+        let budget = ExtractionBudget::new();
+        budget.charge_entries(&p, 2).unwrap();
+        assert!(budget.charge_entries(&p, 2).is_err());
+        assert_eq!(budget.entries(), 4);
+
+        let budget = ExtractionBudget::new();
+        budget.charge_bytes(&p, "a", 60).unwrap();
+        assert!(budget.charge_bytes(&p, "b", 41).is_err());
+        assert_eq!(budget.decompressed_bytes(), 101);
+        // The second charge failed but later smaller charges reflect
+        // the cumulative total (the extraction is already aborted).
+        assert!(budget.charge_bytes(&p, "c", 0).is_err());
+    }
+
+    #[test]
+    fn shared_budget_applies_ratio_across_nested_charges() {
+        let p = SecurityPolicy {
+            max_total_size: None,
+            max_ratio: Some(10),
+            ratio_grace_bytes: 100,
+            ..SecurityPolicy::default()
+        };
+        let budget = ExtractionBudget::new();
+        budget.set_input_bytes(50);
+        // 50 * 10 = 500 bytes allowed above the grace floor.
+        budget.charge_bytes(&p, "outer", 300).unwrap();
+        assert!(budget.charge_bytes(&p, "inner", 300).is_err());
+        assert!(budget.ratio_tracked());
+    }
+
+    #[test]
+    fn stream_limit_accounts_for_every_budget() {
+        let p = SecurityPolicy {
+            max_total_size: Some(1000),
+            max_entry_size: Some(400),
+            max_ratio: None,
+            ..SecurityPolicy::default()
+        };
+        let budget = ExtractionBudget::new();
+        assert_eq!(budget.remaining_stream_limit(&p), Some(400));
+        budget.charge_bytes(&p, "a", 700).unwrap();
+        // Total remaining (300) is tighter than the per-entry cap (400).
+        assert_eq!(budget.remaining_stream_limit(&p), Some(300));
+
+        let p = SecurityPolicy {
+            max_total_size: None,
+            max_entry_size: None,
+            max_ratio: Some(4),
+            ratio_grace_bytes: 100,
+            ..SecurityPolicy::default()
+        };
+        let budget = ExtractionBudget::new();
+        budget.set_input_bytes(50);
+        // max(grace 100, 50 * 4) = 200.
+        assert_eq!(budget.remaining_stream_limit(&p), Some(200));
+        budget.charge_bytes(&p, "a", 150).unwrap();
+        assert_eq!(budget.remaining_stream_limit(&p), Some(50));
     }
 }
