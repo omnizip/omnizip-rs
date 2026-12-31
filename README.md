@@ -118,7 +118,7 @@ A divergence between Rust and the Ruby reference — or between Rust and the
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 - [Code of conduct](CODE_OF_CONDUCT.md)
-- [SOTA 2027 scope decisions and boundaries](docs/SOTA-2027-boundaries.md)
+- [2027 scope decisions and boundaries](docs/2027-scope-boundaries.md)
 
 ## License
 
