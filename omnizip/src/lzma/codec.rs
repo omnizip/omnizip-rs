@@ -192,7 +192,11 @@ pub const fn match_finder_tuning(level: u8) -> (u32, u32) {
         // chain, auto depth is 16 + nice_len / 2 (16/32/64 -> 24/32/48).
         4 => (24, 16),
         5 => (32, 32),
-        6 | 7 | 8 | 9 | _ => (48, 64),
+        6 | 7 | 8 => (48, 64),
+        // Level 9 ↔ xz -9e: the extreme preset raises nice_len from
+        // 64 to 273 while keeping the automatic BT4 depth.
+        9 => (48, 273),
+        _ => (48, 64),
     }
 }
 
