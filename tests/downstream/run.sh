@@ -30,14 +30,15 @@ git clone --quiet "$REPO" "$CLONE"
 git -C "$CLONE" checkout --quiet "$REF"
 
 echo "==> adapting LimniFS to the single omnizip crate ($WORKSPACE/omnizip)"
-# LimniFS still names the old per-module crates (omnizip-lzma, ...) and
-# imports them as omnizip_lzma::. Point every manifest at the workspace's
-# single omnizip crate and rewrite those module imports in its sources;
-# the clone stays disposable, nothing is pushed back. Downstream is
-# mid-migration, so a manifest may name both the per-module crates and
-# the consolidated `omnizip` crate (a multi-line entry): every omnizip
-# dependency entry is dropped and replaced by one path dependency, and
-# feature-array `dep:omnizip` / `dep:omnizip-*` entries are removed.
+# A manifest using the consolidated `omnizip` crate gets that entry
+# redirected to the workspace path, preserving its features and keeping
+# any separately pinned per-module crates (omnizip-brotli/omnizip-lz4
+# frozen for the v1 format) and their imports intact. A manifest that
+# still only names the old per-module crates (omnizip-lzma, ...) has
+# every omnizip dependency entry replaced by one path dependency, its
+# dep:omnizip* feature references removed, and its omnizip_*:: imports
+# rewritten to the consolidated crate. The clone stays disposable,
+# nothing is pushed back.
 python3 - "$CLONE" "$WORKSPACE" <<'PY'
 import os, re, sys
 
@@ -51,9 +52,11 @@ modules = {
 }
 path = os.path.join(workspace, "omnizip").replace('"', '\\"')
 pat = re.compile(r"\bomnizip_(" + "|".join(sorted(modules)) + r")::")
-# A dependency entry for either the consolidated crate or any per-module
-# crate (inline tables can span lines, e.g. `features = [\n ... ]`).
+# A dependency entry for any omnizip crate (inline tables can span
+# lines, e.g. `features = [\n ... ]`).
 dep = re.compile(r"^omnizip(?:-[a-z0-9-]+)?\s*=")
+# The consolidated crate entry (no `-module` suffix).
+unified_dep = re.compile(r"^omnizip\s*=")
 dep_ref_head = re.compile(r'"dep:omnizip(?:-[a-z0-9-]+)?"\s*,\s*')
 dep_ref_tail = re.compile(r',\s*"dep:omnizip(?:-[a-z0-9-]+)?"')
 dep_ref_only = re.compile(r'"dep:omnizip(?:-[a-z0-9-]+)?"')
@@ -103,34 +106,96 @@ def drop_dep_refs(line):
             return line
 
 
+def redirect_unified_entry(entry):
+    """Point an existing unified omnizip entry at the workspace path.
+
+    Everything else in the entry (default-features, features, optional)
+    stays as written, so feature resolution matches the real manifest.
+    """
+    if any(re.search(r"\bpath\s*=", line) for line in entry):
+        return entry
+    first = entry[0]
+    brace = first.find("{")
+    if brace != -1:
+        entry[0] = first[: brace + 1] + f' path = "{path}",' + first[brace + 1 :]
+        return entry
+    return [
+        re.sub(r'version\s*=\s*"[^"]*"', f'path = "{path}"', line)
+        for line in entry
+    ]
+
+
+def adapt_manifest(p):
+    """Redirect the unified omnizip dep; return True for that layout."""
+    with open(p) as f:
+        lines = f.read().splitlines(True)
+    if any(unified_dep.match(line) for line in lines):
+        out, i = [], 0
+        while i < len(lines):
+            if unified_dep.match(lines[i]):
+                last = entry_end(lines, i)
+                out.extend(redirect_unified_entry(lines[i : last + 1]))
+                i = last + 1
+                continue
+            out.append(lines[i])
+            i += 1
+        with open(p, "w") as f:
+            f.write("".join(out))
+        return True
+    out, added, i = [], False, 0
+    while i < len(lines):
+        if dep.match(lines[i]):
+            last = entry_end(lines, i)
+            if not added:
+                out.append(f'omnizip = {{ path = "{path}" }}\n')
+                added = True
+            i = last + 1
+            continue
+        out.append(drop_dep_refs(lines[i]))
+        i += 1
+    if added:
+        with open(p, "w") as f:
+            f.write("".join(out))
+    return False
+
+
+manifest_new = {}
+for root, dirs, files in os.walk(clone):
+    dirs[:] = [d for d in dirs if d != ".git" and d != "target"]
+    if "Cargo.toml" in files:
+        p = os.path.abspath(os.path.join(root, "Cargo.toml"))
+        manifest_new[p] = adapt_manifest(p)
+
+
+def package_is_unified(p):
+    """True when the nearest enclosing manifest uses the unified crate."""
+    d = os.path.dirname(os.path.abspath(p))
+    root = os.path.abspath(clone)
+    while True:
+        mp = os.path.join(d, "Cargo.toml")
+        if mp in manifest_new:
+            return manifest_new[mp]
+        if d == root or os.path.dirname(d) == d:
+            return False
+        d = os.path.dirname(d)
+
+
 for root, dirs, files in os.walk(clone):
     dirs[:] = [d for d in dirs if d != ".git" and d != "target"]
     for name in files:
+        if not name.endswith(".rs"):
+            continue
         p = os.path.join(root, name)
-        if name == "Cargo.toml":
-            with open(p) as f:
-                lines = f.read().splitlines(True)
-            out, added, i = [], False, 0
-            while i < len(lines):
-                if dep.match(lines[i]):
-                    last = entry_end(lines, i)
-                    if not added:
-                        out.append(f'omnizip = {{ path = "{path}" }}\n')
-                        added = True
-                    i = last + 1
-                    continue
-                out.append(drop_dep_refs(lines[i]))
-                i += 1
-            if added:
-                with open(p, "w") as f:
-                    f.write("".join(out))
-        elif name.endswith(".rs"):
-            with open(p) as f:
-                src = f.read()
-            dst = pat.sub(lambda m: "omnizip::" + m.group(1) + "::", src)
-            if dst != src:
-                with open(p, "w") as f:
-                    f.write(dst)
+        # Unified-layout packages keep their omnizip_* imports against
+        # the separately pinned per-module crates (e.g. frozen brotli/lz4).
+        if package_is_unified(p):
+            continue
+        with open(p) as f:
+            src = f.read()
+        dst = pat.sub(lambda m: "omnizip::" + m.group(1) + "::", src)
+        if dst != src:
+            with open(p, "w") as f:
+                f.write(dst)
 PY
 
 echo "==> running the LimniFS suite (release, full workspace)"
