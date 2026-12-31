@@ -9,8 +9,8 @@ use crate::codecs::StreamingDecoder;
 use crate::libdeflate::streaming::RawDeflateStreamingDecoder;
 use crate::zip::{
     CENTRAL_SIG, EOCD_SIG, LOCAL_SIG, METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA,
-    METHOD_STORE, METHOD_ZSTD, UNIX_EXTRA_FIELD_TAG, ZIP64_EOCD_SIG, ZIP64_EXTRA_TAG,
-    ZIP64_LOCATOR_SIG,
+    METHOD_STORE, METHOD_ZSTD, METHOD_ZSTD_LEGACY, UNIX_EXTRA_FIELD_TAG, ZIP64_EOCD_SIG,
+    ZIP64_EXTRA_TAG, ZIP64_LOCATOR_SIG,
 };
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -456,6 +456,32 @@ mod tests {
     }
 
     #[test]
+    fn reads_legacy_zstd_method_20() {
+        use crate::archive_core::{ArchiveWriter, NewEntry, WriteOptions};
+        use crate::zip::{ZipMethod, ZipWriter};
+        let opts = WriteOptions::deterministic();
+        let payload = b"legacy zstd method 20 payload\n".repeat(30);
+        let mut w = ZipWriter::new().with_method(ZipMethod::Zstd);
+        w.add_file(&NewEntry::file("legacy.txt", &opts), &payload, &opts)
+            .unwrap();
+        let mut bytes = w.finish_bytes().unwrap();
+        let local = bytes
+            .windows(4)
+            .position(|x| x == LOCAL_SIG.to_le_bytes())
+            .expect("local header");
+        bytes[local + 8..local + 10].copy_from_slice(&METHOD_ZSTD_LEGACY.to_le_bytes());
+        let central = bytes
+            .windows(4)
+            .position(|x| x == CENTRAL_SIG.to_le_bytes())
+            .expect("central header");
+        bytes[central + 10..central + 12].copy_from_slice(&METHOD_ZSTD_LEGACY.to_le_bytes());
+        let mut reader = ZipReader::from_bytes(&bytes).unwrap();
+        let entries = reader.entries().unwrap();
+        assert_eq!(entries[0].method, Some(METHOD_ZSTD_LEGACY));
+        assert_eq!(reader.read_entry(0).unwrap(), payload);
+    }
+
+    #[test]
     fn stream_reader_falls_back_for_non_streaming_methods() {
         use crate::archive_core::{ArchiveWriter, NewEntry, WriteOptions};
         use crate::zip::{ZipMethod, ZipWriter};
@@ -689,7 +715,7 @@ impl StoredEntry {
             }
             METHOD_BZIP2 => crate::bzip2::decompress_framed(raw)
                 .map_err(|e| ArchiveError::InvalidArchive(format!("bzip2: {e}")))?,
-            METHOD_ZSTD => crate::zstd::decompress(raw, u32::MAX)
+            METHOD_ZSTD | METHOD_ZSTD_LEGACY => crate::zstd::decompress(raw, u32::MAX)
                 .map_err(|e| ArchiveError::InvalidArchive(format!("zstd: {e}")))?,
             other => {
                 return Err(ArchiveError::UnsupportedFeature {

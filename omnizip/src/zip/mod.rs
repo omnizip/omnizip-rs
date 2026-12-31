@@ -1,7 +1,7 @@
 //! ZIP container — port of `omnizip/formats/zip/` + `omnizip/zip/` on
 //! the [`omnizip::archive_core`] traits: local headers, central
 //! directory, EOCD (+ ZIP64), methods store(0) / deflate(8) /
-//! deflate64(9) / bzip2(12) / lzma(14) / zstd(93), deterministic normalization.
+//! deflate64(9) / bzip2(12) / lzma(14) / zstd(93; legacy method 20 read), deterministic normalization.
 #![forbid(unsafe_code)]
 
 pub mod aes;
@@ -25,6 +25,8 @@ pub(crate) const METHOD_DEFLATE64: u16 = 9;
 pub(crate) const METHOD_BZIP2: u16 = 12;
 pub(crate) const METHOD_LZMA: u16 = 14;
 pub(crate) const METHOD_ZSTD: u16 = 93;
+/// Legacy pre-APPNOTE Zstandard method id; read-only compatibility.
+pub(crate) const METHOD_ZSTD_LEGACY: u16 = 20;
 
 pub(crate) const FLAG_ENCRYPTED: u16 = 0x0001;
 pub(crate) const FLAG_LZMA_EOS: u16 = 0x0002;
