@@ -93,7 +93,29 @@ impl HuffmanTable {
     /// Returns [`ZstdError::Corrupt`] if the weights don't sum to a
     /// valid Kraft tree.
     pub fn from_weights(weights: &[u8]) -> Result<Self, ZstdError> {
+        // Validate before any table arithmetic: a weight outside
+        // `1..=MAX_BITS` cannot describe a code, and more than 256
+        // symbols cannot be represented in the byte alphabet. This
+        // also keeps `build_zstd_lookup`'s small weight-index table
+        // and `compute_table_log`'s Kraft sum in range.
+        if weights.len() > 256 {
+            return Err(ZstdError::Corrupt {
+                reason: format!("huffman table has {} symbols (max 256)", weights.len()),
+            });
+        }
+        if let Some(&bad) = weights.iter().find(|&&w| w > MAX_BITS) {
+            return Err(ZstdError::Corrupt {
+                reason: format!("huffman weight {bad} exceeds MAX_BITS {MAX_BITS}"),
+            });
+        }
         let table_log = compute_table_log(weights)?;
+        if let Some(&bad) = weights.iter().find(|&&w| w > table_log) {
+            return Err(ZstdError::Corrupt {
+                reason: format!(
+                    "huffman weight {bad} exceeds tableLog {table_log} (zero-length code)"
+                ),
+            });
+        }
         let lookup = build_zstd_lookup(weights, table_log);
         // The codes fill the table exactly, and none has length 0 (a
         // single symbol whose weight fills it alone).
@@ -606,6 +628,17 @@ mod tests {
     fn empty_weights_give_empty_lengths() {
         assert!(HuffmanTable::from_weights(&[]).is_err());
         assert!(HuffmanTable::from_weights(&[0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn from_weights_rejects_out_of_range_weights() {
+        // Weight above MAX_BITS (would index past the lookup weight table).
+        assert!(HuffmanTable::from_weights(&[12, 0]).is_err());
+        assert!(HuffmanTable::from_weights(&[255]).is_err());
+        // Weight above tableLog (zero-length code).
+        assert!(HuffmanTable::from_weights(&[11]).is_err());
+        // More than 256 symbols.
+        assert!(HuffmanTable::from_weights(&vec![1u8; 257]).is_err());
     }
 
     #[test]

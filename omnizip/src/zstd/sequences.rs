@@ -573,13 +573,16 @@ impl SequenceExecutor {
             .and_then(|m| m.checked_add(literals.len()))
             .filter(|&n| n <= max_new_bytes);
         if let Some(new_bytes) = new_bytes {
-            let end = start_len + new_bytes;
-            output.resize(end + COPY_SLACK, 0);
-            if copy_sequences(literals, sequences, output, start_len).is_some() {
-                output.truncate(end);
-                return Ok(new_bytes);
+            if let Some(end) = start_len.checked_add(new_bytes) {
+                if let Some(padded) = end.checked_add(COPY_SLACK) {
+                    output.resize(padded, 0);
+                    if copy_sequences(literals, sequences, output, start_len).is_some() {
+                        output.truncate(end);
+                        return Ok(new_bytes);
+                    }
+                    output.truncate(start_len);
+                }
             }
-            output.truncate(start_len);
         }
         append_sequences(literals, sequences, output, max_new_bytes)
     }

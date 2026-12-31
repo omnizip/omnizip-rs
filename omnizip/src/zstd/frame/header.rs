@@ -106,11 +106,12 @@ impl FrameHeader {
                     reason: "truncated frame header (content size)".into(),
                 });
             }
-            // When FCS is 1 byte, it's stored directly; 2/4/8 bytes add
-            // a 256-byte implied offset for the 1/2/4-byte variants.
+            // RFC 8878 §3.1.1.1.5: only the 2-byte FCS variant adds
+            // the 256-byte implied offset; the 4-byte and 8-byte
+            // variants carry the exact size.
             let raw = le_uint(&input[pos..pos + fcs_size]);
             let adjusted = match fcs_size {
-                2 | 4 => raw.wrapping_add(256),
+                2 => raw.wrapping_add(256),
                 _ => raw,
             };
             content_size = Some(adjusted);
