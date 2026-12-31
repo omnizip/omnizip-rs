@@ -770,8 +770,8 @@ mod tests {
         // ((0xFF + 1) * 4 = 1024 bytes). Malformed short input must return
         // an error rather than overflowing on u8 addition in checked builds.
         let malformed = [
-            0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x01, 0x69, 0x22, 0xde, 0x36, 0xff, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x01, 0x69, 0x22, 0xde, 0x36, 0xff, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
         ];
         assert!(xz_decompress_with_prefix(&malformed, b"").is_err());
     }
