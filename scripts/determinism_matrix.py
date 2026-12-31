@@ -32,10 +32,8 @@ def fixture_bytes(name):
     raise ValueError(f"unknown fixture {name}")
 
 
-def rust_encode(ozip, codec, level, data):
-    args = [str(ozip), codec]
-    if level is not None:
-        args.append(f"-{level}")
+def rust_encode(helper, codec, level, data):
+    args = [str(helper), codec, "" if level is None else str(level)]
     return run_bytes(args, data)
 
 
@@ -66,7 +64,7 @@ def node_encode(node_module, codec, level, data):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ozip", default=None)
+    parser.add_argument("--rust-helper", default=None)
     parser.add_argument("--node-module", default=None)
     parser.add_argument("--allow-missing", action="store_true")
     parser.add_argument("--output", default="determinism-matrix.json")
@@ -75,8 +73,8 @@ def main():
     vectors = json.loads((ROOT / "tests/determinism/runtime_vectors.json").read_text())
     runtimes = {}
     missing = []
-    if args.ozip and Path(args.ozip).exists():
-        runtimes["rust"] = lambda c, l, d: rust_encode(args.ozip, c, l, d)
+    if args.rust_helper and Path(args.rust_helper).exists():
+        runtimes["rust"] = lambda c, l, d: rust_encode(args.rust_helper, c, l, d)
     else:
         missing.append("rust")
     try:
