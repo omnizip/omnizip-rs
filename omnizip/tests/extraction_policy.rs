@@ -5,7 +5,7 @@
 
 use omnizip::archive_core::security::SecurityPolicy;
 use omnizip::archive_core::write_options::WriteOptions;
-use omnizip::archive_core::{ArchiveError, NewEntry};
+use omnizip::archive_core::{ArchiveError, ArchiveWriter, NewEntry};
 use omnizip::extraction::{extract_recursive, extract_recursive_with_policy, Error};
 
 fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
