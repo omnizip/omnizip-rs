@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Widen block type switch codes to u16 by @[object]
+
+### Other
+
 - Fix pre-block-split level mapping by @[object]
 - Recalculate min match length per block by @[object]
 - Raise level 9 nice_len to 273 (xz -9e extreme) by @[object]
