@@ -161,8 +161,47 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// Refill the bit buffer to at least `n` bits.
+    ///
+    /// Fast path: when the input still has at least 8 bytes and no
+    /// phantom zero bits have been inserted yet, load as many whole
+    /// bytes as fit in the 64-bit window in one go. That is up to
+    /// `(64 - nbits) / 8` bytes (6-8 for the `n <= 15` calls this
+    /// decoder makes), so one load feeds several symbols instead of
+    /// one or two byte loads per symbol. The slow path below keeps
+    /// the original byte-at-a-time behaviour, including the
+    /// `real_nbits` phantom-bit bookkeeping at end of input.
     #[inline]
     fn refill(&mut self, n: u32) -> Result<(), Error> {
+        if self.nbits >= n {
+            return Ok(());
+        }
+        if self.real_nbits.is_none() {
+            let room = ((64 - self.nbits) / 8) as usize;
+            if self.pos + room <= self.data.len() {
+                let chunk = if self.pos + 8 <= self.data.len() {
+                    let bytes: [u8; 8] = self.data[self.pos..self.pos + 8]
+                        .try_into()
+                        .expect("8-byte slice");
+                    u64::from_le_bytes(bytes)
+                } else {
+                    let mut c = 0u64;
+                    for i in 0..room {
+                        c |= u64::from(self.data[self.pos + i]) << (8 * i);
+                    }
+                    c
+                };
+                let mask = if room == 8 {
+                    u64::MAX
+                } else {
+                    (1u64 << (room * 8)) - 1
+                };
+                self.bits |= (chunk & mask) << self.nbits;
+                self.pos += room;
+                self.nbits += (room as u32) * 8;
+                return Ok(());
+            }
+        }
         while self.nbits < n {
             if self.pos >= self.data.len() {
                 // Not enough input bytes. Zero-extend so a Huffman
@@ -200,12 +239,13 @@ impl<'a> BitReader<'a> {
         self.pos - (self.nbits / 8) as usize
     }
 
+    #[inline(always)]
     fn read_bits(&mut self, n: u32) -> Result<u32, Error> {
         if n == 0 {
             return Ok(0);
         }
         self.refill(n)?;
-        if n > self.available_real() {
+        if self.real_nbits.is_some() && n > self.available_real() {
             return Err(corrupt("DEFLATE: unexpected end of input"));
         }
         let mask = (1u64 << n) - 1;
@@ -215,6 +255,7 @@ impl<'a> BitReader<'a> {
         Ok(value)
     }
 
+    #[cfg(test)]
     #[inline]
     fn peek_bits(&mut self, n: u32) -> Result<u32, Error> {
         if n == 0 {
@@ -225,12 +266,6 @@ impl<'a> BitReader<'a> {
         Ok((self.bits & mask) as u32)
     }
 
-    #[inline]
-    fn consume(&mut self, n: u32) {
-        self.bits >>= n;
-        self.nbits -= n;
-    }
-
     fn align_to_byte(&mut self) {
         let drop = self.nbits & 7;
         self.bits >>= drop;
@@ -238,6 +273,16 @@ impl<'a> BitReader<'a> {
     }
 
     fn read_byte(&mut self) -> Result<u8, Error> {
+        // Whole bytes may already sit in the bit buffer (bulk refill
+        // and `align_to_byte` leave byte-aligned data there). Drain
+        // them first; only real bits are eligible (no phantom zeros
+        // from end-of-input zero extension).
+        if self.real_nbits.is_none() && self.nbits >= 8 {
+            let b = (self.bits & 0xFF) as u8;
+            self.bits >>= 8;
+            self.nbits -= 8;
+            return Ok(b);
+        }
         if self.pos >= self.data.len() {
             return Err(corrupt("DEFLATE: byte read past end of input"));
         }
@@ -330,13 +375,35 @@ fn inflate_block(
                 if out.len().saturating_add(length as usize) > max_out {
                     return Err(output_limit_error(max_out, caller_cap));
                 }
-                for i in 0..length as usize {
-                    let b = out[start + i];
-                    out.push(b);
-                }
+                copy_match(out, start, distance, length as usize);
             }
             _ => return Err(corrupt(format!("DEFLATE: invalid symbol {sym} (>285)"))),
         }
+    }
+}
+
+/// Append a back-reference of `length` bytes starting `distance` bytes
+/// before the current end of `out` (`start == out.len() - distance`).
+///
+/// Overlapping matches (distance < length) repeat the period: copy it
+/// once, then double the filled run. This replaces the byte-at-a-time
+/// push loop with slice copies, producing the same bytes.
+#[inline]
+fn copy_match(out: &mut Vec<u8>, start: usize, distance: usize, length: usize) {
+    debug_assert_eq!(start + distance, out.len());
+    if distance == 0 || distance >= length {
+        out.extend_from_within(start..start + length);
+        return;
+    }
+    let end = out.len();
+    out.reserve(length);
+    // Copy the period once (its source lies wholly before `end`).
+    out.extend_from_within(start..end);
+    let mut done = distance;
+    while done < length {
+        let take = done.min(length - done);
+        out.extend_from_within(end..end + take);
+        done += take;
     }
 }
 
@@ -420,6 +487,8 @@ pub struct HuffmanTable {
     /// extensions.
     table: Vec<(u16, u8)>,
     max_bits: u32,
+    /// `(1 << max_bits) - 1`, precomputed for the hot decode path.
+    peek_mask: u64,
 }
 
 impl HuffmanTable {
@@ -477,25 +546,32 @@ impl HuffmanTable {
         Ok(Self {
             table,
             max_bits: max_bits as u32,
+            peek_mask: (1u64 << max_bits) - 1,
         })
     }
 
     /// Decode one symbol from the bit reader.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16, Error> {
-        let peek = reader.peek_bits(self.max_bits)?;
-        let (sym, len) = self.table[peek as usize];
+        reader.refill(self.max_bits)?;
+        let peek = (reader.bits & self.peek_mask) as usize;
+        let (sym, len) = self.table[peek];
         if len == 0 {
             return Err(corrupt(format!(
                 "DEFLATE: Huffman lookup miss (peek={peek:#012b})"
             )));
         }
-        if u32::from(len) > reader.available_real() {
+        // With no phantom zero-extension every buffered bit is real,
+        // and `refill` guarantees `nbits >= max_bits >= len`. Only
+        // near end of input can the code overlap zero padding.
+        if reader.real_nbits.is_some() && u32::from(len) > reader.available_real() {
             return Err(corrupt(
                 "DEFLATE: unexpected end of input (truncated Huffman code)",
             ));
         }
-        reader.consume(u32::from(len));
+        let len = u32::from(len);
+        reader.bits >>= len;
+        reader.nbits -= len;
         Ok(sym)
     }
 }
@@ -1588,5 +1664,171 @@ mod tests {
         let mut corrupt = RawDeflateDecoder::new();
         let err = corrupt.decode(&[0b0000_0111], &mut out).unwrap_err();
         assert!(format!("{err}").contains("BTYPE"));
+    }
+
+    /// `copy_match` must reproduce the byte-at-a-time overlap semantics
+    /// for every distance/length shape, including the doubling path.
+    #[test]
+    fn copy_match_matches_bytewise_reference() {
+        let mut prefix = Vec::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..400u32 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            prefix.push((seed >> 56) as u8 ^ (i as u8));
+        }
+        for &distance in &[1usize, 2, 3, 7, 16, 32, 100, 257, 400] {
+            for &length in &[3usize, 4, 15, 16, 17, 63, 64, 65, 130, 258] {
+                let mut expected = prefix.clone();
+                let start = expected.len() - distance;
+                for i in 0..length {
+                    let b = expected[start + i];
+                    expected.push(b);
+                }
+                let mut actual = prefix.clone();
+                let start = actual.len() - distance;
+                copy_match(&mut actual, start, distance, length);
+                assert_eq!(actual, expected, "distance={distance} length={length}");
+            }
+        }
+    }
+
+    /// Bulk-refilled bits must not hide buffered whole bytes from
+    /// `read_byte` after byte alignment.
+    #[test]
+    fn read_byte_drains_bulk_refilled_bits() {
+        let data = [0xA5u8, 0x3C, 0x7E, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+        let mut br = BitReader::new(&data);
+        assert_eq!(br.read_bits(3).unwrap(), u32::from(data[0]) & 7);
+        br.align_to_byte();
+        // The bulk refill loaded all 8 leading bytes into the bit
+        // buffer; the next aligned byte is data[1].
+        assert_eq!(br.read_byte().unwrap(), data[1]);
+        assert_eq!(br.read_byte().unwrap(), data[2]);
+        assert_eq!(br.consumed_bytes(), 3);
+    }
+
+    /// Minimal LSB-first bit writer used to craft raw DEFLATE streams.
+    struct TestBitWriter {
+        bytes: Vec<u8>,
+        acc: u64,
+        nbits: u32,
+    }
+
+    impl TestBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                acc: 0,
+                nbits: 0,
+            }
+        }
+
+        fn write(&mut self, value: u32, count: u32) {
+            self.acc |= u64::from(value) << self.nbits;
+            self.nbits += count;
+            while self.nbits >= 8 {
+                self.bytes.push(self.acc as u8);
+                self.acc >>= 8;
+                self.nbits -= 8;
+            }
+        }
+
+        fn write_code(&mut self, code: u32, len: u32) {
+            let mut reversed = 0u32;
+            for i in 0..len {
+                reversed |= ((code >> (len - 1 - i)) & 1) << i;
+            }
+            self.write(reversed, len);
+        }
+
+        fn align(&mut self) {
+            if self.nbits > 0 {
+                self.bytes.push(self.acc as u8);
+                self.acc = 0;
+                self.nbits = 0;
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            self.align();
+            self.bytes
+        }
+    }
+
+    /// A stored block following a fixed-Huffman block must copy the
+    /// right bytes even when the bit buffer already holds several
+    /// whole bytes of the stored block (bulk refill).
+    #[test]
+    fn stored_block_after_huffman_block_roundtrips() {
+        let payload = b"hello stored";
+        let mut w = TestBitWriter::new();
+        // Block 1: BFINAL=0, BTYPE=01 (fixed Huffman).
+        w.write(0, 1);
+        w.write(1, 2);
+        // Literal 'A' (65): 8-bit code 0x30 + 65.
+        w.write_code(0x30 + 65, 8);
+        // End of block (256): 7-bit code 0.
+        w.write_code(0, 7);
+        // Block 2: BFINAL=1, BTYPE=00 (stored). The header follows
+        // immediately in the bit stream; only LEN/NLEN are byte-aligned.
+        w.write(1, 1);
+        w.write(0, 2);
+        w.align();
+        let len = payload.len() as u16;
+        w.bytes.extend_from_slice(&len.to_le_bytes());
+        w.bytes.extend_from_slice(&(!len).to_le_bytes());
+        w.bytes.extend_from_slice(payload);
+        let stream = w.finish();
+
+        let expected = b"Ahello stored";
+        let out = inflate(&stream, expected.len()).expect("decode mixed blocks");
+        assert_eq!(out, expected);
+        let (out2, consumed) =
+            inflate_with_consumed(&stream, expected.len()).expect("decode with consumed");
+        assert_eq!(out2, expected);
+        assert_eq!(consumed, stream.len());
+
+        // Trailing bytes must not be counted as consumed even though a
+        // bulk refill may have loaded them into the bit buffer.
+        let mut with_trailer = stream.clone();
+        with_trailer.extend_from_slice(b"TRAILING");
+        let (out3, consumed3) =
+            inflate_with_consumed(&with_trailer, expected.len()).expect("decode with trailer");
+        assert_eq!(out3, expected);
+        assert_eq!(consumed3, stream.len());
+    }
+
+    /// Truncated stored blocks still report the original error rather
+    /// than returning phantom zero bytes from the bulk refill.
+    #[test]
+    fn truncated_stored_block_errors() {
+        let mut w = TestBitWriter::new();
+        w.write(1, 1); // BFINAL
+        w.write(0, 2); // stored
+        w.align();
+        w.bytes.extend_from_slice(&8u16.to_le_bytes());
+        w.bytes.extend_from_slice(&(!8u16).to_le_bytes());
+        w.bytes.extend_from_slice(b"abc");
+        let stream = w.finish();
+        let err = inflate(&stream, 8).unwrap_err();
+        assert!(format!("{err}").contains("byte read past end of input"));
+    }
+
+    /// A length-258 match at distance 1 must repeat one literal 258
+    /// times through the overlapping doubling copy path.
+    #[test]
+    fn overlapping_match_run_decodes() {
+        let mut w = TestBitWriter::new();
+        w.write(1, 1); // BFINAL=1
+        w.write(1, 2); // BTYPE=01 fixed Huffman
+        w.write_code(0x30 + 65, 8); // literal 'A'
+        w.write_code(0xC0 + (285 - 280), 8); // length symbol 285 = 258 bytes
+        w.write_code(0, 5); // distance symbol 0 = distance 1
+        w.write_code(0, 7); // end of block (256)
+        let stream = w.finish();
+        let out = inflate(&stream, 259).expect("decode run-length match");
+        assert_eq!(out, vec![b'A'; 259]);
     }
 }
