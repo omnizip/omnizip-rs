@@ -519,17 +519,21 @@ mod tests {
         std::os::unix::fs::symlink("a.txt", dir.path.join("link")).unwrap();
 
         let sha256 = hex(&crate::crypto::sha256(b"hello"));
+        let link_entry = if cfg!(unix) {
+            "./link type=link link=a.txt\n"
+        } else {
+            ""
+        };
         let spec_text = format!(
             "#mtree\n\
              ./a.txt type=file mode=0644 size=5 sha256digest={sha256}\n\
              ./d type=dir\n\
-             ./d/b.txt type=file size=3\n\
-             ./link type=link link=a.txt\n"
+             ./d/b.txt type=file size=3\n{link_entry}"
         );
         let spec = MtreeSpec::from_bytes(spec_text.as_bytes()).unwrap();
         let report = spec.verify(&dir.path).unwrap();
         assert!(report.is_ok(), "mismatches: {:?}", report.mismatches);
-        assert_eq!(report.checked, 4);
+        assert_eq!(report.checked, if cfg!(unix) { 4 } else { 3 });
 
         // Corrupt the file and confirm mismatches are reported.
         std::fs::write(dir.path.join("a.txt"), b"world!").unwrap();
