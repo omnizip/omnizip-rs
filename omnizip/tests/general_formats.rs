@@ -617,7 +617,7 @@ fn extraction_walker_wires_ar_lha_and_warc() {
         .map(|f| (f.path.as_str(), f.content.as_slice()))
         .collect();
     assert_eq!(lha.get("a.txt"), Some(&b"hello world\n".as_slice()));
-    assert_eq!(lha.get("mixed.bin"), Some(&LHA_MIXED.as_slice()));
+    assert_eq!(lha.get("mixed.bin"), Some(&LHA_MIXED));
     assert_eq!(lha.get("stored.txt"), Some(&b"stored payload".as_slice()));
 
     let mut out = Vec::new();
