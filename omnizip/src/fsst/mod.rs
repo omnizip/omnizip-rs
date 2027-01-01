@@ -301,6 +301,55 @@ impl Codec for FsstCodec {
     fn decompress(&self, compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
         decompress(compressed)
     }
+
+    fn default_fast_level(&self) -> u8 {
+        0
+    }
+
+    fn default_balanced_level(&self) -> u8 {
+        0
+    }
+
+    fn default_max_ratio_level(&self) -> u8 {
+        0
+    }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        crate::codecs::Capabilities {
+            // FSST has a single fixed encoder; the level is ignored.
+            min_level: 0,
+            max_level: 0,
+            streaming: false,
+            parallel_batch: true,
+            has_static_dictionary: false,
+            content_type_aware: false,
+            approx_throughput_mbps: 400,
+        }
+    }
+}
+
+/// FSST memory budget. Encoding trains a per-input symbol table that counts
+/// every substring of length 1..=8 in a `HashMap<Vec<u8>, u32>` (≈ 50 B per
+/// entry; positions are sampled every 4 bytes above 1 MiB inputs), then
+/// escapes the text into a buffer of up to 2× the input. Decoding expands
+/// into the original text.
+impl crate::codecs::MemoryBudget for FsstCodec {
+    fn estimated_compress_memory(&self, input_len: usize, _level: CompressionLevel) -> usize {
+        let step = if input_len > 1_000_000 { 4 } else { 1 };
+        let entries = (input_len / step).saturating_mul(8);
+        input_len
+            .saturating_mul(2)
+            .saturating_add(entries.saturating_mul(50))
+            .saturating_add(32 * 1024)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        // Decoded buffer + the escaped intermediate sized up to 2×.
+        original_len
+            .saturating_mul(2)
+            .saturating_add(64 * 1024)
+            .saturating_add(4096)
+    }
 }
 
 #[cfg(test)]

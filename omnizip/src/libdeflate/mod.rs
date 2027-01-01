@@ -143,6 +143,60 @@ impl Codec for LibdeflateCodec {
         }
         Ok(decoded)
     }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        crate::codecs::Capabilities {
+            min_level: 0,
+            max_level: 9,
+            // RawDeflateStreamingDecoder + DeflateStreamingEncoder.
+            streaming: true,
+            parallel_batch: true,
+            has_static_dictionary: false,
+            content_type_aware: false,
+            approx_throughput_mbps: 120,
+        }
+    }
+}
+
+/// Estimated peak memory for a one-shot libdeflate encode of `input_len`
+/// bytes at `level`, shared with [`crate::deflate::DeflateCodec`].
+///
+/// `deflate_wire` holds the LZ77 token stream (≤ 1 token/byte at 4 B), the
+/// match-finder chain table (4 B/input byte), hash-head tables (128 KiB
+/// for the hash-chain finder; 384 KiB for the HC hash3/hash4 tables at
+/// levels ≥ 5), and up to three candidate outputs (dynamic, fixed and
+/// stored, ≈ 3 × input). Level 0 emits stored blocks only.
+pub(crate) fn estimated_compress_memory(input_len: usize, level: u8) -> usize {
+    if level == 0 {
+        return input_len
+            .saturating_add(input_len / 128)
+            .saturating_add(4096);
+    }
+    let tables = if level.min(9) >= 5 {
+        384 * 1024
+    } else {
+        128 * 1024
+    };
+    input_len
+        .saturating_mul(11)
+        .saturating_add(tables)
+        .saturating_add(4096)
+}
+
+/// Estimated peak memory for a libdeflate inflate of `original_len` bytes:
+/// the output buffer plus the 32 KiB history window and Huffman tables.
+pub(crate) fn estimated_decompress_memory(original_len: usize) -> usize {
+    original_len.saturating_add(64 * 1024).saturating_add(4096)
+}
+
+impl crate::codecs::MemoryBudget for LibdeflateCodec {
+    fn estimated_compress_memory(&self, input_len: usize, level: CompressionLevel) -> usize {
+        estimated_compress_memory(input_len, level.as_u8())
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        estimated_decompress_memory(original_len)
+    }
 }
 
 /// Strip a zlib wrapper (RFC 1950) if present, returning a slice

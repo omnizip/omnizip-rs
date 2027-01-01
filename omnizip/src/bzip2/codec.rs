@@ -152,6 +152,58 @@ impl Codec for Bzip2Codec {
         }
         Ok(out)
     }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        crate::codecs::Capabilities {
+            min_level: 1,
+            max_level: 9,
+            // Bzip2StreamingDecoder + codec::streaming_encoder.
+            streaming: true,
+            parallel_batch: true,
+            has_static_dictionary: false,
+            content_type_aware: false,
+            approx_throughput_mbps: 15,
+        }
+    }
+}
+
+/// Per-block working bytes for a bzip2 encode: the suffix-array build holds
+/// five `u32` arrays (20 B/byte) plus the `usize` SA conversion (8 B/byte),
+/// and the BWT / RLE / MTF / Huffman buffers add ~4 B/byte (≈ 32 B per
+/// block byte). `encode_blocks` may encode up to 8 blocks in parallel.
+const COMPRESS_BYTES_PER_BLOCK_BYTE: usize = 32;
+/// Per-block working bytes for a bzip2 decode: the combined LF-mapping
+/// table (4 B/byte), BWT output, RLE1/MTF/Huffman scratch (≈ 8 B/byte).
+const DECOMPRESS_BYTES_PER_BLOCK_BYTE: usize = 8;
+/// Upper bound on the parallel block workers `bz2::compress` may spawn.
+const MAX_PARALLEL_BLOCKS: usize = 8;
+
+impl crate::codecs::MemoryBudget for Bzip2Codec {
+    fn estimated_compress_memory(&self, input_len: usize, level: CompressionLevel) -> usize {
+        let block = Self::block_size_for(level.as_u8());
+        let blocks = if input_len == 0 {
+            1
+        } else {
+            input_len.div_ceil(block)
+        };
+        let parallel = blocks.min(MAX_PARALLEL_BLOCKS);
+        input_len
+            .saturating_add(input_len / 2)
+            .saturating_add(
+                COMPRESS_BYTES_PER_BLOCK_BYTE
+                    .saturating_mul(block)
+                    .saturating_mul(parallel),
+            )
+            .saturating_add(4096)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        // The block size comes from the stream, so budget the largest legal
+        // bzip2 block (900 000 bytes at level 9).
+        original_len
+            .saturating_add(DECOMPRESS_BYTES_PER_BLOCK_BYTE.saturating_mul(MAX_BLOCK_SIZE))
+            .saturating_add(4096)
+    }
 }
 
 /// Decode every bzip2 block in `compressed`, concatenating the

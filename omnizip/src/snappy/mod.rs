@@ -59,6 +59,47 @@ impl Codec for SnappyCodec {
         }
         Ok(decoded)
     }
+
+    fn default_fast_level(&self) -> u8 {
+        0
+    }
+
+    fn default_balanced_level(&self) -> u8 {
+        0
+    }
+
+    fn default_max_ratio_level(&self) -> u8 {
+        0
+    }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        crate::codecs::Capabilities {
+            // Snappy has a single fixed encoder; the level is ignored.
+            min_level: 0,
+            max_level: 0,
+            streaming: false,
+            parallel_batch: true,
+            has_static_dictionary: false,
+            content_type_aware: false,
+            approx_throughput_mbps: 400,
+        }
+    }
+}
+
+/// Snappy memory budget: encoder output (input + 8 bytes) plus the
+/// 16 384-entry hash head table; the decoder allocates the declared
+/// plaintext length.
+impl crate::codecs::MemoryBudget for SnappyCodec {
+    fn estimated_compress_memory(&self, input_len: usize, _level: CompressionLevel) -> usize {
+        input_len
+            .saturating_mul(2)
+            .saturating_add(64 * 1024)
+            .saturating_add(4096)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        original_len.saturating_add(64 * 1024).saturating_add(4096)
+    }
 }
 
 #[cfg(test)]

@@ -584,6 +584,79 @@ impl Chm {
         self.extract_entry(file, &mut cache)
     }
 
+    /// Visit every regular file in directory order, handing the callback
+    /// `(index, metadata, bytes)`. Compressed-section files share one
+    /// decoded-section cache and the callback receives a borrowed slice,
+    /// so no per-file copy is made; the slice is valid only for the
+    /// callback's lifetime. Returning an error aborts the walk.
+    ///
+    /// # Errors
+    ///
+    /// Propagates decode errors and any error returned by `visit`.
+    pub fn visit_files<F>(&self, mut visit: F) -> Result<()>
+    where
+        F: FnMut(usize, &ChmFile, &[u8]) -> Result<()>,
+    {
+        let mut cache: Option<Vec<u8>> = None;
+        for (index, file) in self.files.iter().enumerate() {
+            if file.length == 0 {
+                visit(index, file, &[])?;
+                continue;
+            }
+            let bytes: &[u8] = match file.section {
+                0 => {
+                    let start = self
+                        .sec0_offset
+                        .checked_add(usize::try_from(file.offset).map_err(|_| {
+                            Error::InvalidField {
+                                field: "CHM file offset",
+                                value: 0,
+                            }
+                        })?)
+                        .ok_or(Error::InvalidField {
+                            field: "CHM file offset",
+                            value: 0,
+                        })?;
+                    let len = usize::try_from(file.length).map_err(|_| Error::InvalidField {
+                        field: "CHM file length",
+                        value: 0,
+                    })?;
+                    let end = start.checked_add(len).ok_or(Error::InvalidField {
+                        field: "CHM file length",
+                        value: 0,
+                    })?;
+                    self.data.get(start..end).ok_or(Error::UnexpectedEof {
+                        what: "CHM section 0 data",
+                    })?
+                }
+                1 => {
+                    if cache.is_none() {
+                        cache = Some(self.decode_section1()?);
+                    }
+                    let content = cache.as_ref().expect("cache populated");
+                    let start = usize::try_from(file.offset).map_err(|_| Error::InvalidField {
+                        field: "CHM file offset",
+                        value: 0,
+                    })?;
+                    let len = usize::try_from(file.length).map_err(|_| Error::InvalidField {
+                        field: "CHM file length",
+                        value: 0,
+                    })?;
+                    let end = start.checked_add(len).ok_or(Error::InvalidField {
+                        field: "CHM file length",
+                        value: 0,
+                    })?;
+                    content.get(start..end).ok_or(Error::UnexpectedEof {
+                        what: "CHM file range",
+                    })?
+                }
+                other => return Err(invalid("CHM section id", other)),
+            };
+            visit(index, file, bytes)?;
+        }
+        Ok(())
+    }
+
     /// Extract every regular file in directory order.
     ///
     /// # Errors

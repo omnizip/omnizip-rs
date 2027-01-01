@@ -146,6 +146,44 @@ bounded by metadata + a fixed copy buffer + the encoder window; any
 error poisons the writer and `finish` refuses to emit a valid-looking
 partial archive. See [`docs/zip-packages.md`](docs/zip-packages.md).
 
+**Codec capability metadata** — the static `Capabilities` descriptor
+returned by `Codec::capabilities()`: inclusive `min_level`/`max_level`,
+`streaming` (the codec module ships a `StreamingEncoder`/
+`StreamingDecoder` or chunked streaming helper), `has_static_dictionary`
+(Brotli built-in dictionary, LZMA warm-start prefix), `content_type_aware`
+(Brotli content-driven context modeling), and a ballpark throughput.
+Fixed-level codecs report `[0, 0]` and map every profile to level 0.
+Every built-in codec overrides it accurately; see
+[`docs/codec-capabilities.md`](docs/codec-capabilities.md).
+
+**Memory budget** — the `MemoryBudget` trait: `estimated_compress_memory(
+input_len, level)` and `estimated_decompress_memory(original_len)` return
+a pure, deterministic peak working-memory estimate derived from the
+codec's actual tables/buffers (level-scaled where the working set depends
+on level). Every built-in codec implements it; `FilteredCodec` forwards
+the inner codec's estimate plus its filter copy.
+
+**Chunked file container (`OZCK`)** — the deterministic framed format of
+`omnizip::codecs::chunked::{compress_file, decompress_file}`: a 16-byte
+header (magic `OZCK`, version, wire-format id, level, logical chunk size)
+followed by independent frames `[compressed_len u32][plain_len u32]` +
+codec-compressed payload. `ChunkedFileOptions::memory_budget` bounds the
+frame buffers accounted by `MemoryManager`; a logical chunk that does not
+fit is staged in a tracked temp file and emitted as smaller frames under
+`SpillStrategy::Disk`, or rejected before output creation under
+`SpillStrategy::Error`. Input/output move through `ChunkedReader` /
+`ChunkedFileWriter`; each frame's payload equals the codec's one-shot
+output for that chunk.
+
+**Path streaming archive** — `format_support::streaming::StreamingArchive`:
+the bounded-memory CAB/CHM reader. `open`/`from_bytes` retain container
+bytes + `StreamEntry` metadata only; `extract_to` decodes one CAB folder
+or the CHM compressed section at a time (`Chm::visit_files` yields
+borrowed slices) and writes members in fixed-size chunks; `extract_file_to`
+extracts one entry. The legacy `StreamParser` remains the in-memory API
+(buffers every file in `StreamFile`); its `extract_streaming` writes each
+buffered file in chunks without a second whole-file copy.
+
 **Bounded package read** — the ZIP reader contract with a
 `SecurityPolicy` (`ZipReader::from_bytes_with_policy`,
 `ZipStreamReader::new_with_policy`, `set_policy`): parse-time entry

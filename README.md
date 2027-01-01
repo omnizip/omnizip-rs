@@ -69,6 +69,64 @@ let compressed = codec.compress(data, CompressionLevel::new(3))?;
 assert_eq!(codec.decompress(&compressed, data.len() as u32)?, data);
 ```
 
+### Codec capabilities and memory planning
+
+Every built-in codec reports what it supports (`Codec::capabilities()`:
+level range, streaming availability, static-dictionary and content-type
+flags, ballpark throughput) and estimates its peak working memory
+(`MemoryBudget`), so callers can plan bounded-memory operations without
+try/except or docs lookup:
+
+```rust
+use omnizip::codecs::{Codec, CompressionLevel, MemoryBudget};
+use omnizip::zstd::ZstdCodec;
+
+let caps = ZstdCodec.capabilities();
+assert!(caps.supports_level(3));
+assert!(caps.streaming); // ZstdStreamingDecoder / chunked encoder exist
+let compress_peak = ZstdCodec.estimated_compress_memory(64 * 1024 * 1024, CompressionLevel::new(3));
+let decompress_peak = ZstdCodec.estimated_decompress_memory(64 * 1024 * 1024);
+```
+
+The full per-codec capability matrix and memory-budget models (derived
+from each codec's actual tables and buffers) are in
+[`docs/codec-capabilities.md`](docs/codec-capabilities.md); the coverage
+test `omnizip/tests/codec_capabilities.rs` asserts every built-in codec
+reports accurate non-default metadata and memory estimates.
+
+### Chunked file compression with memory budget and disk spill
+
+`omnizip::codecs::chunked::{compress_file, decompress_file}` are
+file-to-file helpers around any `Codec` with an explicit memory budget.
+Frames are individually codec-compressed chunks in a deterministic `OZCK`
+v1 container; frame buffers are accounted through `MemoryManager` and
+input/output move through `ChunkedReader` / `ChunkedFileWriter`. A logical
+chunk that does not fit the budget is staged on disk and emitted as
+smaller frames (`SpillStrategy::Disk`), or rejected before creating the
+output (`SpillStrategy::Error`):
+
+```rust
+use omnizip::codecs::chunked::{compress_file, decompress_file, ChunkedFileOptions};
+use omnizip::codecs::CompressionLevel;
+use omnizip::zstd::ZstdCodec;
+use std::path::Path;
+
+let options = ChunkedFileOptions::new(CompressionLevel::new(3))
+    .with_chunk_size(4 * 1024 * 1024)
+    .with_memory_budget(256 * 1024)
+    .with_temp_dir("/tmp");
+let stats = compress_file(&ZstdCodec, Path::new("in.bin"), Path::new("out.ozck"), &options)?;
+assert!(stats.peak_memory_bytes <= 256 * 1024);
+decompress_file(&ZstdCodec, Path::new("out.ozck"), Path::new("restored.bin"), &options)?;
+```
+
+Each chunk's payload is byte-identical to the codec's one-shot output for
+that chunk, output is deterministic for fixed options, and decompression
+requires a budget that can hold one frame (a file written with a larger
+budget is rejected with a memory error rather than exceeding the
+caller's). Tests in `omnizip/tests/chunked_file.rs` cover round-trip
+parity, spill cleanup and bounded peak accounting.
+
 ### ZIP packages: deterministic IDML / EPUB writing and bounded reading
 
 `omnizip::zip::ZipWriter::package()` is a first-class deterministic
@@ -140,6 +198,34 @@ checks) and violations return `Error::Archive(ArchiveError::Security)`.
 contract and boundaries (non-STORE/DEFLATE ZIP methods use the buffered
 decoder; no recursive nesting) are in
 [`docs/EXTRACTION-SECURITY.md`](docs/EXTRACTION-SECURITY.md).
+
+### Bounded CAB/CHM streaming (and the legacy `StreamParser`)
+
+`omnizip::format_support::streaming::StreamingArchive` is the path-backed,
+bounded-memory reader for CAB and CHM files. `StreamingArchive::open(path)`
+keeps the container bytes and entry metadata only; `extract_to(dir)` decodes
+one CAB folder / the CHM compressed section at a time and writes each
+member in fixed-size chunks, and `extract_file_to(index, path)` extracts a
+single entry:
+
+```rust
+use omnizip::format_support::streaming::StreamingArchive;
+
+let archive = StreamingArchive::open("help.chm")?;
+for entry in archive.entries() {
+    println!("{} ({} bytes)", entry.name, entry.size);
+}
+let stats = archive.extract_to(std::path::Path::new("out/"));
+```
+
+The older `StreamParser` / `StreamFile` APIs are retained as the
+**legacy in-memory** layer: `StreamParser::new` buffers the archive and
+every file payload, `stream_file_data` iterates those resident slices, and
+`extract_streaming` now writes each file chunk by chunk directly from its
+buffered slice without allocating a second whole-file copy. For bounded
+memory over large CAB/CHM archives use `StreamingArchive`; see
+`omnizip/tests/streaming_archive.rs`.
+
 ### Streaming TAR / ZIP writers (bounded memory)
 
 `TarWriter` / `ZipWriter` build archives in memory (`finish_bytes`). For

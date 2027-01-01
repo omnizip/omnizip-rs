@@ -171,6 +171,33 @@ impl<C: Codec, F: Filter> Codec for FilteredCodec<C, F> {
         }
         Ok(original)
     }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        // The filter is transparent to callers; the inner codec's metadata
+        // is the composed codec's metadata.
+        self.codec.capabilities()
+    }
+}
+
+impl<C: crate::codecs::MemoryBudget, F: Filter> crate::codecs::MemoryBudget
+    for FilteredCodec<C, F>
+{
+    fn estimated_compress_memory(&self, input_len: usize, level: CompressionLevel) -> usize {
+        // One filtered copy of the input plus the inner codec's working set.
+        input_len.saturating_add(crate::codecs::MemoryBudget::estimated_compress_memory(
+            &self.codec,
+            input_len,
+            level,
+        ))
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        // One decoded copy before the inverse filter plus the inner budget.
+        original_len.saturating_add(crate::codecs::MemoryBudget::estimated_decompress_memory(
+            &self.codec,
+            original_len,
+        ))
+    }
 }
 
 #[cfg(test)]

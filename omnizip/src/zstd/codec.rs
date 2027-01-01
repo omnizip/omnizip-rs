@@ -90,37 +90,45 @@ impl Codec for ZstdCodec {
         crate::codecs::Capabilities {
             min_level: 1,
             max_level: 22,
-            streaming: false, // TODO 251: streaming impl pending
+            // ZstdStreamingDecoder / ZstdBlockStreamingDecoder (decode) and
+            // codec::streaming_encoder (ChunkedStreamEncoder over ZstdCodec).
+            streaming: true,
             parallel_batch: true,
             has_static_dictionary: false, // dictionaries are user-supplied
-            content_type_aware: true,
+            content_type_aware: false,
             approx_throughput_mbps: 100,
         }
     }
 }
 
-/// ZSTD memory budget: input + output + window + hash tables.
-/// Window scales with `window_log` (10..23 depending on level).
+/// ZSTD memory budget: the level's actual `ZSTD_defaultCParameters` tables
+/// (`1 << hash_log` u32 hash entries, `1 << chain_log` u32 chain entries,
+/// one tag byte per hash slot) plus the input/output buffers and the
+/// 512 KiB chain scratch allocated for chain-walking levels.
 impl crate::codecs::MemoryBudget for ZstdCodec {
     fn estimated_compress_memory(
         &self,
         input_len: usize,
         level: crate::codecs::CompressionLevel,
     ) -> usize {
-        let lv = level.as_u8().min(22);
-        // window_log scales 10..23; hash_log similarly.
-        let window_log: u32 = if lv <= 5 {
-            10
-        } else if lv <= 12 {
-            18
-        } else if lv <= 19 {
-            21
-        } else {
-            23
-        };
-        let window = 1usize << window_log;
-        let hash_table = (1usize << window_log) * 4;
-        input_len + input_len / 2 + window + hash_table
+        let lv = level.as_u8().clamp(1, 22);
+        let p = crate::zstd::encoder::cparams::get_params_for(lv, input_len);
+        let hash_table = (1usize << p.hash_log).saturating_mul(4);
+        let chain_table = (1usize << p.chain_log).saturating_mul(4);
+        let tag_table = 1usize << p.hash_log;
+        let chain_scratch = 4 * (crate::zstd::constants::BLOCK_MAX_SIZE + 1);
+        input_len
+            .saturating_add(input_len / 2)
+            .saturating_add(hash_table)
+            .saturating_add(chain_table)
+            .saturating_add(tag_table)
+            .saturating_add(chain_scratch)
+            .saturating_add(4096)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        // Decoder output window plus the frame's (≤ 128 KiB) match window.
+        original_len.saturating_add(256 * 1024).saturating_add(4096)
     }
 }
 
@@ -271,6 +279,18 @@ impl Codec for LenientZstdCodec {
             codec: CodecId::ZSTD,
             reason: e.to_string(),
         })
+    }
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        ZstdCodec.capabilities()
+    }
+}
+
+impl crate::codecs::MemoryBudget for LenientZstdCodec {
+    fn estimated_compress_memory(&self, input_len: usize, level: CompressionLevel) -> usize {
+        crate::codecs::MemoryBudget::estimated_compress_memory(&ZstdCodec, input_len, level)
+    }
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        crate::codecs::MemoryBudget::estimated_decompress_memory(&ZstdCodec, original_len)
     }
 }
 

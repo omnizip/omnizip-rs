@@ -151,6 +151,43 @@ impl Codec for ZpaqCodec {
         }
         Ok(out)
     }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        crate::codecs::Capabilities {
+            min_level: LEVEL_MIN,
+            max_level: LEVEL_MAX,
+            streaming: false,
+            parallel_batch: true,
+            has_static_dictionary: false,
+            content_type_aware: false,
+            approx_throughput_mbps: 1,
+        }
+    }
+}
+
+/// ZPAQ memory budget: the context-model tables plus the input and output
+/// buffers. `Fast` keeps only the dense order-0/1 counters (≈ 8 KiB);
+/// `Default` adds the order-2 `HashMap` and `Best` the order-3 + word
+/// maps, whose entries grow with distinct contexts (~32/64 B per input
+/// byte respectively before the mixer).
+impl crate::codecs::MemoryBudget for ZpaqCodec {
+    fn estimated_compress_memory(&self, input_len: usize, level: CompressionLevel) -> usize {
+        let per_input = match level.as_u8() {
+            0..=2 => 4,
+            3..=5 => 32,
+            _ => 64,
+        };
+        input_len
+            .saturating_add(input_len / 2)
+            .saturating_add(input_len.saturating_mul(per_input))
+            .saturating_add(256 * 1024)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        original_len
+            .saturating_add(original_len.saturating_mul(32))
+            .saturating_add(256 * 1024)
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -290,7 +290,17 @@ impl crate::codecs::MemoryBudget for BrotliCodec {
         // Dictionary hash table (one-time init, ~3 MB shared via OnceLock).
         // We count it once per call conservatively.
         let dict_hash = 3 * 1024 * 1024;
-        input_len + input_len / 2 + hash_table + prev_array + dict_hash
+        input_len
+            .saturating_add(input_len / 2)
+            .saturating_add(hash_table)
+            .saturating_add(prev_array)
+            .saturating_add(dict_hash)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        // Decode writes into one output buffer; Huffman tables and the
+        // distance ring are KB-scale.
+        original_len.saturating_add(64 * 1024).saturating_add(4096)
     }
 }
 

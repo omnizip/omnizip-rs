@@ -80,7 +80,14 @@ impl Codec for Lz4FastCodec {
 impl crate::codecs::MemoryBudget for Lz4FastCodec {
     fn estimated_compress_memory(&self, input_len: usize, _level: CompressionLevel) -> usize {
         let hash_table = 16 * 1024; // 4 KB hash buckets
-        input_len + input_len / 2 + hash_table
+        input_len
+            .saturating_add(input_len / 2)
+            .saturating_add(hash_table)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        // Block decoder reserves the declared (input-capped) output.
+        original_len.saturating_add(4096)
     }
 }
 
@@ -116,24 +123,33 @@ impl Codec for Lz4HcCodec {
         crate::codecs::Capabilities {
             min_level: 1,
             max_level: 12,
-            streaming: false, // HC mode is one-shot
+            // Lz4StreamingEncoder emits 64 KiB frames through hc::compress
+            // at level >= 4 and Lz4StreamingDecoder decodes them.
+            streaming: true,
             parallel_batch: true,
             has_static_dictionary: false,
             content_type_aware: false,
-            approx_throughput_mbps: 200,
+            approx_throughput_mbps: 75,
         }
     }
 }
 
-/// LZ4 HC: larger hash table + chain for deeper search.
+/// LZ4 HC: 128 KiB hash table + a `u32` chain entry per input byte
+/// (`HcEncoder::new` allocates `chain: vec![SENTINEL; input_len]`), plus
+/// the output buffer.
 impl crate::codecs::MemoryBudget for Lz4HcCodec {
-    fn estimated_compress_memory(&self, input_len: usize, level: CompressionLevel) -> usize {
-        let table_size = if level.as_u8() >= 9 {
-            64 * 1024 // larger hash + chain for high levels
-        } else {
-            16 * 1024
-        };
-        input_len + input_len / 2 + table_size
+    fn estimated_compress_memory(&self, input_len: usize, _level: CompressionLevel) -> usize {
+        let hash_table = 128 * 1024; // 32 768 u32 entries
+        let chain = input_len.saturating_mul(4);
+        input_len
+            .saturating_add(input_len / 2)
+            .saturating_add(chain)
+            .saturating_add(hash_table)
+            .saturating_add(4096)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        original_len.saturating_add(4096)
     }
 }
 

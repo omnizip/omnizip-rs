@@ -17,14 +17,14 @@ pub trait MemoryBudget {
     /// bytes at `level`.
     fn estimated_compress_memory(&self, input_len: usize, _level: CompressionLevel) -> usize {
         // Default: input + output buffers + small overhead.
-        input_len + input_len / 2 + 4096
+        input_len.saturating_add(input_len / 2).saturating_add(4096)
     }
 
     /// Estimated peak memory in bytes for decompressing data that was
     /// originally `original_len` bytes.
     fn estimated_decompress_memory(&self, original_len: usize) -> usize {
         // Default: output buffer + small overhead.
-        original_len + 4096
+        original_len.saturating_add(4096)
     }
 }
 

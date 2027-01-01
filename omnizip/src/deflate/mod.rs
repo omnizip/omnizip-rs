@@ -63,6 +63,30 @@ impl Codec for DeflateCodec {
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
         crate::libdeflate::LibdeflateCodec::new().decompress(compressed, expected_len)
     }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        crate::codecs::Capabilities {
+            min_level: 0,
+            max_level: 9,
+            // DeflateStreamingDecoder / deflate::streaming_encoder decode
+            // and emit concatenated zlib members incrementally.
+            streaming: true,
+            parallel_batch: true,
+            has_static_dictionary: false,
+            content_type_aware: false,
+            approx_throughput_mbps: 120,
+        }
+    }
+}
+
+impl crate::codecs::MemoryBudget for DeflateCodec {
+    fn estimated_compress_memory(&self, input_len: usize, level: CompressionLevel) -> usize {
+        crate::libdeflate::estimated_compress_memory(input_len, level.as_u8())
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        crate::libdeflate::estimated_decompress_memory(original_len)
+    }
 }
 
 /// Compress using the zlib format (RFC 1950). Wraps

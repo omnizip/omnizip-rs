@@ -112,6 +112,51 @@ impl Codec for Bzip3Codec {
     }
 }
 
+/// bzip3 level → block size (1 MiB << (level-1), i.e. 1 MiB..=256 MiB).
+fn level_block_size(level: u8) -> usize {
+    let lv = level.clamp(1, 9);
+    1usize << (u32::from(lv) - 1 + 20)
+}
+
+/// LZP hash table: 2^18 `i32` entries (1 MiB).
+const LZP_LUT_BYTES: usize = (1 << 18) * 4;
+/// Context-mixing tables: `c1` (256×256 `u16`) + `c2` (512×17 `u16`).
+const CM_TABLES_BYTES: usize = 256 * 256 * 2 + 512 * 17 * 2;
+/// Encoder working bytes per block byte: SA-IS suffix-array arrays and
+/// recursion (~40 B/byte) plus the RLE/LZP/BWT/CM intermediate buffers.
+const COMPRESS_BYTES_PER_BLOCK_BYTE: usize = 48;
+/// Decoder working bytes per block byte: LF-mapping table (4 B/byte),
+/// inverse BWT output, LZP/RLE expansion scratch and CM payload.
+const DECOMPRESS_BYTES_PER_BLOCK_BYTE: usize = 16;
+/// Largest block a level (1..=9) selects (256 MiB at level 9).
+const MAX_LEVEL_BLOCK_SIZE: usize = 256 * 1024 * 1024;
+
+impl crate::codecs::MemoryBudget for Bzip3Codec {
+    fn estimated_compress_memory(&self, input_len: usize, level: CompressionLevel) -> usize {
+        // Blocks are processed sequentially; the working set is sized by
+        // the block that holds `min(input_len, block_size)` bytes.
+        let block = level_block_size(level.as_u8());
+        let working = input_len.min(block);
+        input_len
+            .saturating_add(input_len / 2)
+            .saturating_add(COMPRESS_BYTES_PER_BLOCK_BYTE.saturating_mul(working))
+            .saturating_add(LZP_LUT_BYTES)
+            .saturating_add(CM_TABLES_BYTES)
+            .saturating_add(4096)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        // The block size is read from the stream header; bound the working
+        // set by the largest block a level can select, or the decoded size.
+        let working = original_len.min(MAX_LEVEL_BLOCK_SIZE);
+        original_len
+            .saturating_add(DECOMPRESS_BYTES_PER_BLOCK_BYTE.saturating_mul(working))
+            .saturating_add(LZP_LUT_BYTES)
+            .saturating_add(CM_TABLES_BYTES)
+            .saturating_add(4096)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Bzip3Codec;
