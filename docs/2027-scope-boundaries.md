@@ -97,10 +97,9 @@ Issue #1030 added the ZIP/TAR compatibility tranche:
   range decoder, end marker), verified against `7zz 26.00` fixtures in
   both directions.
 - `zip` method 99: WinZip AES (0x9901 extra) remains supported; method
-  99 without 0x9901 is detected as the Apple IPA LZFSE convention
-  (APPNOTE E.7, `bvx2`/`bvx1`/`bvx-` magic noted when present) and
-  returns `UnsupportedFeature` naming the LZFSE boundary (codec tracked
-  separately in #1033) rather than attempting AES.
+  99 without 0x9901 is the Apple IPA LZFSE convention (APPNOTE E.7) and
+  is decoded with the LZFSE codec added in the #1033 follow-up (read and
+  write via `ZipMethod::Lzfse`). Method 99 with 0x9901 is always AES.
 - `zip` method 91: the 0x9101 ZEE extra field (8-byte body: `"ZE"`,
   SuiteID, inner method, flags) is parsed and validated; method 91
   returns `UnsupportedFeature` for the external Visware ZEE encrypted
@@ -113,9 +112,9 @@ Issue #1030 added the ZIP/TAR compatibility tranche:
   and the TAR writer rejects sparse entries instead of writing the
   condensed body as an ordinary file.
 
-Still deferred: full GNU sparse reconstruction, LZFSE decoding (#1033),
-ZEE decryption, and LHA compression output beyond stored `-lh0-` (plus
-`-lh1-`–`-lh4-`/`-lzs-` decoding).
+Still deferred: full GNU sparse reconstruction, ZEE decryption, and LHA
+compression output beyond stored `-lh0-` (plus `-lh1-`–`-lh4-`/`-lzs-`
+decoding).
 
 ### UDF, SquashFS, WIM and RAR 7 fixtures (`#991`, `#1032`)
 
@@ -154,7 +153,8 @@ FLAC and Zstd; learned codecs and new large parsers need benchmarks showing a
 deployment-relevant advantage and a maintenance owner. The ratio-frontier
 research is tracked as a follow-up rather than merged without evidence.
 
-### Codec tranche `#1033` (Zstandard items and bzip3 implemented; LZFSE deferred)
+### Codec tranche `#1033` (Zstandard items, bzip3 and LZFSE implemented)
+
 
 The Zstandard items from `#993` were adopted and implemented in pure safe
 Rust (no external tool at runtime, deterministic output); the full design,
@@ -195,14 +195,14 @@ boundaries and evaluation evidence live in
   bounded decoder. Interop is verified against frozen reference 1.5.5
   fixtures and (when available) the reference CLI, including byte-identical
   encoder output. Spec: [`specs/19-bzip3.md`](specs/19-bzip3.md).
-- **LZFSE**: evaluated and explicitly deferred. No module, Cargo feature,
-  `CodecId`, stub or placeholder was added (no fake support). Evidence:
-  LZFSE's reference is ~5,000 lines of C code with no standalone prose
-  format spec (BSD-3-Clause; estimated 3,000–4,300 Rust lines across
-  decoder/encoder/LZVN/FSE/fixtures). It requires a bit-exact
-  implementation, reference fixtures and a normative spec first; see
-  [`codec-tranche-1033.md`](codec-tranche-1033.md) for the original
-  evaluation and required next steps.
+- **LZFSE**: implemented in the #1033 follow-up (`omnizip::lzfse`, feature
+  `lzfse`, `CodecId::LZFSE = 0x0017`, pure safe Rust, no external tool):
+  `bvx-`/`bvx1`/`bvx2`/`bvxn`/`bvx$` decoder, reference-parity encoder
+  (`bvx2` FSE + `bvxn` LZVN + `bvx-` fallback), streaming encoder/decoder,
+  ZIP method 99 IPA read/write, frozen reference fixtures and the
+  optional reference-CLI interop test. Spec:
+  [`docs/specs/20-lzfse.md`](specs/20-lzfse.md); details and evidence in
+  [`codec-tranche-1033.md`](codec-tranche-1033.md).
 
 ### Community and developer experience (`#995`)
 

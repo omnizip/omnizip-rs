@@ -74,6 +74,9 @@ fn detect(data: &[u8]) -> Option<&'static str> {
         return Some("bzip3");
     }
     use omnizip::archive_core::detect::{detect_format, FormatKind};
+    if data.len() >= 4 && matches!(&data[..4], b"bvx-" | b"bvx1" | b"bvx2" | b"bvxn" | b"bvx$") {
+        return Some("lzfse");
+    }
     match detect_format(data) {
         FormatKind::Xz => Some("xz"),
         FormatKind::Zstd => Some("zstd"),

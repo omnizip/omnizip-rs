@@ -74,6 +74,7 @@ fn codec_by_name(name: &str) -> Result<Box<dyn Codec>, String> {
         "bzip3" => Ok(Box::new(omnizip::bzip3::Bzip3Codec)),
         "lz4" => Ok(Box::new(omnizip::lz4::Lz4FastCodec)),
         "lz4hc" => Ok(Box::new(omnizip::lz4::Lz4HcCodec)),
+        "lzfse" => Ok(Box::new(omnizip::lzfse::LzfseCodec)),
         "lzma" | "xz" => Ok(Box::new(omnizip::lzma::LzmaCodec)),
         "deflate" => Ok(Box::new(RawDeflateAdapter)),
         "deflate64" => Ok(Box::new(omnizip::deflate64::Deflate64Codec)),
@@ -91,7 +92,7 @@ fn codec_by_name(name: &str) -> Result<Box<dyn Codec>, String> {
             }
         }
         other => Err(format!(
-            "unknown codec '{other}' (available: zstd, bzip2, bzip3, lz4, lz4hc, lzma, xz, deflate, deflate64, lzma-alone, lzma1, lzma2, lzip, zlib, gzip, ppmd7:*, ppmd8:*)"
+            "unknown codec '{other}' (available: zstd, bzip2, bzip3, lzfse, lz4, lz4hc, lzma, xz, deflate, deflate64, lzma-alone, lzma1, lzma2, lzip, zlib, gzip, ppmd7:*, ppmd8:*)"
         )),
     }
 }
@@ -269,6 +270,7 @@ unsafe fn try_decompress(
                         .map_err(|e| e.to_string())
                 }
             }
+            "lzfse" => omnizip::lzfse::decompress(data).map_err(|e| e.to_string()),
             "lzma" | "xz" => omnizip::lzma::xz_decompress(data).map_err(|e| e.to_string()),
             "deflate" => omnizip::libdeflate::decompress_raw_unknown_len(data)
                 .map_err(|e| e.to_string()),
@@ -312,7 +314,7 @@ unsafe fn try_decompress(
                 }
             }
             other => Err(format!(
-                "unknown codec '{other}' (available: zstd, bzip2, bzip3, lz4, lz4hc, lzma, xz, deflate, deflate64, lzma-alone, lzma1, lzma2, lzip, zlib, gzip, ppmd7:*, ppmd8:*)"
+                "unknown codec '{other}' (available: zstd, bzip2, bzip3, lzfse, lz4, lz4hc, lzma, xz, deflate, deflate64, lzma-alone, lzma1, lzma2, lzip, zlib, gzip, ppmd7:*, ppmd8:*)"
             )),
         }
         })

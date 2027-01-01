@@ -1,10 +1,13 @@
 //! ZIP container — port of `omnizip/formats/zip/` + `omnizip/zip/` on
 //! the [`omnizip::archive_core`] traits: local headers, central
 //! directory, EOCD (+ ZIP64), methods store(0) / deflate(8) /
-//! deflate64(9) / bzip2(12) / lzma(14) / zstd(93; legacy method 20 read) /
-//! xz(95) / ppmd(98), deterministic normalization. Methods 91 (ZEE) and
-//! 99-without-0x9901 (Apple IPA LZFSE) are detected with explicit
-//! `UnsupportedFeature` boundaries; method 99 with 0x9901 is WinZip AES.
+//! deflate64(9) / bzip2(12) / lzma(14) / lzfse(99 IPA) / zstd(93; legacy
+//! method 20 read) / xz(95) / ppmd(98), deterministic normalization.
+//! Method 99 without the WinZip AES 0x9901 extra field is the Apple IPA
+//! LZFSE convention (APPNOTE APPENDIX E.7); with 0x9901 it is WinZip AES
+//! (whose encrypted payload decrypts to the real method, including method
+//! 99 = LZFSE). Method 91 (ZEE) is detected with an explicit
+//! `UnsupportedFeature` boundary.
 #![forbid(unsafe_code)]
 
 pub mod aes;
@@ -36,6 +39,10 @@ pub(crate) const METHOD_XZ: u16 = 95;
 /// PPMd version I, rev 1 (APPNOTE 5.10 method 98): a 2-byte parameter
 /// word followed by a Ppmd8 (PPMdI rev. 1) stream.
 pub(crate) const METHOD_PPMD: u16 = 98;
+/// Apple IPA LZFSE (APPNOTE APPENDIX E.7): method 99 WITHOUT the WinZip
+/// AES 0x9901 extra field. With the 0x9901 extra the same method code is
+/// WinZip AES (`zip::aes::METHOD_AES`, also 99).
+pub(crate) const METHOD_LZFSE: u16 = 99;
 
 pub(crate) const FLAG_ENCRYPTED: u16 = 0x0001;
 pub(crate) const FLAG_LZMA_EOS: u16 = 0x0002;

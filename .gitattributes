@@ -4,3 +4,4 @@ omnizip/tests/fixtures/general_formats/* binary
 omnizip/tests/fixtures/zip_tar_tranche/* binary
 omnizip/tests/fixtures/zstd/* binary
 omnizip/tests/fixtures/bzip3/* binary
+omnizip/tests/fixtures/lzfse/* binary

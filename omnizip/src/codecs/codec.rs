@@ -78,6 +78,9 @@ impl CodecId {
     pub const ZPAQ: CodecId = Self::new(0x0015);
     /// 0x0016: bzip3 (BWT + context-mixing arithmetic coder).
     pub const BZIP3: CodecId = Self::new(0x0016);
+
+    /// 0x0017: LZFSE (Apple LZ77 + FSE; also ZIP method 99 IPA).
+    pub const LZFSE: CodecId = Self::new(0x0017);
 }
 
 impl std::fmt::Display for CodecId {

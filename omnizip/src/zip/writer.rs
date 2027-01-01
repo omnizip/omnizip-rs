@@ -9,10 +9,10 @@ use crate::archive_core::{ArchiveError, ArchiveWriter, EntryKind, NewEntry, Writ
 use crate::codecs::{Codec, CompressionLevel};
 use crate::zip::{
     ATTR_DIRECTORY, CENTRAL_SIG, EOCD_SIG, FLAG_ENCRYPTED, FLAG_LZMA_EOS, FLAG_UTF8, LOCAL_SIG,
-    METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA, METHOD_PPMD, METHOD_STORE,
-    METHOD_XZ, METHOD_ZSTD, UNIX_DIR_MODE, UNIX_EXTRA_FIELD_TAG, UNIX_FILE_MODE, UNIX_SYMLINK_MODE,
-    VERSION_BZIP2, VERSION_DEFAULT, VERSION_DEFLATE64, VERSION_LZMA, VERSION_ZIP64, VERSION_ZSTD,
-    ZIP64_EOCD_SIG, ZIP64_EXTRA_TAG, ZIP64_LOCATOR_SIG,
+    METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZFSE, METHOD_LZMA, METHOD_PPMD,
+    METHOD_STORE, METHOD_XZ, METHOD_ZSTD, UNIX_DIR_MODE, UNIX_EXTRA_FIELD_TAG, UNIX_FILE_MODE,
+    UNIX_SYMLINK_MODE, VERSION_BZIP2, VERSION_DEFAULT, VERSION_DEFLATE64, VERSION_LZMA,
+    VERSION_ZIP64, VERSION_ZSTD, ZIP64_EOCD_SIG, ZIP64_EXTRA_TAG, ZIP64_LOCATOR_SIG,
 };
 use std::collections::BTreeMap;
 
@@ -27,6 +27,8 @@ pub enum ZipMethod {
     Zstd,
     Xz,
     Ppmd,
+    /// Apple IPA LZFSE (method 99 without the AES 0x9901 extra field).
+    Lzfse,
 }
 
 impl ZipMethod {
@@ -40,6 +42,7 @@ impl ZipMethod {
             Self::Zstd => METHOD_ZSTD,
             Self::Xz => METHOD_XZ,
             Self::Ppmd => METHOD_PPMD,
+            Self::Lzfse => METHOD_LZFSE,
         }
     }
 
@@ -51,6 +54,7 @@ impl ZipMethod {
             Self::Lzma | Self::Ppmd => VERSION_LZMA,
             Self::Zstd => VERSION_ZSTD,
             Self::Xz => VERSION_LZMA,
+            Self::Lzfse => VERSION_DEFAULT,
         }
     }
 }
@@ -215,6 +219,7 @@ impl ZipWriter {
         };
         let mut stored_crc = content_crc;
         let mut stored_method = method;
+        let mut encrypted = false;
         let mut version_needed_override: Option<u16> = None;
         let mut payload = if is_dir || is_hardlink {
             Vec::new()
@@ -238,6 +243,7 @@ impl ZipWriter {
                     stored_crc = 0; // AE-2: HMAC replaces the CRC
                 }
                 stored_method = crate::zip::aes::METHOD_AES;
+                encrypted = true;
                 version_needed_override = Some(crate::zip::aes::VERSION_AES);
                 payload = wire;
             }
@@ -248,7 +254,7 @@ impl ZipWriter {
         if entry_method == ZipMethod::Lzma && !is_dir && !is_hardlink {
             flags |= FLAG_LZMA_EOS;
         }
-        if stored_method == crate::zip::aes::METHOD_AES {
+        if encrypted {
             flags |= FLAG_ENCRYPTED;
         }
         let version = if is_dir || is_hardlink {
@@ -290,7 +296,7 @@ impl ZipWriter {
             extra.extend_from_slice(&usize_.to_le_bytes());
             extra.extend_from_slice(&csize.to_le_bytes());
         }
-        if stored_method == crate::zip::aes::METHOD_AES {
+        if encrypted {
             extra.extend_from_slice(&crate::zip::aes::extra_bytes(
                 self.aes_version,
                 self.aes_strength,
@@ -332,7 +338,7 @@ impl ZipWriter {
         self.entries.push(WrittenEntry {
             name: entry.name.clone(),
             method: stored_method,
-            aes: stored_method == crate::zip::aes::METHOD_AES,
+            aes: encrypted,
             real_method: entry_method.code(),
             flags,
             version_needed: if zip64 {
@@ -391,6 +397,8 @@ fn compress_with(method: ZipMethod, data: &[u8]) -> Result<Vec<u8>, ArchiveError
         ZipMethod::Xz => crate::lzma::xz_compress(data)
             .map_err(|e| ArchiveError::InvalidArchive(format!("xz: {e}"))),
         ZipMethod::Ppmd => compress_ppmd(data),
+        ZipMethod::Lzfse => crate::lzfse::compress(data)
+            .map_err(|e| ArchiveError::InvalidArchive(format!("lzfse: {e}"))),
     }
 }
 

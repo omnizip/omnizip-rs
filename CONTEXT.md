@@ -38,6 +38,7 @@ Single-member file wrappers (`gzip`, `bzip2_file`, `lzip`,
 | LZMA | `omnizip::lzma` | LZMA1 / LZMA2 in `.xz`, `.lzma`, `.lz` |
 | Zstandard | `omnizip::zstd` | Zstandard frame (block + FSE/Huffman); seekable stream (independent frames + seek-table skippable frame); patch-from (raw content dictionary prefix); RFC 9842 `dcz` framing (40-byte SHA-256 header + raw-dict frame) |
 | LZ4 | `omnizip::lz4` | LZ4 block format + frame format (`lz4 -d` compatible) |
+| LZFSE | `omnizip::lzfse` | Apple LZFSE block stream (`bvx-`/`bvx1`/`bvx2`/`bvxn`/`bvx$`): LZ77 + FSE literals/LMD and the LZVN sub-codec; ZIP method 99 IPA (no 0x9901 extra) |
 | Snappy | `omnizip::snappy` | Snappy raw + framed |
 | PPMd | `omnizip::ppmd` | PPMd variant H/I |
 | Filters | `omnizip::filters` | BCJ x86, delta (pre/post transforms, not codecs) |

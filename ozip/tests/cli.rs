@@ -230,7 +230,7 @@ fn single_file_formats_view_as_one_entry_archives() {
     let src = dir.join("notes.txt");
     std::fs::write(&src, b"hello single-file world\n").unwrap();
 
-    let payload: &[&str] = &["gz", "bz2", "xz", "zst", "lz", "lzma"];
+    let payload: &[&str] = &["gz", "bz2", "xz", "zst", "lz", "lzma", "lzfse"];
     for ext in payload {
         let arc = dir.join(format!("notes.txt.{ext}"));
 
