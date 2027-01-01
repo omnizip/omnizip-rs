@@ -1,4 +1,4 @@
-# SOTA 2027 memory and capability audit
+# 2027 memory and capability audit
 
 This audit answers one question: where does Omnizip stand against the
 competition on **memory behavior** and **format/codec capability**, and what
@@ -132,7 +132,7 @@ section-level optimization target.
 | P2 | Benchmark proof gaps: macOS jobs queue; Windows RSS null; no automated memory regression gate; website data still 0.21.163 pre-streaming | Claims must be complete and reproducible | Add cross-platform RSS, allocator-counting tests and regression thresholds; publish fresh 0.21.168 data |
 | P2 | Cross-runtime archive determinism is only partially exercised (codec vectors cover 16 rows; Ruby LZ4 skipped; package determinism has Rust tests) | Determinism must cover archive bytes and all four runtimes | Add archive/package vectors across Rust, Python, Ruby and TypeScript; expose Ruby LZ4 and remaining codec gaps |
 
-## SOTA 2027 targets: what "blow the competition out of water" means
+## 2027 targets: what "blow the competition out of water" means
 
 1. **Memory class per operation, documented and enforced.** Every public API
    states its peak-memory class: streaming O(1) in input/archive size, bounded

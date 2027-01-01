@@ -7,7 +7,7 @@ with the master tracker `omnizip-rs#1002`.
 ## Deep audit (2027)
 
 The memory and capability audit is in
-[`SOTA-2027-memory-capability-audit.md`](SOTA-2027-memory-capability-audit.md).
+[`2027-memory-capability-audit.md`](2027-memory-capability-audit.md).
 
 ## Implemented in the 2027 sweep
 
