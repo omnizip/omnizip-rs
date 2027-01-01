@@ -31,7 +31,7 @@ This document maps recent compression research onto actionable enhancements for 
 
 ---
 
-## 2. cmix / PAQ lineage — Hutter Prize SOTA
+## 2. cmix / PAQ lineage — Hutter Prize results
 
 **Project:** cmix (Byron Knoll) and PAQ8 family
 **URLs:** https://www.byronknoll.com/cmix.html, http://prize.hutter1.net/
@@ -241,7 +241,7 @@ compression ratio, encode time, decode time. Public training set +
 hidden test set.
 
 **Fit for omnizip-rs: ✅ Critical**
-- This is a current SOTA benchmark suite
+- This is a current leading benchmark suite
 - We should download the corpus and add to our `omnizip-bench` (TODO 86)
 - Compare omnizip-rs ratios against the leaderboard
 - Identify whether our codecs are competitive or lagging
