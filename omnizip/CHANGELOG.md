@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Enforce pre-allocation memory bounds in readers ([#1088](https://github.com/omnizip/omnizip-rs/pull/1088)) by @[object]
+- Extend ZIP methods, compressed TAR wrappers and solid caps by @[object]
+- Populate capabilities/MemoryBudget and add chunked file APIs by @[object]
+- Add bounded-memory TAR and ZIP stream writers by @[object]
+- Add bounded-memory streaming extraction API by @[object]
+
+### Other
+
+- Fix TarStreamEntry size Option assertion in memory gate by @[object]
+- Fix streaming writer memory test API types by @[object]
+- Add bounded streaming writer memory gate and CI workflow by @[object]
+- Fix nightly fuzz crashes and list GNU sparse TAR metadata by @[object]
+- Build FSE sequence tables without heap allocations by @[object]
+
 ### Other
 
 - Speed up DEFLATE inflate hot paths by @[object]
