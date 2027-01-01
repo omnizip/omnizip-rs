@@ -48,6 +48,89 @@ remaining budget) and xz decompression (`xz_decompress_with_limit`,
 which rejects over-budget LZMA2 chunks from their declared sizes before
 decoding them).
 
+## Streaming extraction to a directory (`extraction::extract_to_dir`)
+
+`omnizip::extraction` exposes a file-path, bounded-memory streaming
+extractor for TAR, TAR.GZ (`.tgz`), single-file gzip, and ZIP archives:
+
+- `extract_to_dir(archive, output_dir) -> Result<StreamExtractStats>`
+- `extract_to_dir_with_policy(archive, output_dir, &SecurityPolicy)`
+- `extract_to_dir_with_options(archive, output_dir, &StreamExtractOptions)`
+
+`StreamExtractOptions` carries the `SecurityPolicy`, a cooperative
+`Arc<AtomicBool>` cancellation flag (`Error::Cancelled`), and the entry
+copy `buffer_size` (default 64 KiB). `StreamExtractStats` reports the
+detected `StreamFormat` plus entry/file/directory/symlink/hard-link/
+skipped counts and bytes written. `output_dir` is created when missing
+and existing files are overwritten, matching
+`ArchiveReader::extract_to`.
+
+### Memory contract
+
+TAR, TAR.GZ and ZIP STORE/DEFLATE entries stream without materializing
+the archive or whole entries:
+
+- Entry bodies are copied with a single fixed `buffer_size` buffer
+  (default 64 KiB) to the destination file.
+- TAR reads through `TarStreamReader` (8 KiB input buffer, 512-byte
+  header), with GNU long-name/long-link, pax extended, and GNU sparse
+  extension metadata bodies capped at `MAX_TAR_METADATA_BYTES` (1 MiB)
+  before they are read. TAR.GZ wraps the file in `gzip_reader`;
+  compressed reads are capped at 1 KiB per decoder call so one deflate
+  block's expansion cannot grow without bound.
+- ZIP parses the central directory through `ZipStreamReader` (metadata
+  in memory, bounded by the archive and `max_entry_count`) and copies
+  each entry through `ZipEntryStream` (fixed 16 KiB deflate input
+  chunk whose worst-case expansion is bounded by DEFLATE's ratio and
+  independent of entry size). STORE and DEFLATE entries stream
+  incrementally.
+- ZIP entries using other methods, or encrypted entries, fall back to
+  `ZipEntryStream`'s buffered decode: bounded by the policy's
+  `max_entry_size` but held wholly in memory. Set `max_entry_size` to
+  your memory budget when those entries are expected.
+- Gzip payloads are treated as TAR when the decompressed prefix carries
+  a TAR signature or the file name ends `.tar.gz`/`.tgz`; otherwise the
+  decoded member is written to a single file named after the archive
+  without its last extension. Extraction is single-level: nested
+  archives stay as leaf files.
+
+### Enforcement parity with `extract_to`
+
+- Entry count is charged against `ExtractionBudget` per entry (TAR) or
+  validated at parse time (ZIP) against `max_entry_count`.
+- Entry names are sanitized: traversal (`..`), absolute paths, drive
+  letters and UNC names are rejected according to `SecurityPolicy`.
+- Duplicate and case-folded colliding paths are rejected through
+  `PathCollisionTracker` before a second path is written.
+- Declared per-entry sizes are checked before creating a file, and
+  actual streamed bytes are charged chunk-by-chunk against the shared
+  `ExtractionBudget` (remaining per-entry cap, cumulative total, and
+  `max_ratio` with its grace floor). A ZIP header that lies about its
+  declared size is still stopped by the bounded decoder/output limit.
+  For TAR, TAR.GZ and gzip the ratio denominator is the archive file
+  size on disk; ZIP reuses `ZipStreamReader`'s declared compressed-total
+  accounting.
+- Symlinks are validated with `validate_symlink_target`; writes through
+  a previously extracted symlink ancestor are rejected
+  (`ensure_no_symlink_ancestor`), and symlink creation requires unix.
+  Info-ZIP symlink targets stored in the entry body are read with a
+  64 KiB cap (`MAX_SYMLINK_TARGET_BYTES`).
+- Hard links are deferred until after the entry pass (targets may appear
+  later in the archive), matching `extract_to`.
+- Root-denoting entries (`./`, `.`) are skipped and counted in
+  `stats.skipped`.
+- A mid-entry failure (budget breach, cancellation, I/O error) removes
+  the partially written destination file.
+
+Violations are reported as `Error::Archive(ArchiveError::Security(_))`;
+ZIP stream-limit violations that `ZipEntryStream` surfaces as I/O
+errors are mapped back to `ArchiveError::Security` (policy) or
+`ArchiveError::InvalidArchive` (checksum/truncation/decoder errors).
+
+The dirfd TOCTOU note below applies to the streaming writer as well;
+all lexical, collision, symlink-target/ancestor and budget guards are
+the same safe-Rust boundary.
+
 ## dirfd-relative no-follow writes: accepted-risk decision
 
 `extract_to` rejects symlink ancestors with a pre-write

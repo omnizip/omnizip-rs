@@ -41,6 +41,7 @@ mod writer;
 pub mod zee;
 pub mod zipcrypto;
 
+pub(crate) use reader::EntryStreamError;
 pub use reader::{ZipEntryStream, ZipReader, ZipStreamReader};
 pub use writer::{parallel_create, ZipMethod, ZipWriter};
 

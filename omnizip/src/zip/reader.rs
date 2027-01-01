@@ -13,6 +13,7 @@ use crate::zip::{
     METHOD_PPMD, METHOD_STORE, METHOD_XZ, METHOD_ZSTD, METHOD_ZSTD_LEGACY, UNIX_EXTRA_FIELD_TAG,
     ZIP64_EOCD_SIG, ZIP64_EXTRA_TAG, ZIP64_LOCATOR_SIG,
 };
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -1575,10 +1576,34 @@ impl<R: Read> ZipEntryStream<'_, R> {
     }
 }
 
+/// Typed payload carried by the `io::Error`s of
+/// [`ZipEntryStream`]'s [`Read`] implementation so callers can map
+/// policy and integrity failures back to typed [`ArchiveError`]s
+/// instead of losing them as plain I/O errors.
+#[derive(Debug)]
+pub(crate) enum EntryStreamError {
+    /// A bounded-read policy violation (per-entry / total / ratio cap).
+    Security(String),
+    /// Corrupt entry data (checksum mismatch, truncation, bad decoder
+    /// stream, decoder state missing).
+    Integrity(String),
+}
+
+impl fmt::Display for EntryStreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Security(msg) | Self::Integrity(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for EntryStreamError {}
+
 /// Account `bytes` of uncompressed output produced by a streaming read:
 /// enforce the per-entry / remaining-budget limit and charge the shared
 /// cumulative budget. Errors surface as `io::ErrorKind::InvalidData`
-/// with the policy message so `Read` callers see a clear limit error.
+/// wrapping [`EntryStreamError::Security`] with the policy message so
+/// `Read` callers see a clear limit error.
 fn account_stream_output(
     limit: Option<u64>,
     produced: &mut u64,
@@ -1592,7 +1617,9 @@ fn account_stream_output(
         if next > cap {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("entry '{name}' decompresses past the {cap}-byte read limit"),
+                EntryStreamError::Security(format!(
+                    "entry '{name}' decompresses past the {cap}-byte read limit"
+                )),
             ));
         }
     }
@@ -1600,9 +1627,18 @@ fn account_stream_output(
     if let (Some(budget), Some(policy)) = (budget, policy) {
         budget
             .charge_bytes(policy, name, bytes as u64)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    EntryStreamError::Security(e.to_string()),
+                )
+            })?;
     }
     Ok(())
+}
+
+fn entry_integrity_error(kind: io::ErrorKind, message: String) -> io::Error {
+    io::Error::new(kind, EntryStreamError::Integrity(message))
 }
 
 fn verify_entry_crc(expected: u32, raw: u32, name: &str) -> io::Result<()> {
@@ -1611,7 +1647,7 @@ fn verify_entry_crc(expected: u32, raw: u32, name: &str) -> io::Result<()> {
     }
     let computed = !raw;
     if computed != expected {
-        return Err(io::Error::new(
+        return Err(entry_integrity_error(
             io::ErrorKind::InvalidData,
             format!("entry '{name}': stored {expected:08X}, computed {computed:08X}"),
         ));
@@ -1650,7 +1686,7 @@ impl<R: Read> Read for ZipEntryStream<'_, R> {
                         .min(buf.len());
                     let n = source.read(&mut buf[..want])?;
                     if n == 0 {
-                        return Err(io::Error::new(
+                        return Err(entry_integrity_error(
                             io::ErrorKind::UnexpectedEof,
                             format!("truncated ZIP entry '{}'", self.entry.name),
                         ));
@@ -1687,13 +1723,13 @@ impl<R: Read> Read for ZipEntryStream<'_, R> {
                     }
                     if *compressed_remaining == 0 {
                         let dec = decoder.take().ok_or_else(|| {
-                            io::Error::new(
+                            entry_integrity_error(
                                 io::ErrorKind::InvalidData,
-                                "ZIP deflate decoder missing",
+                                "ZIP deflate decoder missing".into(),
                             )
                         })?;
                         dec.finish().map_err(|e| {
-                            io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+                            entry_integrity_error(io::ErrorKind::InvalidData, e.to_string())
                         })?;
                         verify_entry_crc(self.crc_expected, self.crc_raw, &self.entry.name)?;
                         self.done = true;
@@ -1704,18 +1740,21 @@ impl<R: Read> Read for ZipEntryStream<'_, R> {
                         .min(in_buf.len());
                     let n = source.read(&mut in_buf[..want])?;
                     if n == 0 {
-                        return Err(io::Error::new(
+                        return Err(entry_integrity_error(
                             io::ErrorKind::UnexpectedEof,
                             format!("truncated ZIP entry '{}'", self.entry.name),
                         ));
                     }
                     *compressed_remaining -= n as u64;
                     let decoder = decoder.as_mut().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "ZIP deflate decoder missing")
+                        entry_integrity_error(
+                            io::ErrorKind::InvalidData,
+                            "ZIP deflate decoder missing".into(),
+                        )
                     })?;
-                    let plain = decoder
-                        .write(&in_buf[..n])
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                    let plain = decoder.write(&in_buf[..n]).map_err(|e| {
+                        entry_integrity_error(io::ErrorKind::InvalidData, e.to_string())
+                    })?;
                     if !plain.is_empty() {
                         account_stream_output(
                             self.limit,

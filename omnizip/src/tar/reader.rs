@@ -202,6 +202,11 @@ pub struct TarStreamReader<R: Read> {
     data_offset: Option<u64>,
     /// Declared body length of the current entry (set by `next_entry`).
     data_len: Option<u64>,
+    /// Optional cap on metadata bodies consumed while advancing entries
+    /// (GNU long-name/long-link, pax extended headers, GNU sparse
+    /// extension chains). `None` keeps the historical unbounded
+    /// behavior.
+    metadata_limit: Option<u64>,
 }
 
 impl<R: Read> TarStreamReader<R> {
@@ -219,7 +224,28 @@ impl<R: Read> TarStreamReader<R> {
             position: 0,
             data_offset: None,
             data_len: None,
+            metadata_limit: None,
         }
+    }
+
+    /// Cap the size of TAR metadata bodies consumed by
+    /// [`next_entry`](Self::next_entry): GNU long-name/long-link
+    /// headers, pax extended headers, and GNU sparse extension-header
+    /// chains. Exceeding the limit returns [`ArchiveError::Security`].
+    /// `None` (the default) preserves unbounded metadata reads.
+    pub fn set_metadata_limit(&mut self, limit: Option<u64>) {
+        self.metadata_limit = limit;
+    }
+
+    fn check_metadata_len(&self, len: u64, what: &str) -> Result<(), ArchiveError> {
+        if let Some(limit) = self.metadata_limit {
+            if len > limit {
+                return Err(ArchiveError::Security(format!(
+                    "TAR {what} is {len} bytes, over the {limit}-byte metadata limit"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Open a TAR file from disk for streaming reads.
@@ -271,6 +297,7 @@ impl<R: Read> TarStreamReader<R> {
             let padding = padding_u64(data_len);
             match raw.typeflag {
                 TYPE_GNU_LONGNAME | TYPE_GNU_LONGLINK => {
+                    self.check_metadata_len(data_len, "GNU long-name/link header")?;
                     let body = self.read_body(data_len)?;
                     self.skip_exact(padding)?;
                     let text = String::from_utf8_lossy(
@@ -284,6 +311,7 @@ impl<R: Read> TarStreamReader<R> {
                     }
                 }
                 TYPE_PAX_EXTENDED => {
+                    self.check_metadata_len(data_len, "pax extended header")?;
                     let body = self.read_body(data_len)?;
                     self.skip_exact(padding)?;
                     let text = String::from_utf8_lossy(&body).into_owned();
@@ -322,6 +350,13 @@ impl<R: Read> TarStreamReader<R> {
                                 ));
                             };
                             ext_bytes.extend_from_slice(&block);
+                            if let Some(limit) = self.metadata_limit {
+                                if ext_bytes.len() as u64 > limit {
+                                    return Err(ArchiveError::Security(format!(
+                                        "TAR GNU sparse extension headers exceed the {limit}-byte metadata limit"
+                                    )));
+                                }
+                            }
                             isextended = block[504];
                             if isextended > 1 {
                                 return Err(ArchiveError::InvalidArchive(format!(
