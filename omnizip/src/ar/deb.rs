@@ -3,8 +3,8 @@
 //! `data.tar.*` members.
 #![forbid(unsafe_code)]
 
-use crate::archive_core::{ArchiveError, ArchiveReader};
 use crate::ar::ArReader;
+use crate::archive_core::{ArchiveError, ArchiveReader};
 
 /// Quick structural sniff for a Debian package: an `ar` archive whose
 /// first member header names `debian-binary`.
@@ -178,8 +178,8 @@ fn find_member(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive_core::WriteOptions;
     use crate::ar::ArWriter;
+    use crate::archive_core::WriteOptions;
 
     fn build_deb(control_name: &str, data_name: &str) -> Vec<u8> {
         let o = WriteOptions::deterministic().with_mtime(1_700_000_000);

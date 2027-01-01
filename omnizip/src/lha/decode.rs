@@ -67,9 +67,7 @@ impl<'a> BitReader<'a> {
     fn read_bits(&mut self, count: u32) -> Result<u32, ArchiveError> {
         let count_usize = count as usize;
         if count_usize > 32 {
-            return Err(ArchiveError::InvalidArchive(
-                "invalid LHA bit count".into(),
-            ));
+            return Err(ArchiveError::InvalidArchive("invalid LHA bit count".into()));
         }
         if self.bit_pos.saturating_add(count_usize) > self.data.len().saturating_mul(8) {
             return Err(ArchiveError::InvalidArchive(
@@ -360,11 +358,7 @@ fn decompress_lzh(
                 } else {
                     pos_symbol
                 };
-                if out
-                    .len()
-                    .checked_add(length)
-                    .is_none_or(|end| end > target)
-                {
+                if out.len().checked_add(length).is_none_or(|end| end > target) {
                     return Err(ArchiveError::InvalidArchive(format!(
                         "LHA {method}: decoded output exceeds declared size"
                     )));

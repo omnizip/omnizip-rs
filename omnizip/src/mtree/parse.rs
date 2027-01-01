@@ -337,7 +337,11 @@ fn logical_lines(data: &[u8]) -> Result<Vec<Vec<u8>>, ArchiveError> {
         if line.ends_with(b"\r") {
             line = &line[..line.len() - 1];
         }
-        start = if end < data.len() { end + 1 } else { data.len() };
+        start = if end < data.len() {
+            end + 1
+        } else {
+            data.len()
+        };
 
         if !continuing {
             let trimmed = trim_leading_ws(line);
@@ -355,20 +359,14 @@ fn logical_lines(data: &[u8]) -> Result<Vec<Vec<u8>>, ArchiveError> {
         }
 
         let cont = line.ends_with(b"\\");
-        let piece = if cont {
-            &line[..line.len() - 1]
-        } else {
-            line
-        };
+        let piece = if cont { &line[..line.len() - 1] } else { line };
         if current.len() + piece.len() > MAX_LINE_LEN {
             return Err(ArchiveError::InvalidArchive(
                 "mtree line exceeds length limit".into(),
             ));
         }
         if !current.is_empty()
-            && !current
-                .last()
-                .is_some_and(|b| *b == b' ' || *b == b'\t')
+            && !current.last().is_some_and(|b| *b == b' ' || *b == b'\t')
             && !piece.first().is_some_and(|b| *b == b' ' || *b == b'\t')
         {
             current.push(b' ');

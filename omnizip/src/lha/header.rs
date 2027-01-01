@@ -128,11 +128,7 @@ fn u32_at(data: &[u8], off: usize) -> Result<u32, ArchiveError> {
 
 fn u64_at(data: &[u8], off: usize) -> Result<u64, ArchiveError> {
     data.get(off..off + 8)
-        .map(|s| {
-            u64::from_le_bytes([
-                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-            ])
-        })
+        .map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
         .ok_or_else(|| ArchiveError::InvalidArchive("truncated LHA header".into()))
 }
 
@@ -330,7 +326,10 @@ fn apply_extended(
                     payload[4], payload[5], payload[6], payload[7],
                 ]));
                 state.uid = Some(u32::from_le_bytes([
-                    payload[8], payload[9], payload[10], payload[11],
+                    payload[8],
+                    payload[9],
+                    payload[10],
+                    payload[11],
                 ]));
             }
         }
@@ -368,9 +367,10 @@ pub(crate) fn parse_next(
     };
     let next = header
         .data_start
-        .checked_add(usize::try_from(header.comp_size).map_err(|_| {
-            ArchiveError::InvalidArchive("LHA compressed size overflow".into())
-        })?)
+        .checked_add(
+            usize::try_from(header.comp_size)
+                .map_err(|_| ArchiveError::InvalidArchive("LHA compressed size overflow".into()))?,
+        )
         .ok_or_else(|| ArchiveError::InvalidArchive("LHA member offset overflow".into()))?;
     if next > data.len() {
         return Err(ArchiveError::InvalidArchive(
@@ -522,7 +522,9 @@ fn parse_level0(data: &[u8], cursor: usize) -> Result<LhaHeader, ArchiveError> {
         .checked_add(2)
         .ok_or_else(|| ArchiveError::InvalidArchive("LHA header size overflow".into()))?;
     if total < 22 {
-        return Err(ArchiveError::InvalidArchive("invalid LHA level-0 header".into()));
+        return Err(ArchiveError::InvalidArchive(
+            "invalid LHA level-0 header".into(),
+        ));
     }
     if cursor + total > data.len() {
         return Err(ArchiveError::InvalidArchive("truncated LHA header".into()));
@@ -554,7 +556,9 @@ fn parse_level0(data: &[u8], cursor: usize) -> Result<LhaHeader, ArchiveError> {
     let mut crc = None;
     if extdsize < 0 {
         if extdsize != -2 {
-            return Err(ArchiveError::InvalidArchive("invalid LHA level-0 header".into()));
+            return Err(ArchiveError::InvalidArchive(
+                "invalid LHA level-0 header".into(),
+            ));
         }
     } else {
         crc = Some(u16_at(data, name_end)?);
@@ -583,16 +587,7 @@ fn parse_level0(data: &[u8], cursor: usize) -> Result<LhaHeader, ArchiveError> {
     }
     let data_start = cursor + total;
     finish_header(
-        state,
-        base_name,
-        method,
-        comp_field,
-        orig_field,
-        dos_mtime,
-        0,
-        data_start,
-        crc,
-        None,
+        state, base_name, method, comp_field, orig_field, dos_mtime, 0, data_start, crc, None,
     )
 }
 
@@ -602,7 +597,9 @@ fn parse_level1(data: &[u8], cursor: usize) -> Result<LhaHeader, ArchiveError> {
     }
     let fixed_len = usize::from(data[cursor]);
     if fixed_len < 25 {
-        return Err(ArchiveError::InvalidArchive("invalid LHA level-1 header".into()));
+        return Err(ArchiveError::InvalidArchive(
+            "invalid LHA level-1 header".into(),
+        ));
     }
     let fixed_end = cursor
         .checked_add(fixed_len)
@@ -680,16 +677,7 @@ fn parse_level1(data: &[u8], cursor: usize) -> Result<LhaHeader, ArchiveError> {
     }
     let comp_size = adjusted - ext_total as u64;
     finish_header(
-        state,
-        base_name,
-        method,
-        comp_size,
-        orig_field,
-        dos_mtime,
-        1,
-        pos,
-        crc,
-        None,
+        state, base_name, method, comp_size, orig_field, dos_mtime, 1, pos, crc, None,
     )
 }
 
@@ -699,7 +687,9 @@ fn parse_level2(data: &[u8], cursor: usize) -> Result<LhaHeader, ArchiveError> {
     }
     let header_size = usize::from(u16_at(data, cursor)?);
     if header_size < 24 {
-        return Err(ArchiveError::InvalidArchive("invalid LHA level-2 header".into()));
+        return Err(ArchiveError::InvalidArchive(
+            "invalid LHA level-2 header".into(),
+        ));
     }
     let header_end = cursor
         .checked_add(header_size)
@@ -758,7 +748,9 @@ fn parse_level3(data: &[u8], cursor: usize) -> Result<LhaHeader, ArchiveError> {
     let header_size = usize::try_from(u32_at(data, cursor + 24)?)
         .map_err(|_| ArchiveError::InvalidArchive("LHA header size overflow".into()))?;
     if header_size < 32 {
-        return Err(ArchiveError::InvalidArchive("invalid LHA level-3 header".into()));
+        return Err(ArchiveError::InvalidArchive(
+            "invalid LHA level-3 header".into(),
+        ));
     }
     let header_end = cursor
         .checked_add(header_size)

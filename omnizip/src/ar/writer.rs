@@ -3,8 +3,8 @@
 //! even offset with a newline. No linker symbol table is emitted.
 #![forbid(unsafe_code)]
 
-use crate::archive_core::{ArchiveError, ArchiveWriter, NewEntry, WriteOptions};
 use crate::ar::{HEADER_SIZE, MAGIC};
+use crate::archive_core::{ArchiveError, ArchiveWriter, NewEntry, WriteOptions};
 
 /// Maximum member name accepted by the writer.
 const MAX_NAME_LEN: usize = 1 << 20;
@@ -93,7 +93,7 @@ impl ArWriter {
                 "ar member name contains a control character".into(),
             ));
         }
-        if data.len() > 9_999_999_999 {
+        if u64::try_from(data.len()).unwrap_or(u64::MAX) > 9_999_999_999 {
             return Err(ArchiveError::InvalidArchive(
                 "ar member exceeds the 10-digit size field".into(),
             ));
@@ -181,14 +181,7 @@ impl ArchiveWriter for ArWriter {
 
         if has_long {
             // The string table member uses deterministic metadata.
-            let header = make_header(
-                b"//",
-                0,
-                0,
-                0,
-                0o100_644,
-                string_table.len() as u64,
-            )?;
+            let header = make_header(b"//", 0, 0, 0, 0o100_644, string_table.len() as u64)?;
             self.out.extend_from_slice(&header);
             self.out.extend_from_slice(&string_table);
             if string_table.len() % 2 == 1 {
@@ -196,8 +189,7 @@ impl ArchiveWriter for ArWriter {
             }
         }
 
-        for (member, (&long, &offset)) in self.members.iter().zip(needs_long.iter().zip(&offsets))
-        {
+        for (member, (&long, &offset)) in self.members.iter().zip(needs_long.iter().zip(&offsets)) {
             let name_field = if long {
                 format!("/{offset}").into_bytes()
             } else {
@@ -298,8 +290,7 @@ mod tests {
         w.add_member("odd.bin", b"123", &o).unwrap();
         w.add_member("a-very-long-member-name.bin", b"long", &o)
             .unwrap();
-        w.add_member("dir/with/slashes.txt", b"slash", &o)
-            .unwrap();
+        w.add_member("dir/with/slashes.txt", b"slash", &o).unwrap();
         let bytes = w.finish_bytes().unwrap();
         assert!(bytes.starts_with(MAGIC));
 

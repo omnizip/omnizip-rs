@@ -18,7 +18,9 @@
 //! and content (no wall clock or RNG).
 #![forbid(unsafe_code)]
 
-use crate::archive_core::{ArchiveEntry, ArchiveError, ArchiveReader, ArchiveWriter, NewEntry, WriteOptions};
+use crate::archive_core::{
+    ArchiveEntry, ArchiveError, ArchiveReader, ArchiveWriter, NewEntry, WriteOptions,
+};
 use std::path::Path;
 
 /// WARC version prefix (`WARC/`).
@@ -247,8 +249,9 @@ impl WarcReader {
                     "WARC record count exceeds limit".into(),
                 ));
             }
-            let crlf = find_crlf(data, pos, MAX_LINE_LEN)
-                .ok_or_else(|| ArchiveError::InvalidArchive("truncated WARC version line".into()))?;
+            let crlf = find_crlf(data, pos, MAX_LINE_LEN).ok_or_else(|| {
+                ArchiveError::InvalidArchive("truncated WARC version line".into())
+            })?;
             let line = &data[pos..crlf];
             let version = parse_version_line(line)?;
             pos = crlf + 2;
@@ -283,8 +286,9 @@ impl WarcReader {
                     };
                     let cont = trim_ows(&header_line[1..]);
                     validate_header_value_bytes(cont)?;
-                    let cont = std::str::from_utf8(cont)
-                        .map_err(|e| ArchiveError::InvalidArchive(format!("WARC header utf-8: {e}")))?;
+                    let cont = std::str::from_utf8(cont).map_err(|e| {
+                        ArchiveError::InvalidArchive(format!("WARC header utf-8: {e}"))
+                    })?;
                     if !cont.is_empty() {
                         if !last_value.is_empty() {
                             last_value.push(' ');
@@ -353,7 +357,9 @@ impl WarcReader {
             pos += 4;
 
             let Some(warc_type) = header_value(&headers, "WARC-Type") else {
-                return Err(ArchiveError::InvalidArchive("WARC record is missing WARC-Type".into()));
+                return Err(ArchiveError::InvalidArchive(
+                    "WARC record is missing WARC-Type".into(),
+                ));
             };
             if warc_type.is_empty() {
                 return Err(ArchiveError::InvalidArchive(
@@ -367,7 +373,9 @@ impl WarcReader {
             };
             validate_record_id(record_id)?;
             let Some(date) = header_value(&headers, "WARC-Date") else {
-                return Err(ArchiveError::InvalidArchive("WARC record is missing WARC-Date".into()));
+                return Err(ArchiveError::InvalidArchive(
+                    "WARC record is missing WARC-Date".into(),
+                ));
             };
             if date.is_empty() {
                 return Err(ArchiveError::InvalidArchive(
@@ -839,7 +847,11 @@ fn deterministic_record_id(index: u64, name: &str, data: &[u8]) -> String {
 fn percent_encode_uri(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for &byte in name.as_bytes() {
-        if (0x21..=0x7e).contains(&byte) && byte != b'%' && byte != b'"' && byte != b'<' && byte != b'>'
+        if (0x21..=0x7e).contains(&byte)
+            && byte != b'%'
+            && byte != b'"'
+            && byte != b'<'
+            && byte != b'>'
         {
             out.push(char::from(byte));
         } else {

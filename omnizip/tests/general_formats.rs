@@ -326,7 +326,8 @@ fn lha_writer_round_trip_determinism_and_malformed_input() {
             .unwrap();
         w.add_file(&NewEntry::file("dir/b.txt", &o), b"world!", &o)
             .unwrap();
-        w.add_directory(&NewEntry::directory("dir", &o), &o).unwrap();
+        w.add_directory(&NewEntry::directory("dir", &o), &o)
+            .unwrap();
         w.add_symlink(&NewEntry::symlink("link", "a.txt", &o), &o)
             .unwrap();
         w.finish_bytes().unwrap()
@@ -451,7 +452,14 @@ fn warc_fixture_round_trip_and_writer() {
     assert_eq!(extracted[0].content, b"<html>");
 
     // Malformed inputs.
-    for len in [0usize, 1, 8, 20, WARC_SAMPLE.len() / 2, WARC_SAMPLE.len() - 1] {
+    for len in [
+        0usize,
+        1,
+        8,
+        20,
+        WARC_SAMPLE.len() / 2,
+        WARC_SAMPLE.len() - 1,
+    ] {
         assert!(
             omnizip::warc::WarcReader::from_bytes(&WARC_SAMPLE[..len]).is_err(),
             "truncation at {len} should fail"
@@ -546,8 +554,7 @@ fn mtree_verify_matches_filesystem() {
     assert!(report.is_ok());
     assert!(report.skipped.iter().any(|s| s.contains("optional")));
 
-    let missing =
-        omnizip::mtree::MtreeSpec::from_bytes(b"#mtree\n./missing type=file\n").unwrap();
+    let missing = omnizip::mtree::MtreeSpec::from_bytes(b"#mtree\n./missing type=file\n").unwrap();
     let report = missing.verify(&dir.path).unwrap();
     assert_eq!(report.mismatches[0].field, "missing");
 }
@@ -626,10 +633,7 @@ fn extraction_walker_wires_ar_lha_and_warc() {
 
     assert_eq!(omnizip::extraction::detect_bytes(AR_BSD), Some("ar"));
     assert_eq!(omnizip::extraction::detect_bytes(LHA_MULTI), Some("lha"));
-    assert_eq!(
-        omnizip::extraction::detect_bytes(WARC_SAMPLE),
-        Some("warc")
-    );
+    assert_eq!(omnizip::extraction::detect_bytes(WARC_SAMPLE), Some("warc"));
     assert_eq!(omnizip::extraction::detect_bytes(MTREE_CANONICAL), None);
 }
 
@@ -658,7 +662,8 @@ fn system_tool_interop_when_available() {
     let mut w = omnizip::lha::LhaWriter::new();
     w.add_file(&NewEntry::file("a.txt", &o), b"hello interop", &o)
         .unwrap();
-    w.add_directory(&NewEntry::directory("dir", &o), &o).unwrap();
+    w.add_directory(&NewEntry::directory("dir", &o), &o)
+        .unwrap();
     w.add_file(&NewEntry::file("dir/b.bin", &o), &[0u8, 1, 2, 3], &o)
         .unwrap();
     let lha_bytes = w.finish_bytes().unwrap();
@@ -717,7 +722,11 @@ fn system_tool_interop_when_available() {
         );
     }
     if tool_available("ar") {
-        if let Ok(output) = std::process::Command::new("ar").arg("t").arg(&ar_path).output() {
+        if let Ok(output) = std::process::Command::new("ar")
+            .arg("t")
+            .arg(&ar_path)
+            .output()
+        {
             if output.status.success() {
                 let listed = String::from_utf8_lossy(&output.stdout);
                 assert!(listed.contains("a.txt"));

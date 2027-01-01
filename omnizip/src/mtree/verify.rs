@@ -182,9 +182,10 @@ fn verify_mode(
         return;
     }
     let Some(expected) = parse_mode(raw) else {
-        report
-            .skipped
-            .push(format!("{}: symbolic or non-octal mode '{raw}' not checked", entry.path));
+        report.skipped.push(format!(
+            "{}: symbolic or non-octal mode '{raw}' not checked",
+            entry.path
+        ));
         return;
     };
     let expected = expected & 0o7777;
@@ -210,11 +211,7 @@ fn verify_mode(
     }
 }
 
-fn verify_ids(
-    entry: &super::MtreeEntry,
-    metadata: &std::fs::Metadata,
-    report: &mut VerifyReport,
-) {
+fn verify_ids(entry: &super::MtreeEntry, metadata: &std::fs::Metadata, report: &mut VerifyReport) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -271,7 +268,9 @@ fn verify_size(
     };
     let actual = match expected_type {
         "file" | "dir" => Some(metadata.len()),
-        "link" => std::fs::read_link(path).ok().map(|target| link_len(&target)),
+        "link" => std::fs::read_link(path)
+            .ok()
+            .map(|target| link_len(&target)),
         _ => None,
     };
     if let Some(actual) = actual {
@@ -322,11 +321,7 @@ fn verify_link(entry: &super::MtreeEntry, path: &Path, report: &mut VerifyReport
     }
 }
 
-fn verify_time(
-    entry: &super::MtreeEntry,
-    metadata: &std::fs::Metadata,
-    report: &mut VerifyReport,
-) {
+fn verify_time(entry: &super::MtreeEntry, metadata: &std::fs::Metadata, report: &mut VerifyReport) {
     let Some(raw) = entry.get("time") else {
         return;
     };
@@ -537,7 +532,7 @@ mod tests {
         assert_eq!(report.checked, 4);
 
         // Corrupt the file and confirm mismatches are reported.
-        std::fs::write(dir.path.join("a.txt"), b"world").unwrap();
+        std::fs::write(dir.path.join("a.txt"), b"world!").unwrap();
         let report = spec.verify(&dir.path).unwrap();
         assert!(!report.is_ok());
         assert!(report.mismatches.iter().any(|m| m.field == "size"));
@@ -575,10 +570,8 @@ mod tests {
             .any(|s| s.contains("optional entry is missing")));
 
         // Wrong mode/time reported.
-        let bad = MtreeSpec::from_bytes(
-            b"#mtree\n./x.txt type=file time=1600000000.0 mode=0644\n",
-        )
-        .unwrap();
+        let bad = MtreeSpec::from_bytes(b"#mtree\n./x.txt type=file time=1600000000.0 mode=0644\n")
+            .unwrap();
         let report = bad.verify(&dir.path).unwrap();
         #[cfg(unix)]
         assert!(report.mismatches.iter().any(|m| m.field == "mode"));
