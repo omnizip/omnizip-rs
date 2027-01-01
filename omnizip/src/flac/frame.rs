@@ -17,6 +17,35 @@ pub struct AudioFrame {
     pub block_size: usize,
 }
 
+/// Error from the frame decoder, distinguishing a malformed/truncated
+/// frame from one rejected by an output ceiling.
+pub(crate) enum FrameDecodeError {
+    /// Malformed or truncated frame data.
+    Malformed(String),
+    /// The frame's declared output would exceed the caller's limit.
+    OutputLimit(String),
+}
+
+impl FrameDecodeError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Malformed(msg) | Self::OutputLimit(msg) => msg,
+        }
+    }
+}
+
+impl From<String> for FrameDecodeError {
+    fn from(msg: String) -> Self {
+        Self::Malformed(msg)
+    }
+}
+
+impl From<&str> for FrameDecodeError {
+    fn from(msg: &str) -> Self {
+        Self::Malformed(msg.to_string())
+    }
+}
+
 /// Decode one FLAC frame starting at `reader`. Returns the decoded
 /// audio and the number of bytes consumed.
 ///
@@ -27,12 +56,33 @@ pub fn decode_frame(
     reader: &mut BitReader,
     info: &StreamInfo,
 ) -> Result<(AudioFrame, usize), String> {
+    decode_frame_impl(reader, info, usize::MAX).map_err(FrameDecodeError::into_message)
+}
+
+/// Like [`decode_frame`] but refuses frames whose declared PCM output
+/// would exceed `max_output` bytes. The check happens after parsing the
+/// frame header and before any subframe sample buffer is allocated, so a
+/// small hostile frame header cannot force a large expansion past the
+/// caller's ceiling.
+pub(crate) fn decode_frame_with_limit(
+    reader: &mut BitReader,
+    info: &StreamInfo,
+    max_output: usize,
+) -> Result<(AudioFrame, usize), FrameDecodeError> {
+    decode_frame_impl(reader, info, max_output)
+}
+
+fn decode_frame_impl(
+    reader: &mut BitReader,
+    info: &StreamInfo,
+    max_output: usize,
+) -> Result<(AudioFrame, usize), FrameDecodeError> {
     let frame_start = reader.byte_position();
 
     // Sync code: 14 bits of 0x3FFE.
     let sync = reader.read_bits(14);
     if sync != 0x3FFE {
-        return Err(format!("invalid frame sync: 0x{sync:04X}"));
+        return Err(format!("invalid frame sync: 0x{sync:04X}").into());
     }
 
     // Reserved bit (must be 0).
@@ -52,7 +102,7 @@ pub fn decode_frame(
         v @ 8..=15 => 256 * (1 << (v - 8)),
         // Codes 6 and 7 take an extra byte (8 or 16 bits) later.
         6 | 7 => 0,
-        _ => return Err(format!("invalid block size code: {block_size_raw}")),
+        _ => return Err(format!("invalid block size code: {block_size_raw}").into()),
     };
 
     // Sample rate (4 bits).
@@ -81,7 +131,7 @@ pub fn decode_frame(
         0..=7 => (channel_assign as u8 + 1, false),
         8..=10 => (2u8, true), // left/side, right/side, mid/side
         11 => return Err("channel assignment 11 is reserved".into()),
-        _ => return Err(format!("invalid channel assignment: {channel_assign}")),
+        _ => return Err(format!("invalid channel assignment: {channel_assign}").into()),
     };
 
     // Sample size (3 bits).
@@ -94,7 +144,7 @@ pub fn decode_frame(
         5 => 20,
         6 => 24,
         7 => 32,
-        _ => return Err(format!("invalid sample size: {sample_size_raw}")),
+        _ => return Err(format!("invalid sample size: {sample_size_raw}").into()),
     };
 
     // Reserved bit.
@@ -109,6 +159,21 @@ pub fn decode_frame(
         block_size = reader.read_bits(8) as usize + 1;
     } else if block_size_raw == 7 {
         block_size = reader.read_bits(16) as usize + 1;
+    }
+
+    // Enforce the caller's output ceiling from the frame header before
+    // allocating per-channel sample buffers or decoding subframes. The
+    // decoded output is written using STREAMINFO's channels and bytes
+    // per sample, so that is the size to bound here.
+    let info_bytes_per_sample = usize::from(info.bps()).div_ceil(8);
+    let frame_output_bytes = block_size
+        .checked_mul(usize::from(info.channel_count()))
+        .and_then(|n| n.checked_mul(info_bytes_per_sample))
+        .ok_or_else(|| "FLAC frame output size overflow".to_string())?;
+    if frame_output_bytes > max_output {
+        return Err(FrameDecodeError::OutputLimit(format!(
+            "FLAC frame output ({frame_output_bytes} bytes) exceeds the remaining {max_output}-byte limit"
+        )));
     }
 
     // Optional sample rate at end of header.

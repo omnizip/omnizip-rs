@@ -62,6 +62,17 @@ pub enum ContainerError {
     TruncatedHeader,
     /// `uncompressed_size` exceeds `usize`.
     SizeOverflow,
+    /// The arithmetic-coded body ended before the declared output could
+    /// be decoded.
+    TruncatedBody,
+    /// The declared `uncompressed_size` is larger than the caller's
+    /// output ceiling.
+    OutputLimitExceeded {
+        /// Size recorded in the container header.
+        declared: u32,
+        /// Caller-supplied ceiling in bytes.
+        limit: usize,
+    },
 }
 
 impl std::fmt::Display for ContainerError {
@@ -72,6 +83,11 @@ impl std::fmt::Display for ContainerError {
             Self::UnknownConfig(c) => write!(f, "unknown config id {c}"),
             Self::TruncatedHeader => write!(f, "truncated header"),
             Self::SizeOverflow => write!(f, "uncompressed_size exceeds usize"),
+            Self::TruncatedBody => write!(f, "truncated arithmetic-coded body"),
+            Self::OutputLimitExceeded { declared, limit } => write!(
+                f,
+                "declared uncompressed size {declared} exceeds the {limit}-byte output limit"
+            ),
         }
     }
 }
@@ -179,20 +195,82 @@ pub fn compress_container_with_portfolio(input: &[u8], portfolio: Portfolio) -> 
     wrap_with_config(&payload, size, portfolio.config_id())
 }
 
+/// Initial output reserve when materializing a container. The header's
+/// declared size is untrusted; a lying header must not trigger a huge
+/// upfront allocation. The buffer grows with the actual decode instead.
+const INITIAL_OUTPUT_CAPACITY: usize = 64 * 1024;
+
+/// Upper bound on bits the arithmetic decoder may read past the end of
+/// the encoded body before the stream is declared truncated.
+///
+/// The paired encoder's `finish()` emits enough bits to seed the 32-bit
+/// code register plus the final disambiguation bit; valid streams read
+/// at most ~31 bits past the body end (measured max: 30). A hostile
+/// header declaring a huge size with a tiny or empty body would
+/// otherwise keep decoding phantom zero bits toward that size.
+const MAX_BODY_OVERREAD_BITS: u64 = 64;
+
 /// Convenience: decompress a complete container.
 ///
 /// Phase 1 (order-2 only), Phase 2 (legacy all-6-models), and the new
 /// Fast/Default/Best portfolio streams are all supported; the
 /// appropriate model is selected based on the header's config id.
 ///
+/// This entry point has no output ceiling: the declared size is honoured
+/// as-is. Callers decoding untrusted data should prefer
+/// [`decompress_container_with_limit`] (or [`crate::zpaq::decompress_with_limit`]).
+/// A body that ends before the declared output can be decoded is
+/// rejected as [`ContainerError::TruncatedBody`].
+///
 /// # Errors
 ///
-/// Returns [`ContainerError`] on malformed input.
+/// Returns [`ContainerError`] on malformed or truncated input.
 pub fn decompress_container(data: &[u8]) -> Result<Vec<u8>, ContainerError> {
+    decompress_container_inner(data, None)
+}
+
+/// Decode a ZPAQ container, refusing to produce more than `max_output`
+/// bytes.
+///
+/// The container header's declared uncompressed size is checked before
+/// any decoding or output allocation; a stream whose header claims more
+/// than `max_output` is rejected immediately with
+/// [`ContainerError::OutputLimitExceeded`]. Output allocation starts
+/// from a small fixed reserve (never the untrusted header size), and a
+/// body that ends before the declared output is decoded is rejected as
+/// [`ContainerError::TruncatedBody`].
+///
+/// # Errors
+///
+/// Returns [`ContainerError`] on malformed or truncated input, or when
+/// the declared output exceeds `max_output`.
+pub fn decompress_container_with_limit(
+    data: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, ContainerError> {
+    decompress_container_inner(data, Some(max_output))
+}
+
+fn decompress_container_inner(
+    data: &[u8],
+    max_output: Option<usize>,
+) -> Result<Vec<u8>, ContainerError> {
     let (size, body, version, config) = parse_header(data)?;
     let size_us = usize::try_from(size).map_err(|_| ContainerError::SizeOverflow)?;
+    if let Some(limit) = max_output {
+        if size_us > limit {
+            return Err(ContainerError::OutputLimitExceeded {
+                declared: size,
+                limit,
+            });
+        }
+    }
 
-    let mut out = Vec::with_capacity(size_us);
+    // The container records the exact number of bytes to decode, so
+    // `size_us` is the output ceiling for this decode (and was checked
+    // against `max_output` above). Reserve only a bounded initial chunk
+    // — never the untrusted header size.
+    let mut out = Vec::with_capacity(size_us.min(INITIAL_OUTPUT_CAPACITY));
 
     // Phase 1 (v1, config 1) → legacy single order-2 model.
     if version == VERSION_PHASE1 || config == CONFIG_ID_ORDER2 {
@@ -200,6 +278,9 @@ pub fn decompress_container(data: &[u8]) -> Result<Vec<u8>, ContainerError> {
         let mut model = Order2Model::new();
         for _ in 0..size_us {
             out.push(model.decode_byte(&mut dec));
+            if dec.overread_bits() > MAX_BODY_OVERREAD_BITS {
+                return Err(ContainerError::TruncatedBody);
+            }
         }
         return Ok(out);
     }
@@ -211,6 +292,9 @@ pub fn decompress_container(data: &[u8]) -> Result<Vec<u8>, ContainerError> {
     let mut model = MultiModel::with_portfolio(portfolio);
     for _ in 0..size_us {
         out.push(model.decode_byte(&mut dec));
+        if dec.overread_bits() > MAX_BODY_OVERREAD_BITS {
+            return Err(ContainerError::TruncatedBody);
+        }
     }
     Ok(out)
 }

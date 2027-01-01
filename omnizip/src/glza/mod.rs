@@ -136,11 +136,20 @@ pub fn compress_with_version(input: &[u8], version: u8) -> Result<Vec<u8>, Omniz
     ))
 }
 
+/// Initial output reserve for whole-stream GLZA decodes. Sizes declared
+/// in untrusted headers are only used to bound the ceiling; the buffer
+/// grows with the actual output.
+const INITIAL_OUTPUT_CAPACITY: usize = 64 * 1024;
+
 /// Decompress GLZA-compressed `compressed`.
 ///
 /// Handles both single-chunk streams (produced by [`compress_single`])
 /// and multi-chunk streams (produced by [`compress_multichunk`] for
 /// inputs exceeding `MAX_GLZA_CHUNK_SIZE`).
+///
+/// This entry point has no output ceiling: the header's declared size is
+/// honoured as-is. Callers decoding untrusted data should prefer
+/// [`decompress_with_limit`] (or the `Codec` trait's `expected_len`).
 ///
 /// # Errors
 ///
@@ -149,14 +158,147 @@ pub fn compress_with_version(input: &[u8], version: u8) -> Result<Vec<u8>, Omniz
 /// [`OmnizipError::LengthMismatch`] if the expanded output length differs
 /// from the header's `uncompressed_size`.
 pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, OmnizipError> {
+    decompress_impl(compressed, None, None)
+}
+
+/// Decompress GLZA-compressed `compressed`, refusing to produce more
+/// than `max_output` bytes.
+///
+/// The declared uncompressed size from the stream header (single-chunk
+/// or multi-chunk total) is checked before the grammar is parsed or any
+/// output is allocated; expansion of a single chunk is additionally
+/// bounded against the remaining allowance and against its own declared
+/// size so grammar bombs fail early instead of growing an output buffer.
+///
+/// # Errors
+///
+/// Same as [`decompress`], plus [`OmnizipError::DecodeFailed`] when the
+/// declared or expanded output would exceed `max_output`.
+pub fn decompress_with_limit(
+    compressed: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, OmnizipError> {
+    decompress_impl(compressed, Some(max_output), None)
+}
+
+/// Read the declared uncompressed size from a single-chunk GLZA header
+/// without parsing the grammar body. Returns `None` if the header is too
+/// short or has an invalid magic/version, letting the full parser report
+/// the structural error unchanged.
+fn peek_single_size(compressed: &[u8]) -> Option<u32> {
+    if compressed.len() < 12
+        || &compressed[..5] != encode::MAGIC
+        || !matches!(compressed[5], encode::VERSION_RAW | encode::VERSION_HUFFMAN)
+    {
+        return None;
+    }
+    Some(u32::from_le_bytes([
+        compressed[6],
+        compressed[7],
+        compressed[8],
+        compressed[9],
+    ]))
+}
+
+/// Read the declared total uncompressed size from a multi-chunk GLZA
+/// header without reading any chunks.
+fn peek_multichunk_total(compressed: &[u8]) -> Option<u32> {
+    if compressed.len() >= 9 && &compressed[..5] == MULTICHUNK_MAGIC {
+        Some(u32::from_le_bytes([
+            compressed[5],
+            compressed[6],
+            compressed[7],
+            compressed[8],
+        ]))
+    } else {
+        None
+    }
+}
+
+/// Peek the declared output size for either GLZA container shape.
+fn peek_declared_size(compressed: &[u8]) -> Option<u32> {
     if compressed.len() >= MULTICHUNK_MAGIC.len()
         && &compressed[..MULTICHUNK_MAGIC.len()] == MULTICHUNK_MAGIC
     {
-        decompress_multichunk(compressed)
+        peek_multichunk_total(compressed)
     } else {
-        let (uncompressed_size, start_rule, rules) = decode::parse(compressed)?;
-        decode::expand(uncompressed_size, &start_rule, &rules)
+        peek_single_size(compressed)
     }
+}
+
+/// Validate a declared output size against the caller's ceiling(s).
+///
+/// `expected_len` (from the `Codec` trait) reports a `LengthMismatch`
+/// using the declared size as the actual output — the historical
+/// post-decode error — while a standalone `max_output` ceiling reports
+/// the limited-decode error.
+fn check_declared_size(
+    declared: u32,
+    max_output: Option<usize>,
+    expected_len: Option<u32>,
+) -> Result<(), OmnizipError> {
+    if let Some(exp) = expected_len {
+        if declared > exp {
+            return Err(OmnizipError::LengthMismatch {
+                codec: CodecId::GLZA,
+                expected: exp,
+                actual: usize::try_from(declared).unwrap_or(usize::MAX),
+            });
+        }
+    }
+    if let Some(max) = max_output {
+        if usize::try_from(declared).unwrap_or(usize::MAX) > max {
+            return Err(decode::output_limit_exceeded(max, declared));
+        }
+    }
+    Ok(())
+}
+
+fn decompress_impl(
+    compressed: &[u8],
+    max_output: Option<usize>,
+    expected_len: Option<u32>,
+) -> Result<Vec<u8>, OmnizipError> {
+    let expected_us = match expected_len {
+        Some(exp) => Some(usize::try_from(exp).map_err(|_| OmnizipError::Corrupt {
+            codec: CodecId::GLZA,
+            reason: format!("expected_len {exp} exceeds usize"),
+        })?),
+        None => None,
+    };
+    let limit = match (max_output, expected_us) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let is_multichunk = compressed.len() >= MULTICHUNK_MAGIC.len()
+        && &compressed[..MULTICHUNK_MAGIC.len()] == MULTICHUNK_MAGIC;
+
+    // Header/declared-size checks happen before grammar parsing or any
+    // output allocation.
+    if let Some(declared) = peek_declared_size(compressed) {
+        check_declared_size(declared, max_output, expected_len)?;
+    }
+
+    if is_multichunk {
+        return decompress_multichunk_impl(compressed, limit, expected_len);
+    }
+
+    let (uncompressed_size, start_rule, rules) = decode::parse(compressed)?;
+    check_declared_size(uncompressed_size, max_output, expected_len)?;
+    let out = decode::expand_with_limit(uncompressed_size, &start_rule, &rules, limit)?;
+    if let (Some(exp), Some(exp_us)) = (expected_len, expected_us) {
+        if out.len() != exp_us {
+            return Err(OmnizipError::LengthMismatch {
+                codec: CodecId::GLZA,
+                expected: exp,
+                actual: out.len(),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Decode a multi-chunk GLZA stream produced by [`compress_multichunk`].
@@ -173,7 +315,11 @@ pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, OmnizipError> {
 /// +--------------------+  end marker: 4-byte LE zero
 /// | 0x00000000         |
 /// ```
-fn decompress_multichunk(compressed: &[u8]) -> Result<Vec<u8>, OmnizipError> {
+fn decompress_multichunk_impl(
+    compressed: &[u8],
+    max_output: Option<usize>,
+    expected_len: Option<u32>,
+) -> Result<Vec<u8>, OmnizipError> {
     let mut cursor = MULTICHUNK_MAGIC.len();
     if compressed.len() < cursor + 4 {
         return Err(OmnizipError::Corrupt {
@@ -189,7 +335,23 @@ fn decompress_multichunk(compressed: &[u8]) -> Result<Vec<u8>, OmnizipError> {
     })?);
     cursor += 4;
 
-    let mut out: Vec<u8> = Vec::with_capacity(total as usize);
+    if let Some(exp) = expected_len {
+        if total > exp {
+            return Err(OmnizipError::LengthMismatch {
+                codec: CodecId::GLZA,
+                expected: exp,
+                actual: usize::try_from(total).unwrap_or(usize::MAX),
+            });
+        }
+    }
+    if let Some(max) = max_output {
+        if usize::try_from(total).unwrap_or(usize::MAX) > max {
+            return Err(decode::output_limit_exceeded(max, total));
+        }
+    }
+
+    let total_us = usize::try_from(total).unwrap_or(usize::MAX);
+    let mut out: Vec<u8> = Vec::with_capacity(total_us.min(INITIAL_OUTPUT_CAPACITY));
     loop {
         if compressed.len() < cursor + 4 {
             return Err(OmnizipError::Corrupt {
@@ -208,28 +370,52 @@ fn decompress_multichunk(compressed: &[u8]) -> Result<Vec<u8>, OmnizipError> {
         if chunk_size == 0 {
             break; // end marker
         }
-        if compressed.len() < cursor + chunk_size {
+        let available = compressed.len().saturating_sub(cursor);
+        if chunk_size > available {
             return Err(OmnizipError::Corrupt {
                 codec: CodecId::GLZA,
-                reason: format!(
-                    "chunk body truncated: declared {chunk_size}, have {}",
-                    compressed.len() - cursor
-                ),
+                reason: format!("chunk body truncated: declared {chunk_size}, have {available}"),
             });
         }
         let chunk = &compressed[cursor..cursor + chunk_size];
         cursor += chunk_size;
+
+        let remaining = max_output.map(|max| max.saturating_sub(out.len()));
+        // Check the chunk's declared size before parsing its grammar.
+        if let (Some(declared), Some(rem)) = (peek_single_size(chunk), remaining) {
+            if usize::try_from(declared).unwrap_or(usize::MAX) > rem {
+                return Err(decode::output_limit_exceeded(
+                    max_output.unwrap_or(rem),
+                    declared,
+                ));
+            }
+        }
         let (sz, start_rule, rules) = decode::parse(chunk)?;
-        let decoded = decode::expand(sz, &start_rule, &rules)?;
+        let decoded = decode::expand_with_limit(sz, &start_rule, &rules, remaining)?;
+        if let Some(max) = max_output {
+            if out.len().saturating_add(decoded.len()) > max {
+                return Err(decode::output_limit_exceeded(max, total));
+            }
+        }
         out.extend_from_slice(&decoded);
     }
 
-    if out.len() as u32 != total {
+    if out.len() != total_us {
         return Err(OmnizipError::LengthMismatch {
             codec: CodecId::GLZA,
             expected: total,
             actual: out.len(),
         });
+    }
+    if let Some(exp) = expected_len {
+        let exp_us = usize::try_from(exp).unwrap_or(usize::MAX);
+        if out.len() != exp_us {
+            return Err(OmnizipError::LengthMismatch {
+                codec: CodecId::GLZA,
+                expected: exp,
+                actual: out.len(),
+            });
+        }
     }
     Ok(out)
 }
@@ -263,15 +449,10 @@ impl Codec for GlzaCodec {
     }
 
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
-        let out = decompress(compressed)?;
-        if out.len() as u32 != expected_len {
-            return Err(OmnizipError::LengthMismatch {
-                codec: CodecId::GLZA,
-                expected: expected_len,
-                actual: out.len(),
-            });
-        }
-        Ok(out)
+        // `expected_len` is enforced as a hard ceiling during decoding:
+        // a header declaring more is rejected before parsing or expanding
+        // the grammar, and expansion itself is capped at the ceiling.
+        decompress_impl(compressed, None, Some(expected_len))
     }
 
     fn default_fast_level(&self) -> u8 {
@@ -681,5 +862,153 @@ mod tests {
         bad.extend_from_slice(&999_999u32.to_le_bytes()); // bogus chunk size
         let err = decompress(&bad);
         assert!(err.is_err());
+    }
+
+    // ----- Bounded-output decode (issue #1116) -----
+
+    fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let mut byte = (value & 0x7F) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Hand-build a Phase 1 grammar whose expansion is 2^`depth` bytes:
+    /// rule 0 = "A", rule k = Rule(k-1) Rule(k-1), start = [Rule(depth)].
+    fn expanding_grammar(declared: u32, depth: u16) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(encode::MAGIC);
+        buf.push(encode::VERSION_RAW);
+        buf.extend_from_slice(&declared.to_le_bytes());
+        // Rules 0..=depth: `depth + 1` rules after the start rule.
+        buf.extend_from_slice(&(depth + 1).to_le_bytes());
+        // Start rule: one symbol Rule(depth).
+        buf.push(1);
+        buf.push(0xFF);
+        push_varint(&mut buf, u64::from(depth) + 1);
+        // Rule 0: [Byte(b'A')].
+        buf.push(1);
+        buf.push(b'A');
+        // Rules 1..=depth: [Rule(k-1), Rule(k-1)].
+        for k in 1..=depth {
+            buf.push(2);
+            buf.push(0xFF);
+            push_varint(&mut buf, u64::from(k));
+            buf.push(0xFF);
+            push_varint(&mut buf, u64::from(k));
+        }
+        buf
+    }
+
+    #[test]
+    fn decompress_with_limit_exact_limit_succeeds() {
+        let input: Vec<u8> = b"the quick brown fox jumps over the lazy dog. ".repeat(40);
+        let compressed = compress(&input).expect("compress");
+        assert_eq!(
+            decompress_with_limit(&compressed, input.len()).expect("exact limit"),
+            input
+        );
+    }
+
+    #[test]
+    fn decompress_with_limit_one_below_fails() {
+        let input: Vec<u8> = b"the quick brown fox jumps over the lazy dog. ".repeat(40);
+        let compressed = compress(&input).expect("compress");
+        let err = decompress_with_limit(&compressed, input.len() - 1).unwrap_err();
+        assert!(
+            matches!(err, OmnizipError::DecodeFailed { .. }) && err.to_string().contains("limit"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn expanding_grammar_bomb_is_rejected_early() {
+        // 2^40-byte expansion from a ~200-byte payload. A decoder that
+        // expands before checking would hang or exhaust memory here.
+        let bomb = expanding_grammar(1024, 40);
+        let err = decompress_with_limit(&bomb, 1024).unwrap_err();
+        assert!(
+            matches!(err, OmnizipError::DecodeFailed { .. }) && err.to_string().contains("limit"),
+            "unexpected error: {err:?}"
+        );
+        // With a larger cap the expansion still stops at its own
+        // declared size (2^40 never materialises).
+        let err = decompress_with_limit(&bomb, 2048).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OmnizipError::LengthMismatch {
+                    expected: 1024,
+                    actual: 1025,
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn hostile_declared_size_rejected_before_decode() {
+        // Single-chunk header claiming 1 GiB of output with a tiny
+        // grammar. The declared-size check rejects it before parsing.
+        let bomb = expanding_grammar(1 << 30, 2);
+        let err = decompress_with_limit(&bomb, 4096).unwrap_err();
+        assert!(
+            matches!(err, OmnizipError::DecodeFailed { .. }) && err.to_string().contains("limit"),
+            "unexpected error: {err:?}"
+        );
+
+        // Multi-chunk header claiming 1 GiB with no chunks: rejected on
+        // the declared total before any allocation or chunk walk.
+        let mut multichunk = Vec::new();
+        multichunk.extend_from_slice(MULTICHUNK_MAGIC);
+        multichunk.extend_from_slice(&(1u32 << 30).to_le_bytes());
+        let err = decompress_with_limit(&multichunk, 4096).unwrap_err();
+        assert!(
+            matches!(err, OmnizipError::DecodeFailed { .. }) && err.to_string().contains("limit"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn codec_trait_expected_len_is_hard_ceiling() {
+        let codec = GlzaCodec::new();
+        let data = vec![b'A'; 8 * 1024];
+        let compressed = codec
+            .compress(&data, CompressionLevel::default())
+            .expect("compress");
+        let err = codec.decompress(&compressed, 1024).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OmnizipError::LengthMismatch {
+                    expected: 1024,
+                    actual: 8192,
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+        let err = codec
+            .decompress(&compressed, data.len() as u32 + 1)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OmnizipError::LengthMismatch {
+                    expected,
+                    actual: 8192,
+                    ..
+                } if expected == data.len() as u32 + 1
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

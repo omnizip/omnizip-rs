@@ -49,6 +49,11 @@ use crate::codecs::{Codec, CodecId, CompressionLevel, OmnizipError};
 /// Maximum block size (pixels per block). `DwarFS` default.
 const DEFAULT_BLOCK_SIZE: usize = 16;
 
+/// Initial output reserve when materializing decoded pixels. The
+/// header's pixel count is untrusted; a lying header must not trigger a
+/// huge upfront allocation. The buffer grows with actual decoded output.
+const INITIAL_OUTPUT_CAPACITY: usize = 64 * 1024;
+
 /// Pixel width variants supported by ricepp.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PixelBits {
@@ -155,22 +160,22 @@ fn read_pixel(data: &[u8], pos: usize, bits: PixelBits, order: ByteOrder) -> u64
     }
 }
 
-/// Write a pixel value to `out` at byte offset `pos`.
-fn write_pixel(out: &mut [u8], pos: usize, value: u64, bits: PixelBits, order: ByteOrder) {
+/// Append a pixel value to `out` in the configured byte order.
+fn push_pixel(out: &mut Vec<u8>, value: u64, bits: PixelBits, order: ByteOrder) {
     match bits {
-        PixelBits::Bits8 => out[pos] = value as u8,
+        PixelBits::Bits8 => out.push(value as u8),
         PixelBits::Bits16 => {
             let v = value as u16;
             match order {
-                ByteOrder::LittleEndian => out[pos..pos + 2].copy_from_slice(&v.to_le_bytes()),
-                ByteOrder::BigEndian => out[pos..pos + 2].copy_from_slice(&v.to_be_bytes()),
+                ByteOrder::LittleEndian => out.extend_from_slice(&v.to_le_bytes()),
+                ByteOrder::BigEndian => out.extend_from_slice(&v.to_be_bytes()),
             }
         }
         PixelBits::Bits32 => {
             let v = value as u32;
             match order {
-                ByteOrder::LittleEndian => out[pos..pos + 4].copy_from_slice(&v.to_le_bytes()),
-                ByteOrder::BigEndian => out[pos..pos + 4].copy_from_slice(&v.to_be_bytes()),
+                ByteOrder::LittleEndian => out.extend_from_slice(&v.to_le_bytes()),
+                ByteOrder::BigEndian => out.extend_from_slice(&v.to_be_bytes()),
             }
         }
     }
@@ -264,11 +269,17 @@ impl BitstreamWriter {
 struct BitstreamReader<'a> {
     data: &'a [u8],
     bit_pos: usize,
+    /// Set when a read ran past the end of `data` (truncated stream).
+    overread: bool,
 }
 
 impl<'a> BitstreamReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, bit_pos: 0 }
+        Self {
+            data,
+            bit_pos: 0,
+            overread: false,
+        }
     }
 
     fn read_bits(&mut self, num_bits: u32) -> u64 {
@@ -279,6 +290,7 @@ impl<'a> BitstreamReader<'a> {
             let byte_idx = self.bit_pos / 8;
             let bit_in_byte = self.bit_pos % 8;
             if byte_idx >= self.data.len() {
+                self.overread = true;
                 break;
             }
             let avail = 8 - bit_in_byte as u32;
@@ -306,6 +318,7 @@ impl<'a> BitstreamReader<'a> {
             let byte_idx = self.bit_pos / 8;
             let bit_in_byte = self.bit_pos % 8;
             if byte_idx >= self.data.len() {
+                self.overread = true;
                 return count;
             }
             let byte = self.data[byte_idx];
@@ -555,40 +568,72 @@ fn encode_block(
     }
 }
 
-/// Decode a single block. Reads from `reader`, writes pixels to `block`.
-fn decode_block(
-    block: &mut [u64],
+/// Decode a single block, emitting each reconstructed pixel immediately.
+///
+/// Emitting through a callback avoids buffering the whole image as
+/// `Vec<u64>` sized from the untrusted header, and lets the caller stop
+/// as soon as a ceiling is reached. `overread` is checked after every
+/// field so a truncated bitstream aborts on the first missing bits
+/// instead of spinning through a header-declared pixel count.
+fn decode_block_emit<F>(
+    count: usize,
     reader: &mut BitstreamReader<'_>,
     pixel_bits: u32,
     last_value: &mut u64,
-) -> Result<(), OmnizipError> {
+    emit: &mut F,
+) -> Result<(), OmnizipError>
+where
+    F: FnMut(u64) -> Result<(), OmnizipError>,
+{
     let fs_bits = pixel_bits.trailing_zeros();
     let fs_max = pixel_bits - 2;
     let mut last = *last_value;
 
     let fsp1 = reader.read_bits(fs_bits) as u32;
+    if reader.overread {
+        return Err(OmnizipError::DecodeFailed {
+            codec: CodecId::RICEPP,
+            reason: "truncated bitstream in block header".into(),
+        });
+    }
 
     if fsp1 > 0 {
         if fsp1 <= fs_max {
             let fs = fsp1 - 1;
-            for slot in block.iter_mut() {
+            for _ in 0..count {
                 let unary = reader.find_first_set();
                 let low = reader.read_bits(fs);
+                if reader.overread {
+                    return Err(OmnizipError::DecodeFailed {
+                        codec: CodecId::RICEPP,
+                        reason: "truncated bitstream in block body".into(),
+                    });
+                }
                 let diff = (unary << fs) | low;
                 last = last.wrapping_add(zigzag_decode(diff) as u64);
-                *slot = last;
+                emit(last)?;
             }
         } else {
             // Raw block.
-            for slot in block.iter_mut() {
-                *slot = reader.read_bits(pixel_bits);
+            let mut raw_last = 0u64;
+            for _ in 0..count {
+                let px = reader.read_bits(pixel_bits);
+                if reader.overread {
+                    return Err(OmnizipError::DecodeFailed {
+                        codec: CodecId::RICEPP,
+                        reason: "truncated bitstream in raw block".into(),
+                    });
+                }
+                raw_last = px;
+                emit(px)?;
             }
-            last = *block.last().unwrap_or(&0);
+            // Matches `last = *block.last().unwrap_or(&0)` for empty blocks.
+            last = raw_last;
         }
     } else {
         // All zeros: every pixel = last.
-        for slot in block.iter_mut() {
-            *slot = last;
+        for _ in 0..count {
+            emit(last)?;
         }
     }
 
@@ -662,12 +707,15 @@ pub fn compress(input: &[u8], config: CodecConfig) -> Result<Vec<u8>, OmnizipErr
     Ok(out)
 }
 
-/// Decompress ricepp data produced by [`compress`].
-///
-/// # Errors
-///
-/// Returns [`OmnizipError::DecodeFailed`] on malformed input.
-pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, OmnizipError> {
+struct RiceppHeader {
+    pixel_bits: PixelBits,
+    byte_order: ByteOrder,
+    block_size: usize,
+    pixel_count: usize,
+}
+
+/// Parse and validate the 10-byte ricepp container header.
+fn parse_header(compressed: &[u8]) -> Result<RiceppHeader, OmnizipError> {
     if compressed.len() < 10 {
         return Err(OmnizipError::DecodeFailed {
             codec: CodecId::RICEPP,
@@ -683,28 +731,117 @@ pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, OmnizipError> {
         u32::from_le_bytes([compressed[2], compressed[3], compressed[4], compressed[5]]) as usize;
     let pixel_count =
         u32::from_le_bytes([compressed[6], compressed[7], compressed[8], compressed[9]]) as usize;
+    if pixel_count > 0 && block_size == 0 {
+        return Err(OmnizipError::DecodeFailed {
+            codec: CodecId::RICEPP,
+            reason: "block size must be non-zero".into(),
+        });
+    }
+    Ok(RiceppHeader {
+        pixel_bits,
+        byte_order,
+        block_size,
+        pixel_count,
+    })
+}
+
+/// Byte length of the output described by `header`.
+fn header_output_len(header: &RiceppHeader) -> Result<usize, OmnizipError> {
+    header
+        .pixel_count
+        .checked_mul(header.pixel_bits.byte_count())
+        .ok_or_else(|| OmnizipError::DecodeFailed {
+            codec: CodecId::RICEPP,
+            reason: "output length overflows usize".into(),
+        })
+}
+
+/// Return the output byte length declared by the ricepp header without
+/// decoding any blocks.
+fn declared_output_len(compressed: &[u8]) -> Result<usize, OmnizipError> {
+    let header = parse_header(compressed)?;
+    header_output_len(&header)
+}
+
+/// Decompress ricepp data produced by [`compress`].
+///
+/// This entry point has no output ceiling; callers decoding untrusted
+/// data should prefer [`decompress_with_limit`] (or the `Codec` trait's
+/// `expected_len`).
+///
+/// # Errors
+///
+/// Returns [`OmnizipError::DecodeFailed`] on malformed or truncated
+/// input.
+pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, OmnizipError> {
+    decompress_impl(compressed, None)
+}
+
+/// Decompress ricepp data produced by [`compress`], refusing to produce
+/// more than `max_output` bytes.
+///
+/// The pixel count from the header determines the exact output length,
+/// so a header declaring more than `max_output` bytes is rejected before
+/// any block is decoded or output allocated. Output is emitted pixel by
+/// pixel through a bounded buffer (the untrusted pixel count never sizes
+/// an upfront allocation), and a truncated bitstream is rejected as
+/// soon as a read runs past the end of the input.
+///
+/// # Errors
+///
+/// Returns [`OmnizipError::DecodeFailed`] on malformed/truncated input
+/// or when the declared output would exceed `max_output`.
+pub fn decompress_with_limit(
+    compressed: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, OmnizipError> {
+    decompress_impl(compressed, Some(max_output))
+}
+
+fn decompress_impl(compressed: &[u8], max_output: Option<usize>) -> Result<Vec<u8>, OmnizipError> {
+    let header = parse_header(compressed)?;
+    let bytes_per_pixel = header.pixel_bits.byte_count();
+    let output_len = header_output_len(&header)?;
+    if let Some(max) = max_output {
+        if output_len > max {
+            return Err(OmnizipError::DecodeFailed {
+                codec: CodecId::RICEPP,
+                reason: format!("ricepp output ({output_len} bytes) exceeds the {max}-byte limit"),
+            });
+        }
+    }
 
     let mut reader = BitstreamReader::new(&compressed[10..]);
-    let mut pixels = vec![0u64; pixel_count];
+    let mut out: Vec<u8> = Vec::with_capacity(output_len.min(INITIAL_OUTPUT_CAPACITY));
     let mut last_value = 0u64;
-
-    let mut offset = 0;
-    while offset < pixel_count {
-        let end = (offset + block_size).min(pixel_count);
-        decode_block(
-            &mut pixels[offset..end],
-            &mut reader,
-            pixel_bits.bit_count(),
-            &mut last_value,
-        )?;
-        offset = end;
+    let mut offset = 0usize;
+    {
+        let mut emit = |px: u64| -> Result<(), OmnizipError> {
+            if let Some(max) = max_output {
+                if out.len().saturating_add(bytes_per_pixel) > max {
+                    return Err(OmnizipError::DecodeFailed {
+                        codec: CodecId::RICEPP,
+                        reason: format!("ricepp output exceeds the {max}-byte limit"),
+                    });
+                }
+            }
+            push_pixel(&mut out, px, header.pixel_bits, header.byte_order);
+            Ok(())
+        };
+        while offset < header.pixel_count {
+            let count = header.block_size.min(header.pixel_count - offset);
+            decode_block_emit(
+                count,
+                &mut reader,
+                header.pixel_bits.bit_count(),
+                &mut last_value,
+                &mut emit,
+            )?;
+            offset += count;
+        }
     }
 
-    let bytes_per_pixel = pixel_bits.byte_count();
-    let mut out = vec![0u8; pixel_count * bytes_per_pixel];
-    for (i, &px) in pixels.iter().enumerate() {
-        write_pixel(&mut out, i * bytes_per_pixel, px, pixel_bits, byte_order);
-    }
+    debug_assert_eq!(out.len(), output_len);
     Ok(out)
 }
 
@@ -749,8 +886,33 @@ impl Codec for RiceppCodec {
         compress(plaintext, self.config)
     }
 
-    fn decompress(&self, compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
-        decompress(compressed)
+    fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
+        let expected_us = usize::try_from(expected_len).map_err(|_| OmnizipError::Corrupt {
+            codec: CodecId::RICEPP,
+            reason: format!("expected_len {expected_len} exceeds usize"),
+        })?;
+
+        // `expected_len` is a hard output ceiling: the header declares
+        // the exact output length, so reject a stream that would exceed
+        // it before decoding any blocks. A smaller output is still
+        // decoded and reported via the historical `LengthMismatch`.
+        let declared = declared_output_len(compressed)?;
+        if declared > expected_us {
+            return Err(OmnizipError::LengthMismatch {
+                codec: CodecId::RICEPP,
+                expected: expected_len,
+                actual: declared,
+            });
+        }
+        let out = decompress_with_limit(compressed, expected_us)?;
+        if out.len() != expected_us {
+            return Err(OmnizipError::LengthMismatch {
+                codec: CodecId::RICEPP,
+                expected: expected_len,
+                actual: out.len(),
+            });
+        }
+        Ok(out)
     }
 
     fn default_fast_level(&self) -> u8 {
@@ -910,5 +1072,134 @@ mod tests {
                 diff
             );
         }
+    }
+
+    // ----- Bounded-output decode (issue #1116) -----
+
+    #[test]
+    fn decompress_with_limit_exact_limit_succeeds() {
+        let configs = [
+            (
+                CodecConfig {
+                    pixel_bits: PixelBits::Bits16,
+                    byte_order: ByteOrder::LittleEndian,
+                    block_size: 16,
+                },
+                (0..64u16)
+                    .flat_map(|v| (v * 3).to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            ),
+            (
+                CodecConfig {
+                    pixel_bits: PixelBits::Bits8,
+                    byte_order: ByteOrder::LittleEndian,
+                    block_size: 7,
+                },
+                (0..63u8).map(|i| i.wrapping_mul(37)).collect::<Vec<u8>>(),
+            ),
+            (
+                CodecConfig {
+                    pixel_bits: PixelBits::Bits32,
+                    byte_order: ByteOrder::BigEndian,
+                    block_size: 5,
+                },
+                (0..40u32)
+                    .flat_map(|v| (v.wrapping_mul(2_654_435_761)).to_be_bytes())
+                    .collect::<Vec<u8>>(),
+            ),
+        ];
+        for (config, input) in configs {
+            let compressed = compress(&input, config).expect("compress");
+            assert_eq!(
+                decompress_with_limit(&compressed, input.len()).expect("exact limit"),
+                input
+            );
+            let err = decompress_with_limit(&compressed, input.len() - 1).unwrap_err();
+            assert!(
+                matches!(err, OmnizipError::DecodeFailed { .. })
+                    && err.to_string().contains("limit"),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        // Empty output with a zero ceiling.
+        let empty = compress(&[], CodecConfig::default()).expect("compress empty");
+        assert!(decompress_with_limit(&empty, 0)
+            .expect("zero limit")
+            .is_empty());
+    }
+
+    #[test]
+    fn hostile_pixel_count_rejected_before_decode() {
+        // Header claims 1 GiB of 16-bit pixels (2 GiB output) with no
+        // block payload at all. Neither bounded nor unbounded decode may
+        // pre-allocate from the untrusted count.
+        let mut hostile = vec![16u8, 0];
+        hostile.extend_from_slice(&16u32.to_le_bytes()); // block size
+        hostile.extend_from_slice(&(1u32 << 30).to_le_bytes()); // pixel count
+
+        let err = decompress_with_limit(&hostile, 4096).unwrap_err();
+        assert!(
+            matches!(err, OmnizipError::DecodeFailed { .. }) && err.to_string().contains("limit"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_body_rejected_early() {
+        // Declares 64 16-bit pixels (128 bytes, exactly the small cap)
+        // but carries no bits at all. This used to decode as 128 zero
+        // bytes; a bounded decode must reject the empty bitstream on the
+        // first block header instead.
+        let mut truncated = vec![16u8, 0];
+        truncated.extend_from_slice(&16u32.to_le_bytes()); // block size
+        truncated.extend_from_slice(&64u32.to_le_bytes()); // pixel count
+        let err = decompress_with_limit(&truncated, 128).unwrap_err();
+        assert!(
+            matches!(err, OmnizipError::DecodeFailed { .. }),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn zero_block_size_rejected() {
+        // A zero block size would never advance the decoder loop.
+        let mut bad = vec![16u8, 0];
+        bad.extend_from_slice(&0u32.to_le_bytes()); // block size = 0
+        bad.extend_from_slice(&4u32.to_le_bytes()); // pixel count
+        assert!(decompress_with_limit(&bad, 1024).is_err());
+    }
+
+    #[test]
+    fn codec_trait_expected_len_is_hard_ceiling() {
+        let codec = RiceppCodec::new();
+        let input = vec![0u8; 128]; // 64 16-bit pixels
+        let compressed = codec
+            .compress(&input, CompressionLevel::default())
+            .expect("compress");
+        let err = codec.decompress(&compressed, 64).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OmnizipError::LengthMismatch {
+                    expected: 64,
+                    actual: 128,
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+        let err = codec.decompress(&compressed, 129).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OmnizipError::LengthMismatch {
+                    expected: 129,
+                    actual: 128,
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

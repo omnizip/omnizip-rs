@@ -181,6 +181,9 @@ pub struct ArithmeticDecoder<'a> {
     /// Bit accumulator mirroring the encoder.
     bit_buf: u32,
     bit_count: u32,
+    /// Total bits requested from the stream (including zero padding past
+    /// the end of `data`).
+    bits_read: u64,
 }
 
 impl<'a> ArithmeticDecoder<'a> {
@@ -196,6 +199,7 @@ impl<'a> ArithmeticDecoder<'a> {
             pos: 0,
             bit_buf: 0,
             bit_count: 0,
+            bits_read: 0,
         };
         for _ in 0..PRECISION {
             let b = s.read_bit();
@@ -210,7 +214,15 @@ impl<'a> ArithmeticDecoder<'a> {
             self.bit_count = 8;
         }
         self.bit_count -= 1;
+        self.bits_read += 1;
         ((self.bit_buf >> self.bit_count) & 1) as u8
+    }
+
+    /// Bits consumed beyond the end of the input buffer (saturating).
+    #[must_use]
+    pub(crate) fn overread_bits(&self) -> u64 {
+        self.bits_read
+            .saturating_sub(u64::try_from(self.data.len()).unwrap_or(u64::MAX) * 8)
     }
 
     /// Decode a single bit given `prob = P(bit=1) * 65536`.
