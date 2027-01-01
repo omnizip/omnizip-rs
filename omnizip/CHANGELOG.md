@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Use ordered collections in extraction path to avoid Windows RandomState crash by @[object]
+- Use neutral wording for Hutter Prize and decoder review references by @[object]
+
+### Other
+
 - Fix 7z number encoding at varint boundary values by @[object]
 
 ### Other
