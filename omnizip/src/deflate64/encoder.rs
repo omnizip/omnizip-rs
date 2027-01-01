@@ -28,6 +28,10 @@ const SPLIT_MAX_UNITS: usize = 32;
 const SPLIT_MAX_TOTAL_UNITS: usize = 2048;
 /// Caps per-block DP memory to roughly 128 KiB where possible.
 const SPLIT_MAX_BLOCK_BYTES: usize = 128 * 1024;
+/// Maximum packed match-ladder entries cached per block (u32 each,
+/// 16 MiB ceiling). Blocks whose ladders exceed this fall back to the
+/// two-pass parser so peak memory stays bounded.
+const LADDER_CACHE_MAX_ENTRIES: usize = 4 * 1024 * 1024;
 /// Estimated dynamic-header cost in Q16 bits (600 bits per block).
 const SPLIT_HEADER_Q16: u64 = 600 * 65_536;
 const PRICE_STRIDE: usize = 286 + 32;
@@ -155,24 +159,35 @@ impl Encoder {
     fn find_matches_lazy(&self, data: &[u8]) -> Vec<Token> {
         let mut tokens = Vec::new();
         // Hash chain: `head[hash]` = most recent position with that hash;
-        // `prev[pos % window]` = previous position in the same hash chain.
+        // `prev[pos & mask]` = previous position in the same hash chain.
         let mut head = vec![usize::MAX; HASH_SIZE];
         let mut prev = vec![usize::MAX; self.window_size];
+        let mask = self.window_size - 1;
 
         let mut pos = 0usize;
         while pos < data.len() {
-            let current = self
-                .find_longest_match(data, pos, &head, &prev)
-                .filter(|&(length, _)| length >= MIN_MATCH_LENGTH);
+            let hashable = pos + MIN_MATCH_LENGTH <= data.len();
+            let hash = if hashable {
+                calculate_hash(data, pos)
+            } else {
+                0
+            };
+            let current = if hashable {
+                self.find_longest_match(data, pos, hash, &head, &prev, mask)
+                    .filter(|&(length, _)| length >= MIN_MATCH_LENGTH)
+            } else {
+                None
+            };
             if let Some((length, distance)) = current {
                 // Insert `pos` before the lazy lookahead so a match at
                 // pos+1 may reference it.
-                if pos + MIN_MATCH_LENGTH <= data.len() {
-                    insert_hash(data, pos, &mut head, &mut prev, self.window_size);
+                if hashable {
+                    insert_hash(pos, hash, &mut head, &mut prev, mask);
                 }
                 if self.config.lazy && length < self.config.nice_length && pos + 1 < data.len() {
+                    let next_hash = calculate_hash(data, pos + 1);
                     if let Some((next_length, _)) =
-                        self.find_longest_match(data, pos + 1, &head, &prev)
+                        self.find_longest_match(data, pos + 1, next_hash, &head, &prev, mask)
                     {
                         if next_length > length {
                             tokens.push(Token::Literal { value: data[pos] });
@@ -187,15 +202,16 @@ impl Encoder {
                 for i in 1..length {
                     let p = pos + i;
                     if p + MIN_MATCH_LENGTH <= data.len() {
-                        insert_hash(data, p, &mut head, &mut prev, self.window_size);
+                        let h = calculate_hash(data, p);
+                        insert_hash(p, h, &mut head, &mut prev, mask);
                     }
                 }
                 pos += length;
                 continue;
             }
             tokens.push(Token::Literal { value: data[pos] });
-            if pos + MIN_MATCH_LENGTH <= data.len() {
-                insert_hash(data, pos, &mut head, &mut prev, self.window_size);
+            if hashable {
+                insert_hash(pos, hash, &mut head, &mut prev, mask);
             }
             pos += 1;
         }
@@ -215,6 +231,105 @@ impl Encoder {
         let nice = u32::try_from(self.config.nice_length)
             .unwrap_or(258)
             .clamp(4, 273);
+        if let Some(result) =
+            self.optimal_parse_cached(data, &seed, &blocks, &seed_ranges, window, nice, depth)
+        {
+            return result;
+        }
+        self.optimal_parse_two_pass(data, &seed, &blocks, &seed_ranges, window, nice, depth)
+    }
+
+    /// Single-match-finder optimal parse: the BT4 ladder at each
+    /// position depends only on the data and the visit order, never on
+    /// the price model, so both DP iterations share one ladder cache
+    /// per block instead of walking the tree twice. Falls back to
+    /// [`Self::optimal_parse_two_pass`] when a block's ladders exceed
+    /// the cache budget (keeps peak memory bounded).
+    #[allow(clippy::too_many_arguments)]
+    fn optimal_parse_cached(
+        &self,
+        data: &[u8],
+        seed: &[Token],
+        blocks: &[(usize, usize)],
+        seed_ranges: &[(usize, usize)],
+        window: u32,
+        nice: u32,
+        depth: u32,
+    ) -> Option<(Vec<Token>, Vec<usize>)> {
+        if blocks.is_empty() {
+            return None;
+        }
+        let mut bt = Bt4MatchFinder::new(data, window, nice, depth);
+        let mut tokens: Vec<Token> = Vec::with_capacity(seed.len());
+        let mut block_ends: Vec<usize> = Vec::with_capacity(blocks.len());
+        let mut ladders: Vec<u32> = Vec::new();
+        let mut starts: Vec<u32> = Vec::new();
+        let mut ladder: Vec<(u32, u32)> = Vec::new();
+        for (idx, &(start, end)) in blocks.iter().enumerate() {
+            let n = end - start;
+            ladders.clear();
+            starts.clear();
+            starts.reserve(n + 1);
+            for i in 0..n {
+                starts.push(ladders.len() as u32);
+                let pos = start + i;
+                if pos + 4 <= data.len() {
+                    ladder.clear();
+                    bt.find(pos, &mut ladder);
+                    for &(len, dist0) in &ladder {
+                        debug_assert!(len <= 0xFFFF && dist0 <= 0xFFFF);
+                        ladders.push((len << 16) | (dist0 & 0xFFFF));
+                    }
+                }
+                if ladders.len() > LADDER_CACHE_MAX_ENTRIES {
+                    return None;
+                }
+            }
+            starts.push(ladders.len() as u32);
+
+            let (ts, te) = seed_ranges[idx];
+            let (lit_price, dist_price) = price_model(&seed[ts..te]);
+            let first = Self::dp_parse_block_packed(
+                data,
+                start,
+                end,
+                &ladders,
+                &starts,
+                &lit_price,
+                &dist_price,
+            );
+            let (lit_price2, dist_price2) = price_model(&first);
+            let second = Self::dp_parse_block_packed(
+                data,
+                start,
+                end,
+                &ladders,
+                &starts,
+                &lit_price2,
+                &dist_price2,
+            );
+            tokens.extend_from_slice(&second);
+            block_ends.push(tokens.len());
+        }
+        if tokens.is_empty() {
+            return None;
+        }
+        Some((tokens, block_ends))
+    }
+
+    /// Original two-pass optimal parse: rebuilds the BT4 tree for each
+    /// DP iteration. Used when the ladder cache budget is exceeded.
+    #[allow(clippy::too_many_arguments)]
+    fn optimal_parse_two_pass(
+        &self,
+        data: &[u8],
+        seed: &[Token],
+        blocks: &[(usize, usize)],
+        seed_ranges: &[(usize, usize)],
+        window: u32,
+        nice: u32,
+        depth: u32,
+    ) -> (Vec<Token>, Vec<usize>) {
         let mut previous: Vec<Vec<Token>> = Vec::new();
         let mut have_previous = false;
         for _iter in 0..2 {
@@ -346,6 +461,98 @@ impl Encoder {
         tokens
     }
 
+    /// Dynamic-programming parse over a precomputed match ladder.
+    ///
+    /// `ladders` holds the packed `(length << 16) | (distance - 1)`
+    /// improving matches for the block's positions; `starts[i]` /
+    /// `starts[i + 1]` bound position `i`'s slice. Produces the same
+    /// tokens as [`Self::dp_parse_block`] while letting both price
+    /// iterations reuse one BT4 tree walk.
+    fn dp_parse_block_packed(
+        data: &[u8],
+        start: usize,
+        end: usize,
+        ladders: &[u32],
+        starts: &[u32],
+        lit_price: &[u32; 286],
+        dist_price: &[u32; 32],
+    ) -> Vec<Token> {
+        const LITERAL: u32 = u32::MAX;
+        const INF: u32 = u32::MAX / 2;
+        let n = end - start;
+        let mut cost = vec![INF; n + 1];
+        let mut choice = vec![LITERAL; n + 1];
+        cost[0] = 0;
+
+        let mut len_price = [0u32; MAX_MATCH_LENGTH + 1];
+        for len in MIN_MATCH_LENGTH..=MAX_MATCH_LENGTH {
+            let (code, _, bits) = crate::deflate64::wire::wire_length_encode(len);
+            len_price[len] = lit_price[code] + u32::from(bits);
+        }
+
+        for i in 0..n {
+            let pos = start + i;
+            let base = cost[i];
+            let lit_cost = base + lit_price[usize::from(data[pos])];
+            if lit_cost < cost[i + 1] {
+                cost[i + 1] = lit_cost;
+                choice[i + 1] = LITERAL;
+            }
+            let max_possible = MAX_MATCH_LENGTH.min(n - i);
+            let mut prev_end = MIN_MATCH_LENGTH - 1;
+            let s = starts[i] as usize;
+            let e = starts[i + 1] as usize;
+            for &packed in &ladders[s..e] {
+                let match_len = (packed >> 16) as usize;
+                if match_len < MIN_MATCH_LENGTH {
+                    continue;
+                }
+                let dist = (packed & 0xFFFF) as usize + 1;
+                if dist > MAX_DISTANCE {
+                    break;
+                }
+                let match_end = match_len.min(max_possible);
+                if match_end < MIN_MATCH_LENGTH || match_end < prev_end + 1 {
+                    continue;
+                }
+                let (dcode, _, dbits) = crate::deflate64::wire::wire_distance_encode(dist);
+                let dist_cost = dist_price[dcode] + u32::from(dbits);
+                let encoded_dist = u32::try_from(dist).unwrap_or(0) << 9;
+                for len in (prev_end + 1)..=match_end {
+                    let total = base + len_price[len] + dist_cost;
+                    let dest = i + len;
+                    if total < cost[dest] {
+                        cost[dest] = total;
+                        choice[dest] = encoded_dist | len as u32;
+                    }
+                }
+                prev_end = match_end;
+                if prev_end >= max_possible {
+                    break;
+                }
+            }
+        }
+
+        let mut tokens = Vec::with_capacity(n / 2);
+        let mut i = n;
+        while i > 0 {
+            let c = choice[i];
+            if c == LITERAL {
+                tokens.push(Token::Literal {
+                    value: data[start + i - 1],
+                });
+                i -= 1;
+            } else {
+                let length = (c & 0x1FF) as usize;
+                let distance = (c >> 9) as usize;
+                tokens.push(Token::Match { length, distance });
+                i -= length;
+            }
+        }
+        tokens.reverse();
+        tokens
+    }
+
     /// Find the longest match at `pos` using the hash chain.
     ///
     /// Port of `LZ77Encoder#find_longest_match`. Returns the best
@@ -354,31 +561,40 @@ impl Encoder {
         &self,
         data: &[u8],
         pos: usize,
+        hash: usize,
         head: &[usize],
         prev: &[usize],
+        mask: usize,
     ) -> Option<(usize, usize)> {
         if pos + MIN_MATCH_LENGTH > data.len() {
             return None;
         }
-        let hash = calculate_hash(data, pos);
         let mut candidate = head[hash];
         if candidate == usize::MAX {
             return None;
         }
 
+        let max_chain = self.config.max_chain;
+        let nice_length = self.config.nice_length;
         let mut best_length = MIN_MATCH_LENGTH - 1;
         let mut best_match: Option<(usize, usize)> = None;
-        let max_length = (MAX_MATCH_LENGTH).min(data.len() - pos);
+        let max_length = MAX_MATCH_LENGTH.min(data.len() - pos);
         let mut chain = 0usize;
 
-        while candidate != usize::MAX && chain < self.config.max_chain {
+        while candidate != usize::MAX && chain < max_chain {
+            // No candidate can beat the full remaining span once it is
+            // reached; stopping here is equivalent to skipping the
+            // queued candidates.
+            if best_length >= max_length {
+                break;
+            }
             let distance = pos - candidate;
             if distance > MAX_DISTANCE {
                 break;
             }
             // Quick reject: compare the byte at best_length to avoid wasted work.
-            if best_length > 0 && data.get(pos + best_length) != data.get(candidate + best_length) {
-                candidate = prev_next(prev, candidate, self.window_size);
+            if best_length > 0 && data[pos + best_length] != data[candidate + best_length] {
+                candidate = prev[candidate & mask];
                 chain += 1;
                 continue;
             }
@@ -386,11 +602,11 @@ impl Encoder {
             if length > best_length {
                 best_length = length;
                 best_match = Some((length, distance));
-                if length >= self.config.nice_length {
+                if length >= nice_length {
                     break;
                 }
             }
-            candidate = prev_next(prev, candidate, self.window_size);
+            candidate = prev[candidate & mask];
             chain += 1;
         }
 
@@ -730,33 +946,51 @@ fn bits_to_bytes(bits: &[u8]) -> Vec<u8> {
 
 /// Insert `pos` into the hash chain. Port of the bookkeeping the Ruby does
 /// inside `find_longest_match` (the `@hash_table[hash] << pos` line).
-fn insert_hash(data: &[u8], pos: usize, head: &mut [usize], prev: &mut [usize], window: usize) {
-    let hash = calculate_hash(data, pos);
-    prev[pos % window] = head[hash];
+#[inline]
+fn insert_hash(pos: usize, hash: usize, head: &mut [usize], prev: &mut [usize], mask: usize) {
+    prev[pos & mask] = head[hash];
     head[hash] = pos;
 }
 
-/// Follow the hash chain backwards.
-fn prev_next(prev: &[usize], candidate: usize, window: usize) -> usize {
-    prev[candidate % window]
-}
-
 /// 3-byte rolling hash — port of `LZ77Encoder#calculate_hash`.
+#[inline]
 fn calculate_hash(data: &[u8], pos: usize) -> usize {
     if pos + MIN_MATCH_LENGTH > data.len() {
         return 0;
     }
-    let mut hash: usize = 0;
-    for i in 0..MIN_MATCH_LENGTH {
-        hash = ((hash << HASH_SHIFT) ^ usize::from(data[pos + i])) & (HASH_SIZE - 1);
-    }
-    hash
+    let b0 = u32::from(data[pos]);
+    let b1 = u32::from(data[pos + 1]);
+    let b2 = u32::from(data[pos + 2]);
+    ((((b0 << HASH_SHIFT) ^ b1) << HASH_SHIFT) ^ b2) as usize & (HASH_SIZE - 1)
 }
 
 /// Count matching bytes from two positions, capped at `max_length`.
+#[inline]
 fn match_length(data: &[u8], pos1: usize, pos2: usize, max_length: usize) -> usize {
-    let mut length = 0;
-    while length < max_length && data.get(pos1 + length) == data.get(pos2 + length) {
+    // Both spans are in bounds by the caller's invariant
+    // (`pos1 + max_length <= data.len()`, `pos2 < pos1`).
+    let a = &data[pos1..pos1 + max_length];
+    let b = &data[pos2..pos2 + max_length];
+    let mut length = 0usize;
+    while length + 16 <= max_length {
+        let wa = u128::from_le_bytes(a[length..length + 16].try_into().expect("16"));
+        let wb = u128::from_le_bytes(b[length..length + 16].try_into().expect("16"));
+        let x = wa ^ wb;
+        if x != 0 {
+            return length + ((x.trailing_zeros() as usize) >> 3);
+        }
+        length += 16;
+    }
+    while length + 8 <= max_length {
+        let wa = u64::from_le_bytes(a[length..length + 8].try_into().expect("8"));
+        let wb = u64::from_le_bytes(b[length..length + 8].try_into().expect("8"));
+        let x = wa ^ wb;
+        if x != 0 {
+            return length + ((x.trailing_zeros() as usize) >> 3);
+        }
+        length += 8;
+    }
+    while length < max_length && a[length] == b[length] {
         length += 1;
     }
     length
@@ -781,5 +1015,46 @@ mod tests {
         let out = enc.encode(data);
         // Should contain only literal codes + EOB; the tables exist.
         assert!(out.literal_table.code_for(u16::from(b'a')).is_some());
+    }
+
+    /// The single-BT4-pass cached parse must produce the exact token
+    /// stream and block boundaries of the original two-pass parse.
+    #[test]
+    fn cached_and_two_pass_optimal_parses_match() {
+        let mut state: u32 = 0x9E37_79B9;
+        let random: Vec<u8> = (0..30_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state & 0xFF) as u8
+            })
+            .collect();
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(&b"the quick brown fox jumps over the lazy dog. ".repeat(200));
+        mixed.extend_from_slice(&vec![0u8; 6_000]);
+        mixed.extend_from_slice(&random);
+        mixed.extend_from_slice(&(0..15_000u32).map(|i| (i % 17) as u8).collect::<Vec<u8>>());
+        let zeros = vec![0u8; 20_000];
+        let cases: [(&str, &[u8]); 3] = [("mixed", &mixed), ("zeros", &zeros), ("random", &random)];
+        for (name, data) in cases {
+            for lvl in [4u8, 6, 9] {
+                let enc = Encoder::with_level(lvl);
+                let (tokens, ends) = enc.optimal_parse_blocks(data);
+                let seed = enc.find_matches_lazy(data);
+                let (blocks, ranges) = split_blocks(&seed);
+                let depth = u32::try_from(enc.config.max_chain / 2)
+                    .unwrap_or(512)
+                    .clamp(16, 512);
+                let window = u32::try_from(enc.window_size).unwrap_or(65_536);
+                let nice = u32::try_from(enc.config.nice_length)
+                    .unwrap_or(258)
+                    .clamp(4, 273);
+                let (ref_tokens, ref_ends) =
+                    enc.optimal_parse_two_pass(data, &seed, &blocks, &ranges, window, nice, depth);
+                assert_eq!(tokens, ref_tokens, "tokens {name} level {lvl}");
+                assert_eq!(ends, ref_ends, "block ends {name} level {lvl}");
+            }
+        }
     }
 }

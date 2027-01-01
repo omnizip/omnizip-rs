@@ -316,30 +316,35 @@ impl BitWriter {
         }
     }
     /// LSB-first field (headers, extra bits).
+    ///
+    /// `n` must be at most 24 so the shifted value fits the `u32`
+    /// accumulator together with the < 8 pending bits.
+    #[inline]
     fn put(&mut self, value: u32, n: u8) {
-        for i in 0..u32::from(n) {
-            let bit = (value >> i) & 1;
-            self.acc |= bit << self.nbits;
-            self.nbits += 1;
-            if self.nbits == 8 {
-                self.out.push(self.acc as u8);
-                self.acc = 0;
-                self.nbits = 0;
-            }
+        let n = u32::from(n);
+        if n == 0 {
+            return;
+        }
+        debug_assert!(n <= 24);
+        let masked = value & ((1u32 << n) - 1);
+        self.acc |= masked << self.nbits;
+        self.nbits += n;
+        while self.nbits >= 8 {
+            self.out.push((self.acc & 0xFF) as u8);
+            self.acc >>= 8;
+            self.nbits -= 8;
         }
     }
     /// Huffman code, MSB-first (RFC 1951).
+    #[inline]
     fn put_code(&mut self, code: u16, len: u8) {
-        for i in (0..u32::from(len)).rev() {
-            let bit = u32::from((code >> i) & 1);
-            self.acc |= bit << self.nbits;
-            self.nbits += 1;
-            if self.nbits == 8 {
-                self.out.push(self.acc as u8);
-                self.acc = 0;
-                self.nbits = 0;
-            }
+        if len == 0 {
+            return;
         }
+        // The MSB-first code bit sequence is the low `len` bits of
+        // `code` reversed; `put` then writes them LSB-first.
+        let reversed = code.reverse_bits() >> (16 - u32::from(len));
+        self.put(u32::from(reversed), len);
     }
     fn finish(mut self) -> Vec<u8> {
         if self.nbits > 0 {
@@ -349,10 +354,69 @@ impl BitWriter {
     }
 }
 
+/// Lookup table for [`wire_length_encode`] over the LZ77 length range
+/// 3..=258: `LEN_CODE_LUT[len - 3]` is the wire code (257..=284).
+const LEN_CODE_LUT: [u16; 256] = build_len_code_lut();
+
+const fn build_len_code_lut() -> [u16; 256] {
+    let mut lut = [0u16; 256];
+    let mut len = 3usize;
+    while len <= 258 {
+        let mut idx = 0usize;
+        while idx < 28 {
+            let base = LEN_START[idx] as usize + 3;
+            let bits = LEN_BITS[idx];
+            let max = base + ((1u64 << bits) - 1) as usize;
+            if len >= base && len <= max {
+                lut[len - 3] = (257 + idx) as u16;
+                break;
+            }
+            idx += 1;
+        }
+        len += 1;
+    }
+    lut
+}
+
+/// Lookup table for [`wire_distance_encode`]: `DIST_CODE_LUT[dist]` is
+/// the distance code for every wire distance in 1..=65 536.
+const DIST_CODE_LUT: [u8; 65_537] = build_dist_code_lut();
+
+const fn build_dist_code_lut() -> [u8; 65_537] {
+    let mut lut = [0u8; 65_537];
+    let mut dist = 1usize;
+    while dist <= 65_536 {
+        let v = dist - 1;
+        let mut idx = 0usize;
+        while idx < 32 {
+            let base = DIST_START[idx] as usize;
+            let bits = DIST_BITS[idx];
+            let max = base + ((1u64 << bits) - 1) as usize;
+            if v <= max {
+                lut[dist] = idx as u8;
+                break;
+            }
+            idx += 1;
+        }
+        dist += 1;
+    }
+    lut
+}
+
 /// Wire length encoding under Deflate64 semantics: code 285 carries
 /// 16 extra bits over base 3 (lengths 3..=65 538). Standard deflate's
 /// fixed 258 for 285 does not apply.
 pub(crate) fn wire_length_encode(length: usize) -> (usize, u32, u8) {
+    if (3..=258).contains(&length) {
+        let idx = usize::from(LEN_CODE_LUT[length - 3]) - 257;
+        let base = LEN_START[idx] as usize + 3;
+        let bits = LEN_BITS[idx];
+        return (257 + idx, (length - base) as u32, bits);
+    }
+    wire_length_encode_slow(length)
+}
+
+fn wire_length_encode_slow(length: usize) -> (usize, u32, u8) {
     let mut idx = 0usize;
     while idx < 28 {
         // length = LEN_START + 3 + extra
@@ -369,6 +433,16 @@ pub(crate) fn wire_length_encode(length: usize) -> (usize, u32, u8) {
 }
 
 pub(crate) fn wire_distance_encode(distance: usize) -> (usize, u32, u8) {
+    if (1..=65_536).contains(&distance) {
+        let idx = usize::from(DIST_CODE_LUT[distance]);
+        let base0 = DIST_START[idx] as usize;
+        let bits = DIST_BITS[idx];
+        return (idx, (distance - 1 - base0) as u32, bits);
+    }
+    wire_distance_encode_slow(distance)
+}
+
+fn wire_distance_encode_slow(distance: usize) -> (usize, u32, u8) {
     // DIST_START is 0-based: wire distance = base + extra + 1.
     for (idx, &base0) in DIST_START.iter().enumerate() {
         let bits = DIST_BITS[idx];
@@ -476,13 +550,21 @@ fn write_dynamic_block(
     }
     let lit_codes = canonical_codes(&lit_lengths);
     let dist_codes = canonical_codes(&dist_lengths);
-    let lit_code_of = |sym: u16| lit_codes.iter().find(|(s, _, _)| *s == sym).copied();
-    let dist_code_of = |sym: usize| {
-        dist_codes
-            .iter()
-            .find(|(s, _, _)| usize::from(*s) == sym)
-            .copied()
-    };
+    // Dense symbol -> (code length, code bits) tables. The per-token
+    // emit loop is the encoder's hottest path; scanning the canonical
+    // code vectors linearly per token is O(symbols) per output token.
+    let mut lit_code_by_sym = [(0u8, 0u16); 286];
+    for &(sym, len, code) in &lit_codes {
+        if let Some(slot) = lit_code_by_sym.get_mut(usize::from(sym)) {
+            *slot = (len, code);
+        }
+    }
+    let mut dist_code_by_sym = [(0u8, 0u16); 32];
+    for &(sym, len, code) in &dist_codes {
+        if let Some(slot) = dist_code_by_sym.get_mut(usize::from(sym)) {
+            *slot = (len, code);
+        }
+    }
 
     // Code-length (RLE) coding of lit||dist lengths.
     // Header trims must match the coded lengths EXACTLY: RLE-code
@@ -551,6 +633,12 @@ fn write_dynamic_block(
         cl_lengths[0] = 1;
     }
     let cl_codes = canonical_codes(&cl_lengths);
+    let mut cl_code_by_sym = [(0u8, 0u16); 19];
+    for &(sym, len, code) in &cl_codes {
+        if let Some(slot) = cl_code_by_sym.get_mut(usize::from(sym)) {
+            *slot = (len, code);
+        }
+    }
 
     let mut hclen = 19usize;
     while hclen > 4 && cl_lengths[CODE_LENGTH_ORDER[hclen - 1]] == 0 {
@@ -566,11 +654,7 @@ fn write_dynamic_block(
         bw.put(u32::from(cl_lengths[ord]), 3);
     }
     for &(sym, payload) in &cl_stream {
-        let (_, len, code) = cl_codes
-            .iter()
-            .find(|(cs, _, _)| *cs == u16::from(sym))
-            .copied()
-            .unwrap_or((0, 0, 0));
+        let (len, code) = cl_code_by_sym[usize::from(sym)];
         bw.put_code(code, len);
         match sym {
             16 => bw.put(u32::from(payload), 2),
@@ -582,25 +666,111 @@ fn write_dynamic_block(
     for t in tokens {
         match *t {
             crate::deflate64::token::Token::Literal { value } => {
-                if let Some((_, len, code)) = lit_code_of(u16::from(value)) {
-                    bw.put_code(code, len);
-                }
+                let (len, code) = lit_code_by_sym[usize::from(value)];
+                bw.put_code(code, len);
             }
             crate::deflate64::token::Token::Match { length, distance } => {
                 let (lc, lextra, lbits) = wire_length_encode(length);
-                if let Some((_, len, code)) = lit_code_of(lc as u16) {
-                    bw.put_code(code, len);
-                }
+                let (len, code) = lit_code_by_sym[lc];
+                bw.put_code(code, len);
                 bw.put(lextra, lbits);
                 let (dc, dextra, dbits) = wire_distance_encode(distance);
-                if let Some((_, len, code)) = dist_code_of(dc) {
-                    bw.put_code(code, len);
-                }
+                let (len, code) = dist_code_by_sym[dc];
+                bw.put_code(code, len);
                 bw.put(dextra, dbits);
             }
         }
     }
-    if let Some((_, len, code)) = lit_code_of(256) {
-        bw.put_code(code, len);
+    let (len, code) = lit_code_by_sym[256];
+    bw.put_code(code, len);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lookup tables added for the encoder hot path must agree with
+    /// the original linear scans over the full Deflate64 ranges.
+    #[test]
+    fn wire_luts_match_linear_scans() {
+        for length in 0..=70_000usize {
+            assert_eq!(
+                wire_length_encode(length),
+                wire_length_encode_slow(length),
+                "length {length}"
+            );
+        }
+        for distance in 1..=70_000usize {
+            assert_eq!(
+                wire_distance_encode(distance),
+                wire_distance_encode_slow(distance),
+                "distance {distance}"
+            );
+        }
+    }
+
+    /// The batched bit writer must emit exactly the bitstream the
+    /// original bit-at-a-time loops produced.
+    #[test]
+    fn bit_writer_matches_bitwise_reference() {
+        struct RefWriter {
+            out: Vec<u8>,
+            acc: u32,
+            nbits: u32,
+        }
+        impl RefWriter {
+            fn put(&mut self, value: u32, n: u8) {
+                for i in 0..u32::from(n) {
+                    let bit = (value >> i) & 1;
+                    self.acc |= bit << self.nbits;
+                    self.nbits += 1;
+                    if self.nbits == 8 {
+                        self.out.push(self.acc as u8);
+                        self.acc = 0;
+                        self.nbits = 0;
+                    }
+                }
+            }
+            fn put_code(&mut self, code: u16, len: u8) {
+                for i in (0..u32::from(len)).rev() {
+                    let bit = u32::from((code >> i) & 1);
+                    self.acc |= bit << self.nbits;
+                    self.nbits += 1;
+                    if self.nbits == 8 {
+                        self.out.push(self.acc as u8);
+                        self.acc = 0;
+                        self.nbits = 0;
+                    }
+                }
+            }
+        }
+        let mut bw = BitWriter::new();
+        let mut rw = RefWriter {
+            out: Vec::new(),
+            acc: 0,
+            nbits: 0,
+        };
+        let mut state: u32 = 0x1234_5678;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..5000 {
+            let n = (next() % 17) as u8;
+            let v = next();
+            bw.put(v, n);
+            rw.put(v, n);
+            let len = (next() % 15) as u8;
+            let code = (next() & 0x7FFF) as u16;
+            bw.put_code(code, len);
+            rw.put_code(code, len);
+        }
+        let got = bw.finish();
+        if rw.nbits > 0 {
+            rw.out.push(rw.acc as u8);
+        }
+        assert_eq!(got, rw.out);
     }
 }
