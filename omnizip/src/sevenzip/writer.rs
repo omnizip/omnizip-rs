@@ -887,7 +887,7 @@ mod tests {
         w.add_file(&NewEntry::file("secret.bin", &opts), &data, &opts)
             .unwrap();
         let bytes = w.finish_bytes(&opts).unwrap();
-        let mut r = SevenZipReader::from_bytes_with_password(&bytes, "pw").unwrap();
+        let mut r = SevenZipReader::from_bytes_with_password(&bytes, Some("pw")).unwrap();
         let entries = r.entries().unwrap();
         assert_eq!(r.read_entry(0).unwrap(), data);
         assert_eq!(entries.len(), 1);
