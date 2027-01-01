@@ -1818,6 +1818,16 @@ fn inflate_lzx(
             file.index
         ))
     })?;
+    // `expanded_size` is a declared header field: reject a claim that
+    // exceeds any plausible LZX expansion of the compressed payload
+    // before the decoder is asked to produce it.
+    let compressed_len = contiguous.len() as u64;
+    if file.expanded_size > compressed_len.saturating_mul(1024).saturating_add(1 << 20) {
+        return Err(parse_err(format!(
+            "InstallShield file {} expanded size {} exceeds the compressed payload ratio bound",
+            file.index, file.expanded_size
+        )));
+    }
     let mut decoder = crate::cab::lzx::LzxDecoder::new(&contiguous, 15, 0, output_length, false)?;
     let decoded = decoder.decode_folder()?;
     let take = output_length.min(decoded.len());

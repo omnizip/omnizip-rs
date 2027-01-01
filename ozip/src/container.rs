@@ -830,11 +830,54 @@ impl Opened {
         }
     }
 
+    /// Read one entry under the shared extraction budget (declared and
+    /// decoded sizes checked before materialising the payload).
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &SecurityPolicy,
+        budget: &omnizip::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, String> {
+        let res: Result<Vec<u8>, omnizip::archive_core::ArchiveError> = match self {
+            Self::SingleFile { data, .. } => {
+                if index == 0 {
+                    let limit = budget.remaining_stream_limit(policy);
+                    omnizip::archive_core::ensure_within_limit(
+                        "single-file entry",
+                        data.len() as u64,
+                        limit,
+                    )
+                    .map(|()| data.clone())
+                } else {
+                    Err(omnizip::archive_core::ArchiveError::InvalidArchive(
+                        format!("entry index {index} out of range"),
+                    ))
+                }
+            }
+            Self::Tar(r) => r.read_entry_bounded(index, policy, budget),
+            Self::Zip(r) => r.read_entry_bounded(index, policy, budget),
+            Self::Cpio(r) => r.read_entry_bounded(index, policy, budget),
+            Self::Ar(r) => r.read_entry_bounded(index, policy, budget),
+            Self::Lha(r) => r.read_entry_bounded(index, policy, budget),
+            Self::Warc(r) => r.read_entry_bounded(index, policy, budget),
+            Self::SevenZip(r) => r.read_entry_bounded(index, policy, budget),
+            Self::Rpm(r) => r.read_entry_bounded(index, policy, budget),
+            Self::Iso(r) => r.read_entry_bounded(index, policy, budget),
+            Self::Rar5(r) => r.read_entry_bounded(index, policy, budget),
+            Self::Rar4(r) => r.read_entry_bounded(index, policy, budget),
+        };
+        res.map_err(|e| e.to_string())
+    }
+
     /// Extract only entries whose name matches the glob (plus any
     /// directory entries — harmless to create).
     fn extract_to_filtered(&mut self, dir: &Path, pattern: &str) -> Result<(), String> {
         let policy = SecurityPolicy::default();
+        let budget = omnizip::archive_core::security::ExtractionBudget::new();
         let entries = self.entries()?;
+        budget
+            .charge_entries(&policy, entries.len() as u64)
+            .map_err(|e| e.to_string())?;
         for (i, entry) in entries.iter().enumerate() {
             if !entry.is_directory() && !name_matches(pattern, &entry.name) {
                 continue;
@@ -845,14 +888,24 @@ impl Opened {
                     .map_err(|e| format!("{}: {e}", target.display()))?;
                 continue;
             }
-            let data = self.read_entry(i)?;
+            if let Some(declared) = entry.size {
+                policy
+                    .check_decompression_budget(declared, entry)
+                    .map_err(|e| e.to_string())?;
+            }
+            let data = self.read_entry_bounded(i, &policy, &budget)?;
+            policy
+                .check_decompression_budget(data.len() as u64, entry)
+                .map_err(|e| e.to_string())?;
+            budget
+                .charge_bytes(&policy, &entry.name, data.len() as u64)
+                .map_err(|e| e.to_string())?;
             let target = dir.join(
                 Path::new(&entry.name)
                     .file_name()
                     .ok_or_else(|| format!("entry name has no file component: {}", entry.name))?,
             );
             std::fs::write(&target, &data).map_err(|e| format!("{}: {e}", target.display()))?;
-            let _ = &policy;
         }
         Ok(())
     }
@@ -964,6 +1017,14 @@ fn is_lzfse_stream(data: &[u8]) -> bool {
     data.len() >= 4 && matches!(&data[..4], b"bvx-" | b"bvx1" | b"bvx2" | b"bvxn" | b"bvx$")
 }
 
+/// Stream-output cap for single-file codec payloads under the default
+/// extraction policy (per-entry, total and ratio limits combined).
+fn single_file_limit(len: usize) -> usize {
+    SecurityPolicy::default()
+        .stream_output_limit(len as u64)
+        .map_or(usize::MAX, |l| usize::try_from(l).unwrap_or(usize::MAX))
+}
+
 fn open_bytes_named(
     data: &[u8],
     password: Option<&str>,
@@ -1010,9 +1071,12 @@ fn open_bytes_named(
         .map(|r| Opened::Rar4(Box::new(r)))
         .map_err(|e| e.to_string()),
         _ if data.starts_with(&[0xED, 0xAB, 0xEE, 0xDB]) => {
-            omnizip::rpm::reader::RpmReader::from_bytes(data)
-                .map(|r| Opened::Rpm(Box::new(r)))
-                .map_err(|e| e.to_string())
+            omnizip::rpm::reader::RpmReader::from_bytes_with_policy(
+                data,
+                &SecurityPolicy::default(),
+            )
+            .map(|r| Opened::Rpm(Box::new(r)))
+            .map_err(|e| e.to_string())
         }
         _ if data.len() >= 16 * 2048 + 6
             && data.get(16 * 2048 + 1..16 * 2048 + 6) == Some(b"CD001") =>
@@ -1028,31 +1092,46 @@ fn open_bytes_named(
             // FNAME (RFC 1952 §2.3.1.2) is the original file name —
             // authoritative for the entry view when present, like
             // `gzip -N`. Falls back to the filename hint.
-            let (meta, inner) = omnizip::archive_core::formats::gzip::decompress_with_metadata(d)
+            let (meta, inner) =
+                omnizip::archive_core::formats::gzip::decompress_with_metadata_and_limit(
+                    d,
+                    single_file_limit(d.len()),
+                )
                 .map_err(|e| format!("gzip: {e}"))?;
             Ok((inner, meta.original_name))
         }),
         FormatKind::Bzip2 => payload_or_single(data, hint, "bzip2", |d| {
-            omnizip::archive_core::formats::bzip2_file::decompress(d)
-                .map_err(|e| format!("bzip2: {e}"))
+            omnizip::archive_core::formats::bzip2_file::decompress_with_limit(
+                d,
+                single_file_limit(d.len()),
+            )
+            .map_err(|e| format!("bzip2: {e}"))
         }),
         FormatKind::Xz => payload_or_single(data, hint, "xz", |d| {
-            omnizip::lzma::xz_decompress(d).map_err(|e| format!("xz: {e}"))
+            omnizip::lzma::xz_decompress_with_limit(d, single_file_limit(d.len()))
+                .map_err(|e| format!("xz: {e}"))
         }),
         FormatKind::Zstd => payload_or_single(data, hint, "zstd", |d| {
-            omnizip::zstd::decompress(d, u32::MAX).map_err(|e| format!("zstd: {e}"))
+            omnizip::zstd::decompress_with_limit(d, single_file_limit(d.len()))
+                .map_err(|e| format!("zstd: {e}"))
         }),
         FormatKind::Lzip => payload_or_single(data, hint, "lzip", |d| {
             omnizip::archive_core::formats::lzip::decompress(d).map_err(|e| format!("lzip: {e}"))
         }),
         FormatKind::LzmaAlone => payload_or_single(data, hint, "lzma", |d| {
-            omnizip::archive_core::formats::lzma_alone::decompress(d)
-                .map_err(|e| format!("lzma: {e}"))
+            omnizip::archive_core::formats::lzma_alone::decompress_with_limit(
+                d,
+                single_file_limit(d.len()),
+            )
+            .map_err(|e| format!("lzma: {e}"))
         }),
         _ if data.starts_with(&[0xED, 0xAB, 0xEE, 0xDB]) => {
-            omnizip::rpm::reader::RpmReader::from_bytes(data)
-                .map(|r| Opened::Rpm(Box::new(r)))
-                .map_err(|e| e.to_string())
+            omnizip::rpm::reader::RpmReader::from_bytes_with_policy(
+                data,
+                &SecurityPolicy::default(),
+            )
+            .map(|r| Opened::Rpm(Box::new(r)))
+            .map_err(|e| e.to_string())
         }
         _ if data.len() >= 16 * 2048 + 6
             && data.get(16 * 2048 + 1..16 * 2048 + 6) == Some(b"CD001") =>
@@ -1062,7 +1141,8 @@ fn open_bytes_named(
                 .map_err(|e| e.to_string())
         }
         _ if is_lzfse_stream(data) => payload_or_single(data, hint, "lzfse", |d| {
-            omnizip::lzfse::decompress(d).map_err(|e| format!("lzfse: {e}"))
+            omnizip::lzfse::decompress_with_limit(d, single_file_limit(d.len()))
+                .map_err(|e| format!("lzfse: {e}"))
         }),
         FormatKind::Lz4 | FormatKind::Unknown => Err(format!(
             "not a container archive (detected {:?}); use 'ozip -d' for single-file codecs",

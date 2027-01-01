@@ -581,7 +581,15 @@ fn quickhelp_parse_topic_text(data: &[u8], control_char: u8) -> Result<String> {
 pub fn zeck_lz77_decompress(input: &[u8], output_size: usize) -> Result<Vec<u8>> {
     use std::collections::VecDeque;
     const WINDOW_SIZE: usize = 4096;
-    let mut out = Vec::with_capacity(output_size);
+    // `output_size` may be a caller-supplied declared length: bound the
+    // initial reserve by both the caller's claim and the maximum this
+    // input could possibly expand to (a 3-byte match token yields at
+    // most 271 bytes, so < 128x), and never pre-reserve more than
+    // 1 MiB. The Vec grows with real output.
+    let hint = output_size
+        .min(input.len().saturating_mul(128).saturating_add(64))
+        .min(1 << 20);
+    let mut out = Vec::with_capacity(hint);
     let mut window: VecDeque<u8> = VecDeque::new();
     let mut input_pos = 0usize;
     while out.len() < output_size && input_pos < input.len() {

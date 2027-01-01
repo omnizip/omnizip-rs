@@ -347,6 +347,17 @@ pub fn reconstruct(
             "par2: not enough recovery blocks to reconstruct".into(),
         ));
     }
+    // A recovery block carries at least `block_size` bytes of parity:
+    // reject a declared block size larger than the parity payload
+    // before allocating `missing` zeroed blocks of that size.
+    if let Some((_, data)) = recovery_rows.first() {
+        if data.len() < block_size {
+            return Err(ArchiveError::InvalidArchive(format!(
+                "par2: block size {block_size} exceeds the {} byte recovery block",
+                data.len()
+            )));
+        }
+    }
     let all_bases = bases(total_blocks);
     if all_bases.len() < total_blocks {
         return Err(ArchiveError::InvalidArchive(

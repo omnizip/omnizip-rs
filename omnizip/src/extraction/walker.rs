@@ -161,7 +161,7 @@ fn extract_once_inner(
         Some("xar") => {
             let mut sink = WalkSink::new(out, policy, budget);
             extract_entries(
-                crate::xar::reader::XarReader::from_bytes(data)?,
+                crate::xar::reader::XarReader::from_bytes_with_policy(data, policy)?,
                 &mut sink,
                 |path| {
                     // Ruby XarExtractor renames every extracted
@@ -290,9 +290,15 @@ where
         .charge_entries(sink.policy, entries.len() as u64)?;
     // Pre-pass: validate every member name and its declared size
     // before reading any entry data, so hostile duplicates/declared
-    // bombs fail without materialising payloads.
+    // bombs fail without materialising payloads. The cumulative
+    // declared total and archive-wide ratio are checked here too, so
+    // an archive whose entries are each under the per-entry cap but
+    // whose total exceeds the shared budget fails before the first
+    // payload is decoded.
     let mut member_tracker = PathCollisionTracker::new();
     let mut planned: Vec<Option<String>> = Vec::with_capacity(entries.len());
+    let mut declared_total = 0u64;
+    let mut compressed_total = Some(0u64);
     for entry in &entries {
         if is_dir_entry(&entry.kind) {
             planned.push(None);
@@ -306,14 +312,45 @@ where
         member_tracker.register(sink.policy, &full)?;
         if let Some(declared) = entry.size {
             sink.policy.check_decompression_budget(declared, entry)?;
+            declared_total = declared_total.saturating_add(declared);
+        }
+        match (entry.compressed_size, compressed_total.as_mut()) {
+            (Some(compressed), Some(total)) => {
+                *total = total.saturating_add(compressed);
+            }
+            _ => compressed_total = None,
         }
         planned.push(Some(full));
+    }
+    if let Some(cap) = sink.policy.max_total_size {
+        if declared_total > cap {
+            return Err(Error::Archive(ArchiveError::Security(format!(
+                "archive declares {declared_total} decompressed bytes, over the {cap}-byte budget"
+            ))));
+        }
+    }
+    if let Some(total) = compressed_total {
+        if let Err(err) = sink.policy.check_ratio(declared_total, total) {
+            return Err(Error::Archive(err));
+        }
     }
     for (i, entry) in entries.iter().enumerate() {
         let Some(full) = planned[i].as_ref() else {
             continue;
         };
-        let content = crate::archive_core::ArchiveReader::read_entry(&mut reader, i)?;
+        // Re-check the declared size against the CURRENT remaining
+        // budget (after earlier entries were charged) so the cumulative
+        // budget error is reported with the shared budget wording.
+        if let Some(declared) = entry.size {
+            let limit = sink.budget.remaining_stream_limit(sink.policy);
+            crate::archive_core::ensure_within_limit(&entry.name, declared, limit)?;
+        }
+        let content = crate::archive_core::ArchiveReader::read_entry_bounded(
+            &mut reader,
+            i,
+            sink.policy,
+            sink.budget,
+        )?;
         sink.push(full.clone(), content, Some(entry))?;
     }
     Ok(())
@@ -323,7 +360,8 @@ fn extract_ole(data: &[u8], sink: &mut WalkSink<'_>) -> Result<()> {
     // MSI databases extract their File-table files through the Media
     // cabinets (embedded `#name` streams); other OLE compound
     // documents keep the raw stream dump (Ruby OleExtractor).
-    if let Ok(files) = extract_msi_files(data) {
+    let limit = sink.budget.remaining_stream_limit(sink.policy);
+    if let Ok(files) = extract_msi_files(data, limit) {
         if !files.is_empty() {
             for file in files {
                 sink.push(file.path, file.content, None)?;
@@ -334,11 +372,14 @@ fn extract_ole(data: &[u8], sink: &mut WalkSink<'_>) -> Result<()> {
     let reader = crate::ole::reader::OleReader::from_bytes(data)?;
     let mut lookups: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut dumped = Vec::new();
-    for (name, is_dir, _size) in reader.stream_paths() {
+    for (name, is_dir, declared) in reader.stream_paths() {
         if is_dir {
             continue;
         }
-        let content = reader.read_stream(&name)?;
+        let limit = sink.budget.remaining_stream_limit(sink.policy);
+        crate::archive_core::ensure_within_limit(&name, declared, limit)?;
+        let content = reader.read_stream_with_limit(&name, limit)?;
+        crate::archive_core::ensure_within_limit(&name, content.len() as u64, limit)?;
         let base = sanitize_ole_filename(&name);
         let count = lookups.entry(base.clone()).or_insert(0);
         *count += 1;
@@ -359,7 +400,10 @@ fn extract_ole(data: &[u8], sink: &mut WalkSink<'_>) -> Result<()> {
     Ok(())
 }
 
-fn extract_msi_files(data: &[u8]) -> std::result::Result<Vec<ExtractedFile>, ()> {
+fn extract_msi_files(
+    data: &[u8],
+    limit: Option<u64>,
+) -> std::result::Result<Vec<ExtractedFile>, ()> {
     use crate::ole::msi::MsiReader;
 
     let msi = MsiReader::from_bytes(data).map_err(|_| ())?;
@@ -380,13 +424,13 @@ fn extract_msi_files(data: &[u8]) -> std::result::Result<Vec<ExtractedFile>, ()>
         if row.cabinet.is_empty() {
             continue;
         }
-        let Some(cab_data) = embedded_cabinet(&ole, &streams, &row.cabinet) else {
+        let Some(cab_data) = embedded_cabinet(&ole, &streams, &row.cabinet, limit) else {
             continue;
         };
         let Ok(cab) = crate::cab::Cabinet::parse(cab_data) else {
             continue;
         };
-        let Ok(contents) = cab.extract_all() else {
+        let Ok(contents) = cab.extract_all_with_limit(limit) else {
             continue;
         };
         for (idx, content) in contents {
@@ -431,6 +475,7 @@ fn embedded_cabinet(
     ole: &crate::ole::reader::OleReader,
     streams: &[(String, bool, u64)],
     cabinet: &str,
+    limit: Option<u64>,
 ) -> Option<Vec<u8>> {
     let name = cabinet.strip_prefix('#')?;
     for (path, is_dir, _) in streams {
@@ -439,7 +484,7 @@ fn embedded_cabinet(
         }
         let encoded: Vec<u16> = path.encode_utf16().collect();
         if crate::ole::msi::decode_stream_name(&encoded) == name {
-            if let Ok(data) = ole.read_stream(path) {
+            if let Ok(data) = ole.read_stream_with_limit(path, limit) {
                 if is_cab(&data) {
                     return Some(data);
                 }
@@ -447,7 +492,7 @@ fn embedded_cabinet(
         }
     }
     for probe in [name.to_string(), cabinet.to_string()] {
-        if let Ok(data) = ole.read_stream(&probe) {
+        if let Ok(data) = ole.read_stream_with_limit(&probe, limit) {
             if is_cab(&data) {
                 return Some(data);
             }
@@ -460,7 +505,7 @@ fn embedded_cabinet(
                 .map(|c| u16::try_from(c as u32).unwrap_or(u16::MAX)),
         );
         let probe = String::from_utf16_lossy(&units);
-        if let Ok(data) = ole.read_stream(&probe) {
+        if let Ok(data) = ole.read_stream_with_limit(&probe, limit) {
             if is_cab(&data) {
                 return Some(data);
             }
@@ -600,11 +645,13 @@ fn extract_cab_data(data: &[u8], sink: &mut WalkSink<'_>) -> Result<()> {
 fn extract_seven_zip_or_cab(data: &[u8], sink: &mut WalkSink<'_>) -> Result<()> {
     let mut seven_zip_error = None;
     if let Some(pos) = seven_zip_signature_offset(data) {
-        match extract_entries(
-            crate::sevenzip::reader::SevenZipReader::from_bytes(&data[pos..])?,
-            sink,
-            |p| p,
-        ) {
+        match crate::sevenzip::reader::SevenZipReader::from_bytes_with_policy(
+            &data[pos..],
+            sink.policy,
+        )
+        .map_err(Error::from)
+        .and_then(|reader| extract_entries(reader, sink, |p| p))
+        {
             Ok(()) => return Ok(()),
             Err(e @ Error::Archive(ArchiveError::Security(_))) => return Err(e),
             Err(e) => seven_zip_error = Some(e),
@@ -636,14 +683,24 @@ fn extract_cabinet(cabinet: &crate::cab::Cabinet, sink: &mut WalkSink<'_>) -> Re
             .iter()
             .filter(|f| usize::from(f.folder) == folder_idx)
             .fold(0u64, |acc, f| acc.saturating_add(u64::from(f.size)));
-        if let Some(limit) = sink.budget.remaining_stream_limit(sink.policy) {
-            if declared > limit {
+        let output_length = cabinet
+            .folder_output_length(folder_idx)
+            .map_err(cab_error)?;
+        let limit = sink.budget.remaining_stream_limit(sink.policy);
+        if let Some(limit) = limit {
+            let needed = declared.max(output_length);
+            if needed > limit {
                 return Err(Error::Archive(ArchiveError::Security(format!(
-                    "cab folder {folder_idx} declares {declared} bytes, over the remaining {limit}-byte budget"
+                    "cab folder {folder_idx} declares {needed} bytes, over the remaining {limit}-byte budget"
                 ))));
             }
         }
-        let stream = cabinet.folder_stream(folder_idx).map_err(cab_error)?;
+        let stream = match limit {
+            Some(limit) => cabinet
+                .folder_stream_with_limit(folder_idx, limit)
+                .map_err(cab_error)?,
+            None => cabinet.folder_stream(folder_idx).map_err(cab_error)?,
+        };
         for file in cabinet
             .files
             .iter()

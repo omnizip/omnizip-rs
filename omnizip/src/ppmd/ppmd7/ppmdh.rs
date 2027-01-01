@@ -1654,7 +1654,9 @@ impl Ppmd7 {
         rc: &mut Ppmd7zRangeDec<'_>,
         out_len: usize,
     ) -> Result<Vec<u8>, String> {
-        let mut out = Vec::with_capacity(out_len);
+        // `out_len` may be an untrusted declared stream size: reserve
+        // only a bounded starter capacity and grow with real output.
+        let mut out = Vec::with_capacity(out_len.min(1 << 20));
         for _ in 0..out_len {
             let sym = self.decode_symbol(rc);
             if sym < 0 {

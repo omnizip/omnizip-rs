@@ -102,8 +102,12 @@ impl IsoReader {
         prefix: &str,
         joliet: bool,
     ) -> Result<(), ArchiveError> {
-        let start = dir.location as usize * SECTOR_SIZE;
-        let end = start + dir.data_length as usize;
+        let start = (dir.location as usize)
+            .checked_mul(SECTOR_SIZE)
+            .ok_or_else(|| ArchiveError::InvalidArchive("iso: directory extent overflow".into()))?;
+        let end = start
+            .checked_add(dir.data_length as usize)
+            .ok_or_else(|| ArchiveError::InvalidArchive("iso: directory extent overflow".into()))?;
         let dir_data = self
             .data
             .get(start..end)
@@ -200,7 +204,9 @@ impl ArchiveReader for IsoReader {
                 .get(index)
                 .ok_or_else(|| ArchiveError::InvalidArchive(format!("iso: no entry {index}")))?;
             (
-                r.location as usize * SECTOR_SIZE,
+                (r.location as usize)
+                    .checked_mul(SECTOR_SIZE)
+                    .ok_or_else(|| ArchiveError::InvalidArchive("iso: extent overflow".into()))?,
                 r.data_length as usize,
                 r.is_directory(),
             )
@@ -208,10 +214,31 @@ impl ArchiveReader for IsoReader {
         if is_dir {
             return Ok(Vec::new());
         }
+        let end = location
+            .checked_add(length)
+            .ok_or_else(|| ArchiveError::InvalidArchive("iso: extent overflow".into()))?;
         self.data
-            .get(location..location + length)
+            .get(location..end)
             .map(<[u8]>::to_vec)
             .ok_or_else(|| ArchiveError::InvalidArchive("iso: file extent out of bounds".into()))
+    }
+
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &crate::archive_core::security::SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let limit = budget.remaining_stream_limit(policy);
+        let (name, declared) = {
+            let r = self
+                .entries
+                .get(index)
+                .ok_or_else(|| ArchiveError::InvalidArchive(format!("iso: no entry {index}")))?;
+            (r.full_path.clone(), u64::from(r.data_length))
+        };
+        crate::archive_core::ensure_within_limit(&name, declared, limit)?;
+        self.read_entry(index)
     }
 }
 

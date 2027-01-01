@@ -198,10 +198,28 @@ pub fn compress(input: &[u8], options: &GzipOptions) -> Result<Vec<u8>, ArchiveE
 /// [`ArchiveError::InvalidArchive`] on malformed structure and
 /// [`ArchiveError::Checksum`] on trailer mismatch.
 pub fn decompress(input: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    decompress_inner(input, None)
+}
+
+/// Like [`decompress`] but refuses to produce more than `max_output`
+/// bytes across all members, bounding expansion before allocation
+/// (bounded archive reads — RPM payloads, XAR entries, ...).
+///
+/// # Errors
+///
+/// [`ArchiveError::InvalidArchive`] on malformed structure,
+/// [`ArchiveError::Checksum`] on trailer mismatch, or
+/// [`ArchiveError::Security`] when the output would exceed `max_output`.
+pub fn decompress_with_limit(input: &[u8], max_output: usize) -> Result<Vec<u8>, ArchiveError> {
+    decompress_inner(input, Some(max_output))
+}
+
+fn decompress_inner(input: &[u8], max_output: Option<usize>) -> Result<Vec<u8>, ArchiveError> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while cursor < input.len() {
-        let member_end = decompress_member(input, cursor, &mut out)?;
+        let remaining = max_output.map(|cap| cap.saturating_sub(out.len()));
+        let member_end = decompress_member(input, cursor, &mut out, remaining)?;
         cursor = member_end;
     }
     Ok(out)
@@ -213,8 +231,29 @@ pub fn decompress(input: &[u8]) -> Result<Vec<u8>, ArchiveError> {
 ///
 /// As [`decompress`].
 pub fn decompress_with_metadata(input: &[u8]) -> Result<(GzipMetadata, Vec<u8>), ArchiveError> {
+    decompress_with_metadata_inner(input, None)
+}
+
+/// Like [`decompress_with_metadata`] but bounded by `max_output`
+/// decompressed bytes (bounded single-file reads).
+///
+/// # Errors
+///
+/// As [`decompress`], plus [`ArchiveError::Security`] when the output
+/// would exceed `max_output`.
+pub fn decompress_with_metadata_and_limit(
+    input: &[u8],
+    max_output: usize,
+) -> Result<(GzipMetadata, Vec<u8>), ArchiveError> {
+    decompress_with_metadata_inner(input, Some(max_output))
+}
+
+fn decompress_with_metadata_inner(
+    input: &[u8],
+    max_output: Option<usize>,
+) -> Result<(GzipMetadata, Vec<u8>), ArchiveError> {
     let mut out = Vec::new();
-    let end = decompress_member(input, 0, &mut out)?;
+    let end = decompress_member(input, 0, &mut out, max_output)?;
     if end != input.len() {
         return Err(ArchiveError::InvalidArchive(
             "trailing bytes after single gzip member".into(),
@@ -224,7 +263,12 @@ pub fn decompress_with_metadata(input: &[u8]) -> Result<(GzipMetadata, Vec<u8>),
     Ok((meta, out))
 }
 
-fn decompress_member(input: &[u8], start: usize, out: &mut Vec<u8>) -> Result<usize, ArchiveError> {
+fn decompress_member(
+    input: &[u8],
+    start: usize,
+    out: &mut Vec<u8>,
+    max_output: Option<usize>,
+) -> Result<usize, ArchiveError> {
     let ((meta, flags), mut data_offset) = parse_header_at(input, start)?;
 
     let _ = meta;
@@ -254,7 +298,7 @@ fn decompress_member(input: &[u8], start: usize, out: &mut Vec<u8>) -> Result<us
     // its end with a bounds search using the known ISIZE/CRC check at
     // candidate positions.
     let tail = &input[data_offset..];
-    let (decompressed, consumed) = inflate_prefix(tail, out)?;
+    let (decompressed, consumed) = inflate_prefix(tail, out, max_output)?;
 
     let _ = flags;
     let trailer_at = data_offset + consumed;
@@ -280,18 +324,42 @@ fn decompress_member(input: &[u8], start: usize, out: &mut Vec<u8>) -> Result<us
 
 /// Inflate the raw DEFLATE stream at the front of `input`, appending
 /// the output to `out` and returning `(output, consumed_input_bytes)`.
-fn inflate_prefix(input: &[u8], out: &mut Vec<u8>) -> Result<(Vec<u8>, usize), ArchiveError> {
+fn inflate_prefix(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    max_output: Option<usize>,
+) -> Result<(Vec<u8>, usize), ArchiveError> {
     // The hint only sizes the first allocation; inflate's expansion
     // cap (1032× the input) is unreachable by valid streams, so one
     // pass suffices — corrupt input fails fast with a real error
     // instead of retrying with ever-larger buffers.
     let hint = (input.len() * 4).max(64);
-    match crate::libdeflate::inflate::inflate_with_consumed(input, hint) {
+    let result = match max_output {
+        Some(limit) => {
+            crate::libdeflate::inflate::inflate_with_consumed_limit(input, hint, Some(limit))
+        }
+        None => crate::libdeflate::inflate::inflate_with_consumed(input, hint),
+    };
+    match result {
         Ok((data, consumed)) => {
+            if let Some(limit) = max_output {
+                if data.len() > limit {
+                    return Err(ArchiveError::Security(format!(
+                        "gzip output exceeds the {limit}-byte read limit"
+                    )));
+                }
+            }
             out.extend_from_slice(&data);
             Ok((data, consumed))
         }
-        Err(e) => Err(ArchiveError::InvalidArchive(format!("inflate: {e}"))),
+        Err(e) => {
+            let msg = e.to_string();
+            if max_output.is_some() && msg.contains("-byte limit") {
+                Err(ArchiveError::Security(format!("gzip: {msg}")))
+            } else {
+                Err(ArchiveError::InvalidArchive(format!("inflate: {e}")))
+            }
+        }
     }
 }
 

@@ -93,6 +93,11 @@ struct DecodeConfig {
     /// LZMA2 continuation chunks measure their per-chunk output, not
     /// the cumulative total across all chunks.
     start_output_len: usize,
+    /// Hard cap on bytes produced by this call. Exceeding it is an
+    /// error (never a silent truncation); bounded reads pass the
+    /// remaining policy allowance here so a lying size header or an
+    /// unknown-size EOPM stream cannot expand past it.
+    max_output: Option<u64>,
 }
 
 impl Lzma1Decoder {
@@ -242,6 +247,7 @@ impl Lzma1Decoder {
             uncompressed_size: Some(uncompressed_size),
             allow_eopm: false,
             start_output_len: output.len(),
+            max_output: None,
         };
         let mut range_decoder = RangeDecoder::new(input)?;
         self.run_decode_loop(&mut range_decoder, output, cfg)?;
@@ -293,6 +299,7 @@ impl Lzma1Decoder {
             uncompressed_size,
             allow_eopm,
             start_output_len: 0,
+            max_output: None,
         };
 
         // Fresh per-decode state.
@@ -315,6 +322,61 @@ impl Lzma1Decoder {
         }
 
         Ok((output, consumed))
+    }
+
+    /// Decode `input` as an LZMA1 stream with a hard output cap.
+    ///
+    /// - A declared `uncompressed_size` above `max_output` is rejected
+    ///   before decoding.
+    /// - An unknown-size (EOPM) stream is decoded until EOPM but fails
+    ///   as soon as output would exceed `max_output` (at most one match
+    ///   length of overshoot, never unbounded growth).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LzmaError::Corrupt`] on truncation, invalid distance,
+    /// EOPM-where-not-allowed, a known-size mismatch, or when the
+    /// output would exceed `max_output`.
+    pub fn decode_with_limit(
+        &mut self,
+        input: &[u8],
+        uncompressed_size: Option<u64>,
+        allow_eopm: bool,
+        max_output: u64,
+    ) -> Result<Vec<u8>, LzmaError> {
+        if let Some(target) = uncompressed_size {
+            if target > max_output {
+                return Err(LzmaError::Corrupt {
+                    reason: format!(
+                        "LZMA declared size {target} exceeds the {max_output}-byte limit"
+                    ),
+                });
+            }
+        }
+        if let Some(0) = uncompressed_size {
+            return Ok(Vec::new());
+        }
+
+        let cfg = DecodeConfig {
+            uncompressed_size,
+            allow_eopm,
+            start_output_len: 0,
+            max_output: Some(max_output),
+        };
+        self.reset_state();
+        let mut range_decoder = RangeDecoder::new(input)?;
+        let mut output: Vec<u8> = Vec::new();
+        self.run_decode_loop(&mut range_decoder, &mut output, cfg)?;
+
+        if let Some(target) = cfg.uncompressed_size {
+            let actual = output.len() as u64;
+            if actual != target {
+                return Err(LzmaError::Corrupt {
+                    reason: format!("decoded size mismatch: expected {target}, got {actual}"),
+                });
+            }
+        }
+        Ok(output)
     }
 
     /// The inner decode loop, shared by [`Self::decode`] (standalone)
@@ -342,14 +404,29 @@ impl Lzma1Decoder {
 
             if is_match == 0 {
                 self.decode_literal(range_decoder, output)?;
+                Self::check_max_output(output, cfg)?;
             } else {
                 let eos = self.decode_match(range_decoder, output, pos_state, cfg)?;
                 if eos {
                     break;
                 }
+                Self::check_max_output(output, cfg)?;
             }
         }
 
+        Ok(())
+    }
+
+    /// Reject output that grew past the call's hard `max_output` cap.
+    fn check_max_output(output: &[u8], cfg: DecodeConfig) -> Result<(), LzmaError> {
+        if let Some(cap) = cfg.max_output {
+            let produced = (output.len() - cfg.start_output_len) as u64;
+            if produced > cap {
+                return Err(LzmaError::Corrupt {
+                    reason: format!("LZMA output exceeds the {cap}-byte limit"),
+                });
+            }
+        }
         Ok(())
     }
 

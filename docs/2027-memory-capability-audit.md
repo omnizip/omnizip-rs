@@ -223,3 +223,86 @@ section-level optimization target.
   remaining ZIP/7z/RAR boundaries only with fixture corpora and bounded
   designs; keep the existing scoping document honest.
 
+
+## Reader pre-allocation bounds (issue #1088)
+
+Status 2027-01-01: declared-size, ratio and decoder output bounds are
+enforced before allocation across the archive readers used by extraction,
+and `ArchiveReader::extract_to` / `extract_parallel` (plus the recursive
+`extraction::walker`) now pre-validate every entry's declared size and
+the archive-wide ratio before any `read_entry` call.
+
+### Shared contract
+
+- `ArchiveReader::read_entry_bounded(index, policy, budget)` is the
+  budgeted read seam used by `extract_to` and the walker; it receives
+  the remaining per-entry / total / ratio allowance from
+  `ExtractionBudget::remaining_stream_limit`. Readers that can bound
+  decode before allocation override it and pass the cap into their
+  decoders. `ParallelReader::read_entry_shared_bounded` is the parallel
+  equivalent; `extract_parallel` pre-validates entries with the same
+  pre-pass.
+- `ArchiveReader::set_extraction_policy(policy)` lets `extract_to`
+  announce the policy before `entries()` so readers whose metadata or
+  payload is decoded while listing (RPM, XAR, 7z headers) bound that
+  work too.
+- `prepare_extraction` (shared by `extract_to` / `extract_parallel`)
+  checks every data entry's declared size against `max_entry_size`
+  (`check_decompression_budget`), sums declared sizes against
+  `max_total_size`, and checks the declared archive-wide ratio whenever
+  every data entry records a compressed size. The walker's
+  `extract_entries` performs the same cumulative pre-pass.
+- `SecurityPolicy::stream_output_limit(compressed_bytes)` computes the
+  stream cap (per-entry, total and ratio allowance) for whole-stream
+  decoders whose metadata/payload must expand before entries are known.
+
+### Per-format enforcement
+
+| Format | Pre-allocation / decoder enforcement |
+|---|---|
+| ZIP | Existing bounded policy (`from_bytes_with_policy` / `set_policy`) plus `read_entry_bounded` with an explicit decoder cap; declared size and compressed payload cap checked before decode; symlink-target listing decode capped at 64 KiB when no policy; `extract_to`/`extract_parallel` pre-pass. |
+| 7z | Encoded metadata header capped at 64 MiB (tightened by policy when `from_bytes_with_policy` / walker are used); user folders decode bounded by the remaining total budget AND the sum of declared entry sizes (`decode_folder_uncached` / `decode_folder_with_limit`); coder-level caps: LZMA1 `decode_with_limit`, LZMA2 `decode_lzma2_stream_with_limit`, BZIP2 `decompress_framed_with_limit`, DEFLATE `inflate_with_limit`, PPMd model arena capped at 64 MiB and unpack size checked, AES/BCJ2 packed input capped, copy/filter output checked. |
+| RAR4 / RAR5 | Declared entry size, packed payload cap and window size are checked against the remaining read limit before allocation; decoder output cannot exceed the declared size; `read_mini`/window/out pre-reserves capped; solid prefixes bound every entry decoded along the way. |
+| XAR | Compressed TOC decode bounded at 64 MiB (or the policy stream limit in `from_bytes_with_policy`); entry gzip/bzip2/lzma/xz decode uses limited codecs; declared size and compressed payload cap checked before heap decode. |
+| RPM | Payload decompression (gzip/bzip2/xz/zstd/raw) bounded by `stream_output_limit` via `set_extraction_policy` / `from_bytes_with_policy`; `read_entry_bounded` checks the stored payload entry size. |
+| OLE / MSI | `read_mini` no longer pre-reserves the untrusted directory size; stream reads stop at `entry.size`; `read_stream_with_limit` and `read_entry_bounded` reject declared sizes over the budget before reading sectors; MSI delegates to its OLE reader. |
+| CAB | `folder_output_length` validated against the remaining budget before decode; `folder_stream_with_limit` / `extract_all_with_limit` / `extract_file_with_limit` cap declared folder length and decoder output; MSZIP already limited; LZX/Quantum initial reserves capped at 64 KiB; walker CAB/MSI paths use the limited APIs. |
+| CHM | `decode_section1_limited` checks the declared uncompressed length before LZX decode; `extract_file_with_limit` / `extract_all_with_limit` check per-file lengths and cap the section stream; LZX window validated 15..=21; initial reserves capped. |
+| LIT | `section_data_limited` checks the declared section length before LZX decode; `extract_file_with_limit` checks entry size and caps the section stream; LZX window validated; initial reserves capped. |
+| HLP | QuickHelp topic output length is a u16 (≤ 64 KiB); `zeck_lz77_decompress` no longer pre-reserves a caller-declared `output_size` (reserve bounded by input expansion and 1 MiB); WinHelp file extraction slices the archive buffer only. |
+| TAR / CPIO / ISO / LHA / WARC / ar / mtree | In-memory readers keep spans bounded by the archive buffer (checked arithmetic, no silent truncation); `read_entry_bounded` rejects declared sizes over the budget before cloning/decoding; LHA decode stops at the declared target; mtree has no payload decoder. |
+| PAR2 | `verify_file` / `repair_file` reject a block size that dwarfs the available payload (zero-padding bound); `reconstruct` requires recovery blocks at least `block_size`; `repair_file` no longer reserves the declared file length and rejects a length beyond its slice geometry; packet parsing bounds-checks lengths. |
+| Single-file codecs | gzip (`decompress_with_limit`, metadata variant), bzip2, xz, zstd, lzma-alone and lzfse have limited decode wrappers; RPM/XAR and `ozip` single-file views use them. |
+
+### Remaining exceptions (documented boundaries)
+
+- Legacy unbounded entry points (`ZipReader::from_bytes`,
+  `SevenZipReader::from_bytes`, `Rar4Reader::read_entry`,
+  `Rar5Reader::read_entry`, `XarReader::read_entry`,
+  `RpmReader::from_bytes`, `Cabinet::folder_stream`,
+  `Chm::extract_all`, `Lit::section_data`) remain permissive for API
+  compatibility; the policy-aware extraction and `*_with_limit` /
+  `*_bounded` APIs are the memory-bounded surface. `ozip` installs the
+  default policy on RPM readers and bounds its single-file views.
+- Archive-wide ratio checks require recorded compressed sizes; TAR,
+  RAR4/5, ISO and OLE entries do not record them, so those formats rely
+  on declared per-entry/total caps plus decoder-level output bounds and
+  the input-relative stream cap where a stream size is known.
+- Solid 7z/RAR folders decode a whole block at once; peak memory equals
+  the folder size, bounded by the remaining archive-wide total budget and
+  the declared entry sum.
+- Block codecs may overshoot an output cap by at most one internal block
+  before rejecting (bzip2 ≤ 900 KiB, zstd ≤ 128 KiB, LZMA match ≤ 273
+  bytes, DEFLATE 1032× input safety bound).
+- `.lzip` and the legacy OAB/InstallShield readers keep structural
+  ratio/initial-reserve guards but are not wired to `SecurityPolicy`
+  (LZIP single-file decompression remains one-shot unbounded; OAB caps
+  its initial reserve at 64 KiB; InstallShield rejects declared LZX
+  expansion beyond 1024× the compressed payload + 1 MiB).
+- PAR2 is a parity/repair API rather than an archive reader and has no
+  `SecurityPolicy` parameter; its bounds are evidence-based (block size
+  vs actual payload, recovery block length).
+- `format_support::streaming::StreamParser` gained `new_with_limit`
+  (CAB/CHM use the limited extractors) and `extract_streaming` no longer
+  duplicates each file into a second buffer; `new` keeps the legacy
+  unbounded behavior for compatibility.

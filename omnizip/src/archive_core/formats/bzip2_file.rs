@@ -24,6 +24,21 @@ pub fn compress(input: &[u8], level: u8) -> Result<Vec<u8>, ArchiveError> {
 ///
 /// [`ArchiveError::InvalidArchive`] on malformed input.
 pub fn decompress(input: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    decompress_inner(input, None)
+}
+
+/// Like [`decompress`] but refuses to produce more than `max_output`
+/// bytes across all streams (bounded archive reads).
+///
+/// # Errors
+///
+/// [`ArchiveError::InvalidArchive`] on malformed input, or
+/// [`ArchiveError::Security`] when the output would exceed `max_output`.
+pub fn decompress_with_limit(input: &[u8], max_output: usize) -> Result<Vec<u8>, ArchiveError> {
+    decompress_inner(input, Some(max_output))
+}
+
+fn decompress_inner(input: &[u8], max_output: Option<usize>) -> Result<Vec<u8>, ArchiveError> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while cursor < input.len() {
@@ -43,8 +58,21 @@ pub fn decompress(input: &[u8]) -> Result<Vec<u8>, ArchiveError> {
         if member.is_empty() {
             break;
         }
-        let data = crate::bzip2::decompress_framed(member)
-            .map_err(|e| ArchiveError::InvalidArchive(format!("bzip2: {e}")))?;
+        let data = match max_output {
+            Some(cap) => {
+                let remaining = cap.saturating_sub(out.len());
+                crate::bzip2::decompress_framed_with_limit(member, remaining).map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("-byte limit") {
+                        ArchiveError::Security(format!("bzip2: {msg}"))
+                    } else {
+                        ArchiveError::InvalidArchive(format!("bzip2: {e}"))
+                    }
+                })?
+            }
+            None => crate::bzip2::decompress_framed(member)
+                .map_err(|e| ArchiveError::InvalidArchive(format!("bzip2: {e}")))?,
+        };
         out.extend_from_slice(&data);
         cursor += member_end;
     }

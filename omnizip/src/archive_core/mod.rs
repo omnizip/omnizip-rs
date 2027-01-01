@@ -165,6 +165,49 @@ pub trait ArchiveReader {
     /// Read one entry's uncompressed bytes (`entries()[index]`).
     fn read_entry(&mut self, index: usize) -> Result<Vec<u8>, ArchiveError>;
 
+    /// Announce the extraction policy before [`Self::entries`] runs.
+    ///
+    /// Readers whose metadata/payload is decoded while listing entries
+    /// (RPM's compressed CPIO payload, XAR's compressed TOC, 7z's
+    /// encoded header) use this to bound that decode with the same
+    /// policy the extraction enforces. Stateless readers keep the
+    /// no-op default.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::Security`] when the supplied policy refuses the
+    /// archive's declared metadata.
+    fn set_extraction_policy(
+        &mut self,
+        policy: &security::SecurityPolicy,
+    ) -> Result<(), ArchiveError> {
+        let _ = policy;
+        Ok(())
+    }
+
+    /// Read one entry under the extraction budget: reject a declared or
+    /// decoded size over the remaining per-entry / total / ratio
+    /// allowance. Readers that can bound decoding before allocation
+    /// override this method to pass the limit into their decoders; the
+    /// default is a post-read guard for readers whose decode is already
+    /// bounded by the archive buffer.
+    ///
+    /// # Errors
+    ///
+    /// Reader-specific decode errors, or [`ArchiveError::Security`]
+    /// when the entry exceeds the remaining budget.
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &security::SecurityPolicy,
+        budget: &security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let limit = budget.remaining_stream_limit(policy);
+        let data = self.read_entry(index)?;
+        ensure_within_limit(&format!("entry {index}"), data.len() as u64, limit)?;
+        Ok(data)
+    }
+
     /// Extract every entry under `output_dir`, guarded by `policy`.
     /// Security lives here — no format re-implements it.
     fn extract_to(
@@ -172,6 +215,7 @@ pub trait ArchiveReader {
         output_dir: &Path,
         policy: &security::SecurityPolicy,
     ) -> Result<(), ArchiveError> {
+        self.set_extraction_policy(policy)?;
         let entries = self.entries()?;
         let (sanitized, budget) = prepare_extraction(&entries, policy)?;
         // Serialized path through the SHARED security helper — the
@@ -189,7 +233,7 @@ pub trait ArchiveReader {
             if matches!(entry.kind, EntryKind::Directory | EntryKind::Symlink(_)) {
                 write_entry_secured(output_dir, policy, &budget, safe, entry, None)?;
             } else {
-                let data = self.read_entry(index)?;
+                let data = self.read_entry_bounded(index, policy, &budget)?;
                 write_entry_secured(output_dir, policy, &budget, safe, entry, Some(&data))?;
             }
         }
@@ -204,13 +248,38 @@ pub trait ArchiveReader {
     }
 }
 
+/// Reject a read whose declared or decoded size exceeds `limit`
+/// (the remaining allowance computed by
+/// [`security::ExtractionBudget::remaining_stream_limit`]).
+pub fn ensure_within_limit(what: &str, bytes: u64, limit: Option<u64>) -> Result<(), ArchiveError> {
+    if let Some(limit) = limit {
+        if bytes > limit {
+            return Err(ArchiveError::Security(format!(
+                "{what} needs {bytes} bytes, over the {limit}-byte budget"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Largest compressed payload a bounded read will buffer for an entry
+/// whose uncompressed output is capped at `limit`: compression overhead
+/// (stored blocks, frame headers, encryption) is well under 2× plus
+/// 1 MiB, so anything larger cannot legitimately decode under the cap
+/// and is rejected before allocation.
+#[must_use]
+pub fn compressed_payload_cap(limit: u64) -> u64 {
+    limit.saturating_mul(2).saturating_add(1 << 20)
+}
+
 /// Entry-name pre-pass shared by [`ArchiveReader::extract_to`] and
 /// [`extract_parallel`]: charges the entry count, sanitizes every name,
-/// and enforces the duplicate-path / case-collision rules BEFORE any
-/// filesystem write. Returns the sanitized name per entry (`None` for
-/// root-denoting entries to skip) and the shared budget, armed with
-/// the archive's declared compressed size when every data entry
-/// records one.
+/// enforces the duplicate-path / case-collision rules, and validates
+/// every declared entry size and the archive-wide declared ratio BEFORE
+/// any payload is decoded or any filesystem write happens. Returns the
+/// sanitized name per entry (`None` for root-denoting entries to skip)
+/// and the shared budget, armed with the archive's declared compressed
+/// size when every data entry records one.
 pub(crate) fn prepare_extraction(
     entries: &[ArchiveEntry],
     policy: &security::SecurityPolicy,
@@ -220,6 +289,7 @@ pub(crate) fn prepare_extraction(
     let mut tracker = security::PathCollisionTracker::new();
     let mut sanitized = Vec::with_capacity(entries.len());
     let mut compressed_total = Some(0u64);
+    let mut declared_total = 0u64;
     for entry in entries {
         let safe = policy.sanitize_entry(&entry.name)?;
         if let Some(path) = &safe {
@@ -232,6 +302,10 @@ pub(crate) fn prepare_extraction(
             // Control entries produce no decompressed payload; their
             // compressed size is not part of the ratio denominator.
         } else {
+            if let Some(declared) = entry.size {
+                policy.check_decompression_budget(declared, entry)?;
+                declared_total = declared_total.saturating_add(declared);
+            }
             match (entry.compressed_size, compressed_total.as_mut()) {
                 (Some(compressed), Some(total)) => {
                     *total = total.saturating_add(compressed);
@@ -241,7 +315,15 @@ pub(crate) fn prepare_extraction(
         }
         sanitized.push(safe);
     }
+    if let Some(cap) = policy.max_total_size {
+        if declared_total > cap {
+            return Err(ArchiveError::Security(format!(
+                "archive declares {declared_total} decompressed bytes, over the {cap}-byte budget"
+            )));
+        }
+    }
     if let Some(total) = compressed_total {
+        policy.check_ratio(declared_total, total)?;
         budget.set_input_bytes(total);
     }
     Ok((sanitized, budget))
@@ -324,6 +406,28 @@ pub trait ParallelReader {
     ///
     /// Reader-specific decode errors.
     fn read_entry_shared(&self, index: usize) -> Result<Vec<u8>, ArchiveError>;
+
+    /// [`ParallelReader::read_entry_shared`] under the extraction
+    /// budget: reject a declared or decoded size over the remaining
+    /// allowance. Readers whose decode can be bounded before allocation
+    /// override this (ZIP passes the limit into its decoders); the
+    /// default is a post-read guard.
+    ///
+    /// # Errors
+    ///
+    /// Reader-specific decode errors, or [`ArchiveError::Security`]
+    /// when the entry exceeds the remaining budget.
+    fn read_entry_shared_bounded(
+        &self,
+        index: usize,
+        policy: &security::SecurityPolicy,
+        budget: &security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let limit = budget.remaining_stream_limit(policy);
+        let data = self.read_entry_shared(index)?;
+        ensure_within_limit(&format!("entry {index}"), data.len() as u64, limit)?;
+        Ok(data)
+    }
 }
 
 /// Parallel extraction for [`ParallelReader`] readers: entries
@@ -380,7 +484,7 @@ pub fn extract_parallel<R: ParallelReader + Sync>(
             let Some(safe) = sanitized[index].as_deref() else {
                 continue;
             };
-            let data = reader.read_entry_shared(index)?;
+            let data = reader.read_entry_shared_bounded(index, policy, &budget)?;
             write_entry_secured(
                 output_dir,
                 policy,
@@ -416,7 +520,7 @@ pub fn extract_parallel<R: ParallelReader + Sync>(
                             continue;
                         };
                         *slot = reader
-                            .read_entry_shared(index)
+                            .read_entry_shared_bounded(index, policy, budget_ref)
                             .and_then(|data| {
                                 write_entry_secured(
                                     output_dir,

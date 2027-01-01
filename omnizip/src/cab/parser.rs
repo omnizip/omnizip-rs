@@ -332,19 +332,58 @@ impl Cabinet {
         Ok(blocks)
     }
 
+    /// Output length a folder decoder is asked to produce: the highest
+    /// declared `folder_offset + size` among its files (saturating).
+    pub fn folder_output_length(&self, folder_index: usize) -> Result<u64> {
+        let folder = self.folders.get(folder_index).ok_or(Error::OutOfRange {
+            kind: "folder",
+            index: folder_index,
+            count: self.folders.len(),
+        })?;
+        let _ = folder;
+        Ok(self
+            .files
+            .iter()
+            .filter(|f| usize::from(f.folder_index) == folder_index)
+            .map(|f| u64::from(f.folder_offset).saturating_add(u64::from(f.size)))
+            .max()
+            .unwrap_or(0))
+    }
+
     /// Decompress and return the full folder stream (all data blocks
     /// concatenated).
     pub fn folder_stream(&self, folder_index: usize) -> Result<Vec<u8>> {
-        self.folder_stream_with_salvage(folder_index, false)
+        self.folder_stream_inner(folder_index, false, None)
     }
 
     /// Decode a folder stream in salvage mode: the LZX decoder tolerates
     /// truncated or corrupt streams and returns what it could decode.
     pub fn folder_stream_salvage(&self, folder_index: usize) -> Result<Vec<u8>> {
-        self.folder_stream_with_salvage(folder_index, true)
+        self.folder_stream_inner(folder_index, true, None)
     }
 
-    fn folder_stream_with_salvage(&self, folder_index: usize, salvage: bool) -> Result<Vec<u8>> {
+    /// [`Self::folder_stream`] with a hard output cap. The folder's
+    /// declared output length and the decoder output are both checked
+    /// against `max_output` before/while allocating.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::folder_stream`], plus an error when the declared
+    /// folder length exceeds `max_output`.
+    pub fn folder_stream_with_limit(
+        &self,
+        folder_index: usize,
+        max_output: u64,
+    ) -> Result<Vec<u8>> {
+        self.folder_stream_inner(folder_index, false, Some(max_output))
+    }
+
+    fn folder_stream_inner(
+        &self,
+        folder_index: usize,
+        salvage: bool,
+        max_output: Option<u64>,
+    ) -> Result<Vec<u8>> {
         let folder = self.folders.get(folder_index).ok_or(Error::OutOfRange {
             kind: "folder",
             index: folder_index,
@@ -357,14 +396,41 @@ impl Cabinet {
             .files
             .iter()
             .filter(|f| usize::from(f.folder_index) == folder_index)
-            .map(|f| f.folder_offset as usize + f.size as usize)
+            .map(|f| u64::from(f.folder_offset).saturating_add(u64::from(f.size)))
             .max()
             .unwrap_or(0);
+        let output_length = usize::try_from(output_length).map_err(|_| Error::InvalidField {
+            field: "CAB folder output length",
+            value: u32::MAX,
+        })?;
+        if let Some(limit) = max_output {
+            if output_length as u64 > limit {
+                return Err(Error::Parse(format!(
+                    "cab folder {folder_index} declares {output_length} bytes, over the {limit}-byte read limit"
+                )));
+            }
+        }
         match folder.method {
-            CompressionMethod::None => Ok(payloads.into_iter().flatten().collect()),
+            CompressionMethod::None => {
+                let mut out = Vec::new();
+                for payload in payloads {
+                    if let Some(limit) = max_output {
+                        if (out.len() as u64).saturating_add(payload.len() as u64) > limit {
+                            return Err(Error::Parse(format!(
+                                "cab folder {folder_index} exceeds the {limit}-byte read limit"
+                            )));
+                        }
+                    }
+                    out.extend_from_slice(&payload);
+                }
+                Ok(out)
+            }
             CompressionMethod::MsZip => {
                 let refs: Vec<&[u8]> = payloads.iter().map(|p| p.as_slice()).collect();
-                super::mszip::decode_folder_limited(&refs, output_length)
+                let cap = max_output
+                    .map(|l| usize::try_from(l).unwrap_or(usize::MAX).min(output_length))
+                    .unwrap_or(output_length);
+                super::mszip::decode_folder_limited(&refs, cap)
             }
             CompressionMethod::Lzx => {
                 let concatenated = payloads.concat();
@@ -467,12 +533,25 @@ impl Cabinet {
 
     /// Extract one file by record index: slice the folder stream.
     pub fn extract_file(&self, index: usize) -> Result<Vec<u8>> {
+        self.extract_file_inner(index, None)
+    }
+
+    /// [`Self::extract_file`] with a hard cap on the decoded folder
+    /// stream (and therefore on the returned file).
+    pub fn extract_file_with_limit(&self, index: usize, max_output: u64) -> Result<Vec<u8>> {
+        self.extract_file_inner(index, Some(max_output))
+    }
+
+    fn extract_file_inner(&self, index: usize, max_output: Option<u64>) -> Result<Vec<u8>> {
         let file = self.files.get(index).ok_or(Error::OutOfRange {
             kind: "file",
             index,
             count: self.files.len(),
         })?;
-        let stream = self.folder_stream(file.folder as usize)?;
+        let stream = match max_output {
+            Some(limit) => self.folder_stream_with_limit(file.folder as usize, limit)?,
+            None => self.folder_stream(file.folder as usize)?,
+        };
         let start = file.folder_offset as usize;
         let end = start
             .checked_add(file.size as usize)
@@ -486,6 +565,57 @@ impl Cabinet {
             .ok_or(Error::UnexpectedEof {
                 what: "file data inside folder stream",
             })
+    }
+
+    /// [`Self::extract_all`] with a hard cap on each decoded folder
+    /// stream (`None` keeps the legacy unbounded behavior).
+    pub fn extract_all_with_limit(&self, max_output: Option<u64>) -> Result<Vec<(usize, Vec<u8>)>> {
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; self.files.len()];
+        for (folder_index, _folder) in self.folders.iter().enumerate() {
+            let indices: Vec<usize> = self
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| usize::from(f.folder) == folder_index)
+                .map(|(i, _)| i)
+                .collect();
+            if indices.is_empty() {
+                continue;
+            }
+            let stream = match max_output {
+                Some(limit) => self.folder_stream_with_limit(folder_index, limit)?,
+                None => self.folder_stream(folder_index)?,
+            };
+            for i in indices {
+                let file = &self.files[i];
+                let start = file.folder_offset as usize;
+                let end = start
+                    .checked_add(file.size as usize)
+                    .ok_or(Error::InvalidField {
+                        field: "folder_offset + size",
+                        value: file.size,
+                    })?;
+                let bytes = stream
+                    .get(start..end)
+                    .ok_or(Error::OutOfRange {
+                        kind: "folder stream range",
+                        index: end,
+                        count: stream.len(),
+                    })?
+                    .to_vec();
+                out[i] = Some(bytes);
+            }
+        }
+        out.into_iter()
+            .enumerate()
+            .map(|(i, bytes)| {
+                bytes.map(|b| (i, b)).ok_or(Error::OutOfRange {
+                    kind: "file",
+                    index: i,
+                    count: self.files.len(),
+                })
+            })
+            .collect()
     }
 
     /// Extract one file using salvage-mode folder decoding.

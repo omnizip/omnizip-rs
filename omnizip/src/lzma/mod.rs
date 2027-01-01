@@ -61,7 +61,7 @@ pub use coder::{
 };
 pub use constants::{COMPRESSION_LEVEL_MAX, COMPRESSION_LEVEL_MIN};
 pub use crc32::crc32;
-pub use decoder::{lzma_alone_decompress, Lzma1Decoder};
+pub use decoder::{lzma_alone_decompress, lzma_alone_decompress_with_limit, Lzma1Decoder};
 pub use dictionary::Dictionary;
 pub use encoder::alone::{
     lzma_alone_compress_with_options, LzmaOptions, ResetMode, LC_LP_SUM_MAX, MAX_DICT_SIZE, MAX_LC,

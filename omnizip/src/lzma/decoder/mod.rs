@@ -15,5 +15,5 @@
 pub mod alone;
 pub mod lzma1;
 
-pub use alone::lzma_alone_decompress;
+pub use alone::{lzma_alone_decompress, lzma_alone_decompress_with_limit};
 pub use lzma1::Lzma1Decoder;
