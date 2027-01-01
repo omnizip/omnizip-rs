@@ -49,6 +49,11 @@ automatically):
   stack and MD5, and the containers that use them pull them in)
 - **optional accelerators** — `simd-lpc`, `fft-acf`, `simd-delta`,
   `simd-huffman` (off by default; each implies its module)
+- **optional async I/O** — `tokio` (off by default and not part of
+  `all`): Tokio `AsyncRead`/`AsyncWrite` adapters for the gzip, raw
+  DEFLATE, Zstandard and TAR/ZIP streaming paths. Enabling it adds the
+  optional `tokio` dependency (`default-features = false`, features
+  `rt` and `sync`). See [Async I/O](#async-io-tokio-feature-opt-in).
 
 Codecs implement the `Codec` trait and register on a `CodecRegistry`;
 dispatch never branches per codec:
@@ -61,6 +66,45 @@ let codec = ZstdCodec::default();
 let compressed = codec.compress(data, CompressionLevel::new(3))?;
 assert_eq!(codec.decompress(&compressed, data.len() as u32)?, data);
 ```
+
+### Async I/O (`tokio` feature, opt-in)
+
+The default build is synchronous and runtime-agnostic: the core keeps
+`std::io` streaming readers and writers and pulls no async runtime. An
+opt-in Cargo feature, `tokio`, enables `omnizip::async_io`:
+
+```toml
+[dependencies]
+omnizip = { version = "0.21", features = ["tokio"] }
+```
+
+- **Async streaming decoders** over any `tokio::io::AsyncRead` — gzip
+  (`gzip_async_reader`), raw DEFLATE (`raw_deflate_async_reader`) and
+  Zstandard (`zstd_async_reader`) — decode incrementally with bounded
+  memory; decoding is CPU-bound and runs inline on the polling task.
+- **Async streaming encoders** over any `tokio::io::AsyncWrite` —
+  `GzipAsyncWriter`, `RawDeflateAsyncWriter` and `ZstdAsyncWriter` —
+  produce the same bytes as their synchronous streaming encoders and
+  finalize on `shutdown` / `finish`.
+- **Adapters for the synchronous streaming types** — `AsyncReadAdapter`
+  / `AsyncWriteAdapter` wrap, for example, `TarStreamReader` over
+  in-memory bytes, `ZipEntryStream` from a `ZipStreamReader`, or the
+  synchronous `GzipWriter`. These are in-memory / CPU-bound adapters;
+  TAR and ZIP streaming readers take synchronous sources, and TAR/ZIP
+  writers are in-memory builders (`finish_bytes`) with no async writer
+  adapter.
+- **Blocking-pool helpers** — `BlockingReader` / `BlockingWriter` move a
+  blocking `std::io::Read` / `Write` handle (e.g. `std::fs::File`) to one
+  `tokio::task::spawn_blocking` worker; `spawn_blocking_io` runs a
+  synchronous closure there. `async_io` does not claim non-blocking file
+  I/O: inline adapters call the synchronous operation on the calling
+  task.
+- **Cross-runtime parity** — the Python and Ruby bindings remain
+  synchronous (callers offload with `asyncio.to_thread` /
+  `run_in_executor` or Ruby threads), and the TypeScript package
+  provides buffering Web Streams wrappers. No async runtime dependency
+  is added to those bindings; the exact boundary is recorded in
+  [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ### The `ozip` CLI
 

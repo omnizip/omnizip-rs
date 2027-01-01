@@ -168,6 +168,7 @@ pub struct ChunkedStreamEncoder {
     chunk_size: usize,
     buf: Vec<u8>,
     out: Vec<u8>,
+    wrote_chunk: bool,
 }
 
 impl ChunkedStreamEncoder {
@@ -186,6 +187,7 @@ impl ChunkedStreamEncoder {
             chunk_size: chunk_size.max(1),
             buf: Vec::new(),
             out: Vec::new(),
+            wrote_chunk: false,
         }
     }
 
@@ -196,7 +198,20 @@ impl ChunkedStreamEncoder {
         let chunk = std::mem::take(&mut self.buf);
         let compressed = self.codec.compress(&chunk, self.level)?;
         self.out.extend_from_slice(&compressed);
+        self.wrote_chunk = true;
         Ok(())
+    }
+
+    /// Drain the compressed bytes completed so far, leaving the internal
+    /// output buffer empty. Lets streaming writers (the Tokio async
+    /// adapters) emit chunks as they fill instead of only at
+    /// [`finish`](StreamingEncoder::finish).
+    ///
+    /// The concatenation of every drained range plus the value returned by
+    /// `finish` is byte-identical to calling `finish` without draining.
+    #[must_use]
+    pub fn take_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.out)
     }
 }
 
@@ -208,13 +223,14 @@ impl StreamingEncoder for ChunkedStreamEncoder {
             let chunk: Vec<u8> = self.buf.drain(..self.chunk_size).collect();
             let compressed = self.codec.compress(&chunk, self.level)?;
             self.out.extend_from_slice(&compressed);
+            self.wrote_chunk = true;
         }
         Ok(())
     }
 
     fn finish(mut self) -> Result<Vec<u8>, OmnizipError> {
         self.flush_chunk()?;
-        if self.out.is_empty() {
+        if !self.wrote_chunk {
             // No input at all: an empty chunk still encodes (codecs'
             // empty-input behavior is part of their contract).
             return self.codec.compress(&[], self.level);
@@ -393,6 +409,28 @@ mod chunked_tests {
         let mut e = ChunkedStreamEncoder::new(Box::new(TaggedCodec), level, 64);
         let out = e.finish().unwrap();
         assert_eq!(out, TaggedCodec.compress(&[], level).unwrap());
+    }
+
+    #[test]
+    fn take_output_drains_without_changing_the_stream() {
+        let input = data(3000);
+        let level = CompressionLevel::default();
+        let baseline = {
+            let mut e = ChunkedStreamEncoder::new(Box::new(TaggedCodec), level, 1024);
+            e.write(&input).unwrap();
+            e.finish().unwrap()
+        };
+        let mut e = ChunkedStreamEncoder::new(Box::new(TaggedCodec), level, 1024);
+        e.write(&input[..1500]).unwrap();
+        let first = e.take_output();
+        assert!(!first.is_empty(), "one full chunk was completed");
+        e.write(&input[1500..]).unwrap();
+        let second = e.take_output();
+        let mut streamed = Vec::new();
+        streamed.extend_from_slice(&first);
+        streamed.extend_from_slice(&second);
+        streamed.extend_from_slice(&e.finish().unwrap());
+        assert_eq!(streamed, baseline);
     }
 }
 

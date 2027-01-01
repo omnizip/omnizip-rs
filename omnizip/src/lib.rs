@@ -26,6 +26,7 @@
 //! - extraction: [`extraction`] (recursive archive extraction)
 //! - infrastructure: [`codecs`], [`filters`], [`checksum`], [`crypto`],
 //!   [`format_support`]
+//! - optional async I/O (feature `tokio`, off by default): [`async_io`]
 
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]
@@ -38,6 +39,8 @@ pub mod format_support;
 pub mod ar;
 #[cfg(feature = "archive_core")]
 pub mod archive_core;
+#[cfg(feature = "tokio")]
+pub mod async_io;
 #[cfg(feature = "blosc")]
 pub mod blosc;
 #[cfg(feature = "brotli")]

@@ -119,6 +119,83 @@ The FFI mirrors this as an opaque writer handle
 0` preserves the compressed default, so older gem callers and newer
 dylibs stay compatible in both directions.
 
+## Async I/O adapters (feature `tokio`, opt-in)
+
+The core is synchronous and runtime-agnostic; async callers can always
+drive the synchronous streaming APIs on Tokio's blocking pool. Issue
+`omnizip-rs#1034` adds an opt-in `tokio` Cargo feature for first-class
+Tokio adapters. The feature is **not** part of the default feature list
+or `all`: enabling it is the only way the optional `tokio` dependency
+(`default-features = false`, features `rt` and `sync`; tokio plus
+`pin-project-lite`, no `mio`/`bytes`/proc-macro) enters the dependency
+graph. `#![forbid(unsafe_code)]` and the pure-Rust rule still hold.
+
+`omnizip::async_io` (`omnizip/src/async_io/`) has two execution models:
+
+- **Inline / CPU-bound adapters.** `StreamingDecoderReader<S, D>` drives
+  any `StreamingDecoder` from a `tokio::io::AsyncRead` source (32 KiB
+  input chunks, incremental bounded-memory output): `gzip_async_reader`,
+  `raw_deflate_async_reader`, `zstd_async_reader` (plus
+  `zstd_async_reader_with_max_window`). `GzipAsyncWriter`,
+  `RawDeflateAsyncWriter` and `ZstdAsyncWriter` implement `AsyncWrite`
+  over the synchronous streaming encoders (`GzipStreamingEncoder`,
+  `DeflateStreamingEncoder`, `ChunkedStreamEncoder`) and finalize the
+  stream on `poll_shutdown`, emitting bytes identical to the synchronous
+  encoders. `AsyncReadAdapter` / `AsyncWriteAdapter` wrap synchronous
+  `std::io::Read` / `Write` values — TAR's `TarStreamReader` (including
+  `&mut TarStreamReader` between `next_entry` calls), ZIP's
+  `ZipEntryStream`, `GzipWriter`. The synchronous call runs directly on
+  the polling task; this is in-memory / CPU-bound, not non-blocking file
+  I/O.
+- **Blocking-pool adapters.** `BlockingReader` / `BlockingWriter` move
+  ownership of a synchronous `std::io::Read` / `Write` handle to one
+  `tokio::task::spawn_blocking` worker (bounded channel for reads;
+  one in-flight write for writes) so blocking handles such as
+  `std::fs::File` never block runtime threads. `spawn_blocking_io`
+  awaits a synchronous closure on the blocking pool. A blocking `read`
+  in flight cannot be cancelled; dropping a `BlockingReader` closes its
+  channel and the worker exits after the current read.
+
+Explicit non-goals / boundaries:
+
+- No async-native TAR or ZIP parser and no `AsyncSeek`: `TarStreamReader`
+  and `ZipStreamReader` require synchronous `Read` / `Read + Seek`
+  sources. Either read the source into memory or drive the synchronous
+  reader on the blocking pool.
+- `TarWriter` and `ZipWriter` are in-memory builders (`finish_bytes`)
+  with no streaming `Write` API, so they have no async writer adapter.
+- No Tokio types leak into the default build: the module is
+  `#[cfg(feature = "tokio")]` and the optional dependency is gated by
+  `dep:tokio`. Tests live in `omnizip/tests/async_io.rs` behind
+  `#![cfg(feature = "tokio")]`; Tokio's `macros` and `io-util` features
+  are dev-dependencies only.
+
+## Streaming boundary across language bindings
+
+The language packages wrap the same engine; none of them adds an async
+runtime dependency.
+
+- **Rust (`omnizip`)** — synchronous `std::io` streaming readers and
+  writers (TAR, ZIP, gzip, raw DEFLATE, Zstandard) plus the opt-in
+  `tokio` adapters described above.
+- **TypeScript (`omnizip-ts`, WebAssembly)** — exposes Web Streams
+  wrappers in `npm/index.js`: `compressStream` / `decompressStream`,
+  `compressTransform` / `decompressTransform`, `createArchiveStream`,
+  `extractArchiveStream` and `extractRecursiveArchiveStream`. The wasm
+  engine's operations are one-shot in-memory calls, so the transforms
+  buffer the complete input before calling it: they add Web Streams
+  piping/backpressure over `fetch`/`File`/async-iterable sources, not
+  incremental codec state or reduced peak memory.
+- **Python (`omnizip-py`, PyO3)** — synchronous API (`compress`,
+  `decompress`, `compress_file`, `decompress_file`, `Archive`,
+  extraction helpers); callers offload to a thread with
+  `asyncio.to_thread` / `loop.run_in_executor`. No asyncio wrapper or
+  async I/O is provided.
+- **Ruby (`omnizip` gem, FFI cdylib)** — synchronous API plus the
+  chunked `Omnizip::Pipe::StreamCompressor` / `StreamDecompressor`
+  helpers over `IO`-like objects; callers use Ruby threads/fibers or
+  `IO.select` scheduling. No async gem dependency is added.
+
 ## Error types
 
 Each codec has its own error type (`LzmaError`, `Ppmd7Error`, etc.).
