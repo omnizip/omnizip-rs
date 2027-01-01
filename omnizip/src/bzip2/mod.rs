@@ -55,6 +55,20 @@ pub fn decompress_framed(input: &[u8]) -> Result<Vec<u8>, crate::codecs::Omnizip
     bz2::decompress::decompress_framed(input)
 }
 
+/// Like [`decompress_framed`] but refuses to produce more than
+/// `max_output` bytes (bounded archive reads; see [`zip`](crate::zip)).
+///
+/// # Errors
+///
+/// Returns [`omnizip::codecs::OmnizipError`] on malformed structure,
+/// CRC mismatch, or when the output would exceed `max_output`.
+pub fn decompress_framed_with_limit(
+    input: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, crate::codecs::OmnizipError> {
+    bz2::decompress::decompress_one_stream_with_limit(input, max_output).map(|(out, _)| out)
+}
+
 pub fn decompress_unknown_len(compressed: &[u8]) -> Result<Vec<u8>, crate::codecs::OmnizipError> {
     codec::decompress_all_blocks(compressed)
 }

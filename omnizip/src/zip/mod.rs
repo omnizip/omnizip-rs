@@ -8,6 +8,31 @@
 //! (whose encrypted payload decrypts to the real method, including method
 //! 99 = LZFSE). Method 91 (ZEE) is detected with an explicit
 //! `UnsupportedFeature` boundary.
+//!
+//! # Deterministic packages (IDML / EPUB)
+//!
+//! [`ZipWriter::package`] is a deterministic package writer for OCF
+//! containers: every entry gets the fixed DOS timestamp 1980-01-01
+//! 00:00:00 and fixed unix attributes, insertion order is preserved,
+//! per-entry methods are supported, and the stored-first `mimetype`
+//! rule is enforced. [`ZipWriter::add_mimetype`],
+//! [`ZipWriter::add_epub_mimetype`], [`ZipWriter::add_idml_mimetype`],
+//! [`ZipWriter::add_package_file`] and
+//! [`ZipWriter::add_package_file_with_method`] are the first-class
+//! package API — see `docs/zip-packages.md` for the full contract and
+//! the Arrolio / IDML / EPUB examples.
+//!
+//! # Bounded reads
+//!
+//! [`ZipReader::from_bytes_with_policy`] /
+//! [`ZipStreamReader::new_with_policy`] (and `set_policy`) apply the
+//! shared [`SecurityPolicy`](crate::archive_core::security::SecurityPolicy)
+//! caps — entry count, per-entry uncompressed size, total uncompressed
+//! size, compression ratio, duplicate and traversal rejection — at parse
+//! and decode time. Actual decompressed output is bounded inside the
+//! decoders (no unbounded preallocation), and streaming entry reads are
+//! capped chunk by chunk. The exact limits and errors are documented in
+//! `docs/zip-packages.md`.
 #![forbid(unsafe_code)]
 
 pub mod aes;
@@ -18,6 +43,13 @@ pub mod zipcrypto;
 
 pub use reader::{ZipEntryStream, ZipReader, ZipStreamReader};
 pub use writer::{parallel_create, ZipMethod, ZipWriter};
+
+/// Media type stored in the first, uncompressed `mimetype` entry of an
+/// EPUB 3 / OCF package (exact bytes, no trailing newline).
+pub const EPUB_MIMETYPE: &str = "application/epub+zip";
+/// Media type stored in the first, uncompressed `mimetype` entry of an
+/// IDML (Adobe InDesign Markup Language) package.
+pub const IDML_MIMETYPE: &str = "application/vnd.adobe.indesign-idml-package";
 
 pub(crate) const LOCAL_SIG: u32 = 0x0403_4B50;
 pub(crate) const CENTRAL_SIG: u32 = 0x0201_4B50;

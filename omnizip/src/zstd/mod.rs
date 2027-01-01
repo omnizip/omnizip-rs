@@ -285,6 +285,17 @@ pub fn decompress(compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, Zstd
     decoder.decode_stream(compressed)
 }
 
+/// Decompress a ZSTD frame, refusing to produce more than
+/// `max_output` bytes (bounded archive reads; see [`zip`](crate::zip)).
+///
+/// # Errors
+///
+/// See [`ZstdDecoder::decode_stream_with_limit`].
+pub fn decompress_with_limit(compressed: &[u8], max_output: usize) -> Result<Vec<u8>, ZstdError> {
+    let mut decoder = ZstdDecoder::new();
+    decoder.decode_stream_with_limit(compressed, max_output)
+}
+
 /// Compress `plaintext` at the given level using a dictionary.
 ///
 /// The dictionary content is presented to the match finder as a

@@ -256,6 +256,23 @@ pub fn decompress_framed(input: &[u8]) -> Result<Vec<u8>, OmnizipError> {
 /// [`OmnizipError::DecodeFailed`] on any malformed structure or CRC
 /// mismatch.
 pub fn decompress_one_stream(input: &[u8]) -> Result<(Vec<u8>, usize), OmnizipError> {
+    decompress_one_stream_with_limit(input, usize::MAX)
+}
+
+/// Like [`decompress_one_stream`] but refuses to produce more than
+/// `max_output` bytes: each decoded block is checked against the cap
+/// before it is appended, so a decompression bomb fails without
+/// growing the output past the limit (one block, at most 900 KiB, may
+/// have been decoded internally before the check).
+///
+/// # Errors
+///
+/// [`OmnizipError::DecodeFailed`] on any malformed structure, CRC
+/// mismatch, or output over `max_output`.
+pub fn decompress_one_stream_with_limit(
+    input: &[u8],
+    max_output: usize,
+) -> Result<(Vec<u8>, usize), OmnizipError> {
     // Stream header: "BZh" + level digit (exactly 32 bits, so the
     // body is byte-aligned at offset 4).
     if input.len() < 4 || &input[..3] != b"BZh" || !input[3].is_ascii_digit() {
@@ -397,6 +414,11 @@ pub fn decompress_one_stream(input: &[u8]) -> Result<(Vec<u8>, usize), OmnizipEr
             )));
         }
         combined = combined.rotate_left(1) ^ block_crc;
+        if out.len().saturating_add(data.len()) > max_output {
+            return Err(err(format!(
+                "bzip2: output exceeds the {max_output}-byte limit"
+            )));
+        }
         out.extend_from_slice(&data);
     }
 }

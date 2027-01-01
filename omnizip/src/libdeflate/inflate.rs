@@ -43,6 +43,28 @@ pub fn inflate(input: &[u8], expected_len: usize) -> Result<Vec<u8>, Error> {
     inflate_with_consumed(input, expected_len).map(|(out, _)| out)
 }
 
+/// Like [`inflate`] but refuses to produce more than `max_output`
+/// bytes.  Used by archive readers that enforce a bounded read
+/// contract (per-entry size caps, cumulative budgets); a stream whose
+/// output would exceed the cap fails with a `Corrupt` error naming the
+/// limit instead of allocating past it.
+///
+/// `expected_len` still only sizes the initial allocation (clamped by
+/// both the caller cap and the DEFLATE expansion bound).
+///
+/// # Errors
+///
+/// Returns [`Error`] on malformed/truncated input, or when the output
+/// would exceed `max_output` (or the internal 1032× expansion safety
+/// bound when that is tighter).
+pub fn inflate_with_limit(
+    input: &[u8],
+    expected_len: usize,
+    max_output: usize,
+) -> Result<Vec<u8>, Error> {
+    inflate_with_consumed_limit(input, expected_len, Some(max_output)).map(|(out, _)| out)
+}
+
 /// Like [`inflate`] but also reports how many input bytes the DEFLATE
 /// stream consumed (the caller's trailer/next-member starts there;
 /// bits already read from the final byte are not re-consumed).
@@ -57,28 +79,40 @@ pub fn inflate(input: &[u8], expected_len: usize) -> Result<Vec<u8>, Error> {
 /// possible match is 2 bits for 258 bytes, so valid streams can never
 /// reach it; only bombs and corrupt streams do).
 pub fn inflate_with_consumed(input: &[u8], expected_len: usize) -> Result<(Vec<u8>, usize), Error> {
+    inflate_with_consumed_limit(input, expected_len, None)
+}
+
+fn inflate_with_consumed_limit(
+    input: &[u8],
+    expected_len: usize,
+    max_output: Option<usize>,
+) -> Result<(Vec<u8>, usize), Error> {
     let mut reader = BitReader::new(input);
     // Safety cap: a valid stream cannot expand beyond 1032× its input
     // (1-bit length code + 1-bit distance code buys at most 258 output
     // bytes; stored blocks are 1:1). The slack covers alignment
     // rounding. Unlike a caller-supplied bound this one cannot be
     // scaled by a lying archive header.
-    let max_out = input.len().saturating_mul(1032).saturating_add(4096);
+    let safety = input.len().saturating_mul(1032).saturating_add(4096);
+    let max_out = max_output.map_or(safety, |cap| cap.min(safety));
+    // When the caller's cap is the binding limit, report it in errors
+    // so bounded archive reads surface a clear "N-byte limit" message.
+    let caller_cap = max_output.filter(|&cap| cap < safety);
     let mut out = Vec::with_capacity(expected_len.min(max_out));
 
     loop {
         let bfinal = reader.read_bits(1)?;
         let btype = reader.read_bits(2)?;
         match btype {
-            0 => inflate_stored(&mut reader, &mut out)?,
+            0 => inflate_stored(&mut reader, &mut out, max_out, caller_cap)?,
             1 => {
                 let lit = fixed_lit_table();
                 let dist = fixed_dist_table();
-                inflate_block(&mut reader, &mut out, lit, dist, max_out)?;
+                inflate_block(&mut reader, &mut out, lit, dist, max_out, caller_cap)?;
             }
             2 => {
                 let (lit, dist) = read_dynamic_tables(&mut reader)?;
-                inflate_block(&mut reader, &mut out, &lit, &dist, max_out)?;
+                inflate_block(&mut reader, &mut out, &lit, &dist, max_out, caller_cap)?;
             }
             _ => return Err(corrupt("DEFLATE: invalid BTYPE 3 (reserved)")),
         }
@@ -88,6 +122,15 @@ pub fn inflate_with_consumed(input: &[u8], expected_len: usize) -> Result<(Vec<u
     }
     let consumed = reader.consumed_bytes();
     Ok((out, consumed))
+}
+
+fn output_limit_error(max_out: usize, caller_cap: Option<usize>) -> Error {
+    match caller_cap {
+        Some(cap) => corrupt(format!("DEFLATE: output exceeds the {cap}-byte limit")),
+        None => corrupt(format!(
+            "DEFLATE: output exceeds safety cap ({max_out} bytes) — likely corrupt stream"
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -208,7 +251,12 @@ impl<'a> BitReader<'a> {
 // Block types.
 // ---------------------------------------------------------------------------
 
-fn inflate_stored(reader: &mut BitReader<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
+fn inflate_stored(
+    reader: &mut BitReader<'_>,
+    out: &mut Vec<u8>,
+    max_out: usize,
+    caller_cap: Option<usize>,
+) -> Result<(), Error> {
     reader.align_to_byte();
     let len_lo = reader.read_byte()?;
     let len_hi = reader.read_byte()?;
@@ -222,6 +270,9 @@ fn inflate_stored(reader: &mut BitReader<'_>, out: &mut Vec<u8>) -> Result<(), E
             !len
         )));
     }
+    if out.len().saturating_add(usize::from(len)) > max_out {
+        return Err(output_limit_error(max_out, caller_cap));
+    }
     for _ in 0..len {
         out.push(reader.read_byte()?);
     }
@@ -234,16 +285,17 @@ fn inflate_block(
     lit_table: &HuffmanTable,
     dist_table: &HuffmanTable,
     max_out: usize,
+    caller_cap: Option<usize>,
 ) -> Result<(), Error> {
     loop {
-        if out.len() > max_out {
-            return Err(corrupt(format!(
-                "DEFLATE: output exceeds safety cap ({max_out} bytes) — likely corrupt stream"
-            )));
-        }
         let sym = u32::from(lit_table.decode(reader)?);
         match sym {
-            0..=255 => out.push(sym as u8),
+            0..=255 => {
+                if out.len() >= max_out {
+                    return Err(output_limit_error(max_out, caller_cap));
+                }
+                out.push(sym as u8);
+            }
             256 => return Ok(()),
             257..=285 => {
                 let idx = (sym - 257) as usize;
@@ -275,6 +327,9 @@ fn inflate_block(
                         out.len()
                     ))
                 })?;
+                if out.len().saturating_add(length as usize) > max_out {
+                    return Err(output_limit_error(max_out, caller_cap));
+                }
                 for i in 0..length as usize {
                     let b = out[start + i];
                     out.push(b);
