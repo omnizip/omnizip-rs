@@ -653,53 +653,36 @@ impl StoredEntry {
             return Err(self.zee_unsupported_error());
         }
         let (method, buffer): (u16, Vec<u8>) = if method == crate::zip::aes::METHOD_AES {
-            let Some(info) = self.aes else {
-                if self.has_aes_extra {
-                    let detail = self
-                        .aes_error
-                        .as_deref()
-                        .map(|e| format!(": {e}"))
-                        .unwrap_or_default();
-                    return Err(ArchiveError::InvalidArchive(format!(
-                        "entry '{}': ZIP method 99 has a malformed WinZip AES 0x9901 extra field{detail}",
+            if let Some(info) = self.aes {
+                let password = password.ok_or_else(|| {
+                    ArchiveError::Security(format!(
+                        "entry '{}' is WinZip-AES encrypted; supply a password",
                         self.entry.name
-                    )));
-                }
-                // APPNOTE APPENDIX E.7: Apple IPA packaging files reuse
-                // method 99 for LZFSE without the AES 0x9901 extra field.
-                // Do not attempt AES decryption (or generic "missing
-                // extra") — name the LZFSE codec boundary explicitly.
-                let lzfse_magic = raw.starts_with(b"bvx2")
-                    || raw.starts_with(b"bvx1")
-                    || raw.starts_with(b"bvx-");
-                return Err(ArchiveError::UnsupportedFeature {
-                    reason: format!(
-                        "entry '{}': ZIP method 99 without the WinZip AES 0x9901 extra field{}: \
-                         APPNOTE APPENDIX E.7 notes Apple IPA files use method 99 for LZFSE; \
-                         LZFSE decoding is not available at this boundary (LZFSE codec is tracked \
-                         separately in #1033). WinZip AES method 99 entries with 0x9901 remain supported",
-                        self.entry.name,
-                        if lzfse_magic {
-                            " (LZFSE block magic bvx2/bvx1/bvx- detected)"
-                        } else {
-                            ""
-                        }
-                    ),
-                });
-            };
-            let password = password.ok_or_else(|| {
-                ArchiveError::Security(format!(
-                    "entry '{}' is WinZip-AES encrypted; supply a password",
+                    ))
+                })?;
+                let plain = crate::zip::aes::decrypt(
+                    password.as_bytes(),
+                    raw,
+                    info.strength,
+                    &self.entry.name,
+                )?;
+                (info.real_method, plain)
+            } else if self.has_aes_extra {
+                let detail = self
+                    .aes_error
+                    .as_deref()
+                    .map(|e| format!(": {e}"))
+                    .unwrap_or_default();
+                return Err(ArchiveError::InvalidArchive(format!(
+                    "entry '{}': ZIP method 99 has a malformed WinZip AES 0x9901 extra field{detail}",
                     self.entry.name
-                ))
-            })?;
-            let plain = crate::zip::aes::decrypt(
-                password.as_bytes(),
-                raw,
-                info.strength,
-                &self.entry.name,
-            )?;
-            (info.real_method, plain)
+                )));
+            } else {
+                // APPNOTE APPENDIX E.7: Apple IPA packaging files reuse
+                // method 99 for LZFSE without the AES 0x9901 extra field;
+                // the payload is a plain (unencrypted) LZFSE stream.
+                (crate::zip::METHOD_LZFSE, raw.to_vec())
+            }
         } else if flags & 0x0001 != 0 {
             // Legacy PKWARE ZipCrypto (flag bit 0): 12-byte header +
             // the real method's payload, key-verified by the CRC's top
@@ -786,6 +769,8 @@ impl StoredEntry {
             METHOD_XZ => crate::lzma::xz_decompress(raw)
                 .map_err(|e| ArchiveError::InvalidArchive(format!("xz: {e}")))?,
             METHOD_PPMD => decode_zip_ppmd(raw, self.entry.size.unwrap_or(0))?,
+            crate::zip::METHOD_LZFSE => crate::lzfse::decompress(raw)
+                .map_err(|e| ArchiveError::InvalidArchive(format!("lzfse: {e}")))?,
             other => {
                 return Err(ArchiveError::UnsupportedFeature {
                     reason: format!("compression method {other} not supported"),

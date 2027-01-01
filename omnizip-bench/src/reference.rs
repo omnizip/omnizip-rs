@@ -101,6 +101,26 @@ fn brotli_decode(input: &Path, _output: &Path) -> Vec<String> {
     ]
 }
 
+fn lzfse_encode(_level: u8, input: &Path, output: &Path) -> Vec<String> {
+    vec![
+        "-encode".to_string(),
+        "-i".to_string(),
+        input.display().to_string(),
+        "-o".to_string(),
+        output.display().to_string(),
+    ]
+}
+
+fn lzfse_decode(input: &Path, output: &Path) -> Vec<String> {
+    vec![
+        "-decode".to_string(),
+        "-i".to_string(),
+        input.display().to_string(),
+        "-o".to_string(),
+        output.display().to_string(),
+    ]
+}
+
 fn numbered_encode(level: u8, input: &Path, _output: &Path) -> Vec<String> {
     vec![
         format!("-{level}"),
@@ -289,6 +309,17 @@ const REFERENCES: &[ReferenceSpec] = &[
         decode_stdout: true,
         encode_args: numbered_encode,
         decode_args: numbered_decode,
+    },
+    ReferenceSpec {
+        codec: "lzfse",
+        reference: "lzfse",
+        note: "Apple reference CLI (-encode; no levels)",
+        program: "lzfse",
+        ext: "lzfse",
+        encode_stdout: false,
+        decode_stdout: false,
+        encode_args: lzfse_encode,
+        decode_args: lzfse_decode,
     },
     ReferenceSpec {
         codec: "ppmd7",

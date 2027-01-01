@@ -94,9 +94,15 @@ assert_eq!(codec.decompress(&compressed, data.len() as u32)?, data);
 bzip3 (`omnizip::bzip3`, feature `bzip3`, `CodecId::BZIP3`) is a pure-Rust,
 deterministic encode/decode implementation of the `BZ3v1` file and frame
 containers with CLI- and frame-level interop against reference bzip3 1.5.5;
-the spec is [`docs/specs/19-bzip3.md`](docs/specs/19-bzip3.md). Evaluated vs
-implemented boundaries for the 2027 codec tranche (LZFSE remains deferred,
-with no stubbed code) are recorded in
+the spec is [`docs/specs/19-bzip3.md`](docs/specs/19-bzip3.md).
+
+LZFSE (`omnizip::lzfse`, feature `lzfse`, `CodecId::LZFSE`) implements the
+Apple LZFSE container (`bvx-` uncompressed, `bvx1`/`bvx2` FSE blocks, `bvxn`
+LZVN and `bvx$` end-of-stream) with a decoder, reference-parity encoder and
+streaming APIs; ZIP method 99 without the AES 0x9901 extra field uses it for
+Apple IPA entries. The spec is
+[`docs/specs/20-lzfse.md`](docs/specs/20-lzfse.md). Evaluated vs implemented
+boundaries for the 2027 codec tranche are recorded in
 [`docs/codec-tranche-1033.md`](docs/codec-tranche-1033.md).
 
 ### Async I/O (`tokio` feature, opt-in)

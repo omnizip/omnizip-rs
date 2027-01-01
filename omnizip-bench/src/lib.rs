@@ -52,6 +52,7 @@ use omnizip::fsst::FsstCodec;
 use omnizip::glza::GlzaCodec;
 use omnizip::libdeflate::LibdeflateCodec;
 use omnizip::lz4::{Lz4FastCodec, Lz4HcCodec};
+use omnizip::lzfse::LzfseCodec;
 use omnizip::lzma::LzmaCodec;
 use omnizip::ppmd::{Ppmd7Codec, Ppmd8Codec};
 use omnizip::ricepp::RiceppCodec;
@@ -85,6 +86,7 @@ pub fn default_codecs() -> Vec<BenchCodec> {
         BenchCodec::new("glza", Box::new(GlzaCodec), vec![1]),
         BenchCodec::new("lz4", Box::new(Lz4FastCodec), vec![1]),
         BenchCodec::new("lz4hc", Box::new(Lz4HcCodec), vec![9]),
+        BenchCodec::new("lzfse", Box::new(LzfseCodec), vec![1, 6, 9]),
         BenchCodec::new("snappy", Box::new(SnappyCodec), vec![1]),
         BenchCodec::new("ppmd7", Box::new(Ppmd7Codec), vec![1, 6, 9]),
         BenchCodec::new("ppmd8", Box::new(Ppmd8Codec), vec![1, 6, 9]),

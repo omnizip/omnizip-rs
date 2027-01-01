@@ -32,6 +32,7 @@ omnizip-rs/
 ├── omnizip/src/brotli/       — Brotli (brotli crate wrapper)
 ├── omnizip/src/snappy/       — Snappy (snap wrapper)
 ├── omnizip/src/lz4/          — LZ4 + LZ4 HC (lz4_flex wrapper)
+├── omnizip/src/lzfse/        — LZFSE (Apple LZ77 + FSE, LZVN, bvx1/bvx2/bvxn/bvx- blocks)
 ├── omnizip/src/bzip2/        — BZip2 (BWT + MTF + RLE + Huffman)
 ├── omnizip/src/bzip3/        — bzip3 (RLE + LZP + BWT + context-mixing arithmetic coder; BZ3v1 file/frame)
 ├── omnizip/src/flac/         — FLAC (verbatim + FIXED + LPC + Rice)

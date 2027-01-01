@@ -42,6 +42,12 @@ ports live in git history; open work is tracked in GitHub issues.)
 |---|---|---|
 | 19 | [19-bzip3.md](19-bzip3.md) | bzip3 container, blocks, CRC-32C, RLE, LZP, BWT, context-mixing coder |
 
+## LZFSE format specification
+
+| # | File | Topic |
+|---|---|---|
+| 20 | [20-lzfse.md](20-lzfse.md) | LZFSE stream: `bvx-`/`bvx1`/`bvx2`/`bvxn` blocks, FSE literal/LMD tables, LZVN opcodes |
+
 ## Notation conventions
 
 All multi-byte integers are **little-endian** unless stated otherwise. Bit

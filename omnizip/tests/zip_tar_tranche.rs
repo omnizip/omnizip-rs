@@ -227,34 +227,29 @@ fn method99_aes_supported_and_ipa_lzfse_boundary() {
     reader.set_password("tranche-secret");
     assert_eq!(reader.read_entry(0).unwrap(), plain);
 
-    // Method 99 without 0x9901 on an IPA archive is an explicit LZFSE
-    // boundary, never treated as AES (no password prompt).
+    // Method 99 without 0x9901 on an IPA archive is LZFSE, never treated
+    // as AES (no password prompt). This hand-built fixture carries a
+    // placeholder 32-byte payload starting with `bvx2`, so the LZFSE
+    // decoder rejects it as an invalid archive rather than asking for a
+    // password. A well-formed IPA entry round-trips in `tests/lzfse.rs`.
     let mut reader = ZipReader::from_bytes(LZFSE_METHOD99_IPA).unwrap();
     let entries = reader.entries().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "Payload/Example.app/Example");
     assert_eq!(entries[0].method, Some(99));
     let err = reader.read_entry(0).unwrap_err();
-    assert!(
-        matches!(err, ArchiveError::UnsupportedFeature { .. }),
-        "{err:?}"
-    );
+    assert!(matches!(err, ArchiveError::InvalidArchive(_)), "{err:?}");
     let msg = err.to_string();
-    for needle in ["method 99", "0x9901", "LZFSE", "#1033", "bvx2"] {
-        assert!(msg.contains(needle), "missing {needle:?} in: {msg}");
-    }
+    assert!(msg.contains("lzfse"), "missing lzfse in: {msg}");
     assert!(!msg.contains("password"), "{msg}");
 
     let mut stream = ZipStreamReader::new(std::io::Cursor::new(LZFSE_METHOD99_IPA)).unwrap();
     let err = stream.read_entry(0).unwrap_err();
-    assert!(
-        matches!(err, ArchiveError::UnsupportedFeature { .. }),
-        "{err:?}"
-    );
-    assert!(err.to_string().contains("LZFSE"));
+    assert!(matches!(err, ArchiveError::InvalidArchive(_)), "{err:?}");
+    assert!(err.to_string().contains("lzfse"));
 
-    // Detection does not depend on the bvx2 magic: strip it from the
-    // payload and the boundary still names LZFSE.
+    // A non-LZFSE payload under method 99 also fails in the LZFSE
+    // decoder, never in AES decryption.
     let mut no_magic = LZFSE_METHOD99_IPA.to_vec();
     let magic_at = no_magic
         .windows(4)
@@ -263,11 +258,8 @@ fn method99_aes_supported_and_ipa_lzfse_boundary() {
     no_magic[magic_at] = b'X';
     let mut reader = ZipReader::from_bytes(&no_magic).unwrap();
     let err = reader.read_entry(0).unwrap_err();
-    assert!(
-        matches!(err, ArchiveError::UnsupportedFeature { .. }),
-        "{err:?}"
-    );
-    assert!(err.to_string().contains("LZFSE"), "{err}");
+    assert!(matches!(err, ArchiveError::InvalidArchive(_)), "{err:?}");
+    assert!(err.to_string().contains("lzfse"), "{err}");
 }
 
 #[test]

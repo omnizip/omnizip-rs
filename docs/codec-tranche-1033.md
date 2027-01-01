@@ -156,72 +156,68 @@ The corpus is deterministic, so the benchmark can be re-run with:
 cargo run --release -p omnizip-bench --example zstd_seekable_patch_bench
 ```
 
-## Evaluated and deferred (not implemented; no stubs)
+## Follow-up: LZFSE implemented; bzip3 evaluated and deferred
 
-### 4. LZFSE — deferred, not approximated
+### 4. LZFSE — implemented (pure-Rust port)
 
-**Decision:** not implemented in this pass. No module, Cargo feature,
-`CodecId`, or placeholder code was added.
+- Module: `omnizip::lzfse` (Cargo feature `lzfse`, included in `all` and
+  pulled in by `zip` so ZIP method 99 IPA entries work).
+- Spec: [`docs/specs/20-lzfse.md`](specs/20-lzfse.md) — derived from
+  Apple's reference format definition (`lzfse/lzfse`, BSD-3-Clause):
+  `bvx-` uncompressed, `bvx1` V1-header LZFSE, `bvx2` V2-header LZFSE,
+  `bvxn` LZVN, `bvx$` end-of-stream; FSE literal/L/M/D tables and
+  bitstreams; LZVN opcode grammar.
+- API: `lzfse::compress`, `lzfse::decompress`,
+  `lzfse::decompress_with_limit`, `LzfseCodec` (`CodecId::LZFSE =
+  0x0016`, levels 0–9 all equivalent), streaming
+  `LzfseStreamingEncoder` / `LzfseStreamingDecoder` / `LzfseReader`.
+- Decoder: all five block types, including `bvx1` (772-byte V1 header
+  layout the reference encoder never emits); validates header limits,
+  frequency sums, state bounds, declared block output sizes, LZVN
+  payload consumption/EOS, and enforces `n_raw_bytes` per block plus a
+  streaming-safe history window for cross-block matches.
+- Encoder: line-by-line port of the reference match finder, block
+  splitting, FSE normalization/encoding, V2 header packing and LZVN
+  encoder. Inputs < 8 B ⇒ `bvx-`; 8..4095 B ⇒ `bvxn` when smaller;
+  >= 4096 B ⇒ `bvx2` blocks with a `bvx-` fallback when compression
+  expands. Inputs up to 1 MiB are byte-identical to the reference CLI;
+  larger inputs are encoded in independent 1 MiB chunks so one-shot
+  and streaming output stay byte-identical.
+- ZIP: method 99 without the WinZip AES 0x9901 extra field is IPA
+  LZFSE read and write (`ZipMethod::Lzfse`); method 99 with 0x9901 is
+  still WinZip AES (and AES-wrapped LZFSE decrypts then decodes).
+- Interop evidence (frozen fixtures in `omnizip/tests/fixtures/lzfse/`):
+  - `tiny_literal` (`bvx-`), `lzvn_text` (`bvxn`), `lzfse_text`
+    (`bvx2`) produced by the reference CLI; our decoder returns the raw
+    bytes and our encoder reproduces the fixture byte-for-byte.
+  - `lzfse_text_bvx1` — V1-header rewrite of the same block, verified
+    by the reference decoder (`lzfse -decode`).
+  - `lzfse_multiblock` — 60,000-byte deterministic LCG input ⇒ two
+    `bvx2` blocks + `bvx$`; our decoder matches and our encoder
+    reproduces the bytes exactly.
+  - Optional `OMNIZIP_LZFSE_REF` test cross-checks both directions
+    against the built reference CLI (our output decodes under the
+    reference; reference output decodes under us and matches our
+    encoder for single-chunk inputs).
+  - Round-trip/determinism/streaming/malformed tests in
+    `omnizip/tests/lzfse.rs` plus module unit tests.
+- Benchmark: `omnizip-bench` `default_codecs()` row `lzfse`
+  (`LzfseCodec`, levels 1/6/9), a `reference_for("lzfse")` entry
+  invoking the reference CLI for ratio comparison, and
+  `omnizip-bench/examples/lzfse_bench.rs`. Measured with the Apple
+  reference CLI on deterministic corpora (ratio = compressed/input):
 
-**Specification status.** There is no standalone prose specification in
-the reference repository (`lzfse/lzfse`); the format is defined by the
-reference C implementation and its internal header comments
-(`src/lzfse_internal.h`). The block framing is documented there:
+  | Corpus | Input | Ours | Reference | Ratio | Ours/ref |
+  |---|---:|---:|---:|---:|---:|
+  | text | 32 KiB | 7,636 | 7,636 | 0.2330 | 1.000× |
+  | text | 1 MiB | 235,935 | 235,935 | 0.2250 | 1.000× |
+  | repetitive | 32 KiB | 1,044 | 1,044 | 0.0319 | 1.000× |
+  | repetitive | 1 MiB | 22,482 | 22,482 | 0.0214 | 1.000× |
+  | binary | 32 KiB | 22,461 | 22,461 | 0.6855 | 1.000× |
 
-| Block magic | Meaning |
-|---|---|
-| `bvx$` | end of stream (4 bytes) |
-| `bvx-` | uncompressed block (`n_raw_bytes` + raw bytes) |
-| `bvx1` | LZFSE V1: L/M/D + literal FSE streams, uncompressed frequency tables |
-| `bvx2` | LZFSE V2: same, Huffman-style compressed frequency tables |
-| `bvxn` | LZVN block (`n_raw_bytes`, `n_payload_bytes`, LZVN payload) |
-
-**Reference footprint (BSD-3-Clause, Apple Inc.):**
-
-| File | Lines |
-|---|---:|
-| `lzfse_decode_base.c` | 630 |
-| `lzfse_encode_base.c` | 830 |
-| `lzfse_fse.c` / `lzfse_fse.h` | 216 / 631 |
-| `lzvn_decode_base.c` | 711 |
-| `lzvn_encode_base.c` | 593 |
-| `lzfse_internal.h` | 616 |
-| entry points / headers / CLI (`lzfse_decode.c`, `lzfse_encode.c`, `lzfse_main.c`, `lzfse.h`, tunables) | 797 |
-| **Total** | **5,396** |
-
-The compressed LZFSE codec (excluding the 336-line CLI) is roughly
-5,000 lines of C. Format details that must be reproduced bit-exactly:
-four interleaved literal FSE streams (1024 literal states) and the
-L/M/D stream (64 L states, 64 M states, 256 D states; 20 L symbols,
-20 M symbols, 64 D symbols), V1 uncompressed vs V2 packed header
-encodings, LZVN sub-codec (separate LZ77 + 16-bit-ish distance/length
-grammar with its own trailing literal handling), and the reference
-match finder/tunables for the encoder (`LZFSE_ENCODE_HASH_BITS`,
-matches-per-block limits, table initialization).
-
-**Rust size estimate.** 3,000–4,300 lines across ~10 files: decoder
-~1,100–1,500 (block framing, V1/V2 headers, FSE decode, LMD executor,
-LZVN decode), encoder ~1,600–2,200 (match finder, FSE table/bitstream
-encoder, literal streams, V1/V2 header writer, LZVN encode), tests and
-reference fixtures ~400–600. Requires a new `lzfse` feature (no
-dependencies beyond std) and a spec document derived from the reference
-format description.
-
-**Why deferred.** The work is a multi-file codec port with no external
-specification beyond the reference implementation, and both decoder and
-encoder must be bit-compatible with Apple's LZFSE streams for the
-tranche to claim support. A decoder-only or approximate implementation
-would be partial/fake support, which this issue forbids. The pass
-instead delivers the three Zstandard items with full interop tests.
-
-**What would be required next:** (1) write the normative bit-level
-spec (block headers, FSE table layouts, LMD state machine, LZVN
-grammar) from the reference document/description without copying code;
-(2) build the reference `lzfse` CLI (BSD-3 source) and freeze small
-fixtures for `bvx-`, `bvxn`, `bvx1`, `bvx2`; (3) implement decoder to
-fixture parity; (4) implement encoder and validate its output decodes
-under the reference CLI; (5) wire `lzfse` feature, CodecId, benchmarks
-vs zlib/zstd, and fuzz/property tests.
+  (Encoder output is byte-identical to the reference for single-chunk
+  inputs, so the ratio is exactly 1.000× by construction; the example
+  prints both sizes when `OMNIZIP_LZFSE_REF` points at the CLI.)
 
 ### 5. bzip3 — deferred in this pass; implemented subsequently
 

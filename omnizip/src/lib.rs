@@ -18,7 +18,7 @@
 //!
 //! - codecs: [`lzma`], [`zstd`], [`brotli`], [`deflate`], [`deflate64`],
 //!   [`libdeflate`], [`bzip2`], [`bzip3`], [`lz4`], [`snappy`], [`ppmd`],
-//!   [`zpaq`], [`glza`], [`fsst`], [`ricepp`], [`flac`], [`blosc`]
+//!   [`zpaq`], [`glza`], [`fsst`], [`ricepp`], [`flac`], [`blosc`], [`lzfse`]
 //! - archive formats: [`zip`], [`tar`], [`sevenzip`], [`rar`], [`cpio`],
 //!   [`ar`] (and `.deb`), [`lha`], [`warc`], [`mtree`], [`iso`], [`xar`],
 //!   [`rpm`], [`ole`], [`cab`], [`chm`], [`hlp`], [`lit`], [`kwaj`],
@@ -91,6 +91,8 @@ pub mod libdeflate;
 pub mod lit;
 #[cfg(feature = "lz4")]
 pub mod lz4;
+#[cfg(feature = "lzfse")]
+pub mod lzfse;
 #[cfg(feature = "lzma")]
 pub mod lzma;
 #[cfg(feature = "mtree")]

@@ -129,6 +129,14 @@ pub(crate) fn specs() -> Vec<CodecSpec> {
             default_level: 6,
             max_level: 9,
         },
+        CodecSpec {
+            name: "lzfse",
+            suffix: ".lzfse",
+            compress: |data, _| omnizip::lzfse::compress(data).map_err(|e| e.to_string()),
+            decompress: |data| omnizip::lzfse::decompress(data).map_err(|e| e.to_string()),
+            default_level: 6,
+            max_level: 9,
+        },
     ]
 }
 
@@ -170,7 +178,7 @@ pub(crate) fn strip_codec_suffix(name: &str) -> String {
     if lower.ends_with(".tar.zst") {
         return stem(name, ".tar.zst", ".tar.zst");
     }
-    for suffix in [".gz", ".bz2", ".bz3", ".xz", ".zst", ".lz", ".lzma"] {
+    for suffix in [".gz", ".bz2", ".bz3", ".xz", ".zst", ".lz", ".lzma", ".lzfse"] {
         if lower.len() > suffix.len() && lower.ends_with(suffix) {
             return name[..name.len() - suffix.len()].to_string();
         }
@@ -305,6 +313,7 @@ enum OutputFormat {
     Zstd,
     Lzip,
     LzmaAlone,
+    Lzfse,
     TarGzip,
     TarBzip2,
     TarXz,
@@ -330,6 +339,7 @@ fn infer_output(archive: &Path, explicit: Option<&str>) -> Result<OutputFormat, 
             "zstd" | "zst" => Ok(OutputFormat::Zstd),
             "lzip" | "lz" => Ok(OutputFormat::Lzip),
             "lzma" | "lzma-alone" => Ok(OutputFormat::LzmaAlone),
+            "lzfse" => Ok(OutputFormat::Lzfse),
             "tar.gz" | "tgz" => Ok(OutputFormat::TarGzip),
             "tar.bz2" | "tbz2" => Ok(OutputFormat::TarBzip2),
             "tar.xz" | "txz" => Ok(OutputFormat::TarXz),
@@ -363,7 +373,7 @@ fn infer_output(archive: &Path, explicit: Option<&str>) -> Result<OutputFormat, 
     for candidate in [
         "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tgz", "tbz2", "txz", "tar", "zip", "cpio", "ar",
         "lha", "lzh", "warc", "7z", "rpm", "iso", "rar", "gzip", "gz", "bzip2", "bz2", "xz",
-        "zstd", "zst", "lzip", "lz", "lzma",
+        "zstd", "zst", "lzip", "lz", "lzma", "lzfse",
     ] {
         if name.ends_with(candidate) {
             return match candidate {
@@ -378,6 +388,7 @@ fn infer_output(archive: &Path, explicit: Option<&str>) -> Result<OutputFormat, 
                 "zstd" | "zst" => Ok(OutputFormat::Zstd),
                 "lzip" | "lz" => Ok(OutputFormat::Lzip),
                 "lzma" => Ok(OutputFormat::LzmaAlone),
+                "lzfse" => Ok(OutputFormat::Lzfse),
                 "zip" => Ok(OutputFormat::Zip),
                 "cpio" => Ok(OutputFormat::Cpio),
                 "ar" => Ok(OutputFormat::Ar),
@@ -530,6 +541,7 @@ pub(crate) fn create_with_threads(
         OutputFormat::Zstd => Some("zstd"),
         OutputFormat::Lzip => Some("lzip"),
         OutputFormat::LzmaAlone => Some("lzma"),
+        OutputFormat::Lzfse => Some("lzfse"),
         _ => None,
     };
     if let Some(codec_name) = single {
@@ -943,6 +955,12 @@ fn payload_or_single_named(
 
 /// `hint`: the archive's file name, used to derive the entry name for
 /// single-file payload views (`notes.txt.gz` -> `notes.txt`).
+/// LZFSE streams start with a block magic (`bvx-`/`bvx1`/`bvx2`/`bvxn`)
+/// or the end-of-stream marker (`bvx$`).
+fn is_lzfse_stream(data: &[u8]) -> bool {
+    data.len() >= 4 && matches!(&data[..4], b"bvx-" | b"bvx1" | b"bvx2" | b"bvxn" | b"bvx$")
+}
+
 fn open_bytes_named(
     data: &[u8],
     password: Option<&str>,
@@ -1040,6 +1058,9 @@ fn open_bytes_named(
                 .map(|r| Opened::Iso(Box::new(r)))
                 .map_err(|e| e.to_string())
         }
+        _ if is_lzfse_stream(data) => payload_or_single(data, hint, "lzfse", |d| {
+            omnizip::lzfse::decompress(d).map_err(|e| format!("lzfse: {e}"))
+        }),
         FormatKind::Lz4 | FormatKind::Unknown => Err(format!(
             "not a container archive (detected {:?}); use 'ozip -d' for single-file codecs",
             detect_format(data)
