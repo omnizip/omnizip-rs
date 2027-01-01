@@ -159,6 +159,121 @@ before emitting the central directory.
 Non-package writers (`ZipWriter::new()`) are unchanged and remain
 permissive; existing callers are unaffected.
 
+## Streaming package writer (bounded memory)
+
+`ZipStreamWriter<W: Write + Seek>` is the streaming counterpart of
+`ZipWriter`: it writes each entry to a seekable sink as it is added and
+never buffers the archive or an entry body in memory. It shares the
+deterministic metadata normalization and package mode of `ZipWriter`.
+
+```rust
+use omnizip::zip::{ZipMethod, ZipStreamWriter};
+use std::io::Cursor;
+
+let mut w = ZipStreamWriter::package(Cursor::new(Vec::new()));
+w.add_epub_mimetype()?; // "mimetype", STORED, first entry
+w.add_package_file("META-INF/container.xml", b"<container/>")?;
+let png_bytes: &[u8] = b"png";
+let mut cover = Cursor::new(png_bytes);
+w.add_package_file_stream_with_method(
+    "OEBPS/cover.png",
+    png_bytes.len() as u64,
+    &mut cover,
+    ZipMethod::Store,
+)?;
+w.finish()?;
+let bytes: Vec<u8> = w.into_inner().into_inner();
+```
+
+### Constructors
+
+| Constructor | Sink | Mode |
+|---|---|---|
+| `ZipStreamWriter::new(writer)` | any `Write + Seek` | general (default method Deflate) |
+| `ZipStreamWriter::package(writer)` | any `Write + Seek` | deterministic package |
+| `ZipStreamWriter::create(path)` / `create_package(path)` | `File`, created/truncated | general / package |
+| `ZipStreamWriter::open(path)` / `open_package(path)` | `File`, created/truncated | general / package |
+
+`into_inner()` returns the sink without finalizing (incomplete archive);
+`finish_into_inner()` runs `finish` and returns the sink.
+
+### Memory contract
+
+- Per-entry payloads are written as local-header + streamed payload:
+  `add_file_stream` and `add_package_file_stream(_with_method)` read
+  exactly the declared `size` bytes in fixed 64 KiB chunks (leaving any
+  bytes after `size` untouched in the reader) and feed them to Store
+  copies or the deterministic streaming Deflate encoder.
+- The local header is written first with placeholder CRC/sizes. Once the
+  payload completes, the writer seeks back to patch CRC-32 and sizes in
+  place, then seeks to the end. **No data descriptor (flag bit 3) is
+  emitted**, matching `ZipWriter`'s headers.
+- Retained state is `O(entries)` central-directory metadata (names,
+  sizes, offsets, flags, extras) plus a fixed 64 KiB copy buffer and the
+  Deflate encoder's bounded LZ77 window/pending-block state. There is no
+  full-archive or full-entry buffer.
+- `finish` writes central-directory records one at a time, optional
+  ZIP64 EOCD/locator, and EOCD, then flushes the sink.
+
+### Byte identity and supported features
+
+For equivalent calls and `WriteOptions`, streaming output is
+byte-identical to `ZipWriter` (including package mode): Store entries
+and Deflate entries use the same deterministic encoder output (raw
+Deflate stream independent of chunk boundaries), the same metadata
+normalization (`WriteOptions` mtime/uid/gid/uname/gname/modes, package
+fixed 1980-01-01 DOS timestamp and unix attributes), per-entry methods
+(`with_method` / `with_entry_method`), directories, symlinks, hard links
+with their unix `0x7875` central extra, and ZIP64 central records.
+
+Package mode (`ZipStreamWriter::package` / `create_package` /
+`open_package`) mirrors `ZipWriter::package`:
+
+- fixed DOS time `0` / date `0x21`, fixed unix attrs (`0644` files,
+  `0755` dirs, symlink attrs), insertion order preserved;
+- `add_mimetype` / `add_epub_mimetype` / `add_idml_mimetype` write the
+  stored, uncompressed, unencrypted `mimetype` first with no extra
+  field; `add_package_file`, `add_package_file_with_method`,
+  `add_package_file_stream`, `add_package_file_stream_with_method` add
+  package files (streaming variants validate `mimetype` bytes while
+  streaming);
+- duplicate names, unsafe names (traversal/absolute/drive/UNC), a
+  non-first or compressed `mimetype`, and mimetype as a directory or
+  symlink are rejected with the same errors as `ZipWriter::package`;
+  `finish` re-checks the stored-first invariant.
+
+Differences and limits:
+
+- Payload methods are limited to `ZipMethod::Store` and
+  `ZipMethod::Deflate`; any other method on a payload returns
+  `ArchiveError::UnsupportedFeature`. (Directories and hard links are
+  always stored, so they are unaffected.)
+- Encryption is not supported (`with_password` is not offered); archives
+  are unencrypted.
+- ZIP64 local extras are reserved up front when the declared
+  uncompressed size is at least 4 GiB. A Deflate entry declared below
+  4 GiB whose compressed size grows to 4 GiB or more is rejected with
+  `UnsupportedFeature` (the reserved local-header layout cannot change
+  mid-entry); use Store or split the entry. Compressed sizes below the
+  threshold produce identical bytes to `ZipWriter`.
+- No full-archive cleanup is possible on a generic `Write + Seek` sink:
+  partial bytes remain on error. `open` / `open_package` truncate the
+  file before writing; `create` / `create_package` create or truncate.
+
+### Failure semantics
+
+Any IO error (read/write/seek/flush), reader short-read, Deflate encoder
+error, or streaming `mimetype` validation failure marks the writer
+poisoned. Subsequent adds and `finish` return
+`ArchiveError::InvalidArchive` naming that the output is incomplete;
+`finish` does not emit a central directory/EOCD over partial data, so
+the partial output cannot be mistaken for a valid archive. A truncated
+input stream (`reader` ends before the declared `size`) is reported as
+`ArchiveError::InvalidArchive`; an underlying reader error as
+`ArchiveError::Io`. `finish` is idempotent on success; adds after
+`finish` are rejected. Callers that need removal of partial files should
+wrap the sink or delete the path on error.
+
 ## Bounded reader contract
 
 Both readers apply the shared

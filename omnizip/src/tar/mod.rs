@@ -11,9 +11,11 @@
 mod header;
 mod reader;
 mod sparse;
+mod stream_writer;
 mod writer;
 
 pub use reader::{TarReader, TarStreamReader};
+pub use stream_writer::TarStreamWriter;
 pub use writer::TarWriter;
 
 pub(crate) const HEADER_SIZE: usize = 512;

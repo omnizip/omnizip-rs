@@ -132,6 +132,20 @@ stored-first uncompressed unencrypted `mimetype` entry
 byte-identical bytes; independent of `SOURCE_DATE_EPOCH`, clock and
 locale. See [`docs/zip-packages.md`](docs/zip-packages.md).
 
+**Streaming archive writer** — `tar::TarStreamWriter<W: Write>` and
+`zip::ZipStreamWriter<W: Write + Seek>`: synchronous bounded-memory
+writers that emit headers, payloads and padding per entry instead of
+assembling the archive in memory. TAR writes sequentially and emits the
+two zero end blocks at `finish`; ZIP writes the local header, streams
+Store/Deflate payload chunks (`add_file_stream`), seeks back to patch
+CRC-32 and sizes (no data descriptors), keeps only per-entry central-
+directory metadata, and writes ZIP64/central-directory/EOCD at `finish`.
+Byte-identical to `TarWriter` / `ZipWriter` for equivalent calls and
+options; package mode shares the stored-first `mimetype` rules. Memory is
+bounded by metadata + a fixed copy buffer + the encoder window; any
+error poisons the writer and `finish` refuses to emit a valid-looking
+partial archive. See [`docs/zip-packages.md`](docs/zip-packages.md).
+
 **Bounded package read** — the ZIP reader contract with a
 `SecurityPolicy` (`ZipReader::from_bytes_with_policy`,
 `ZipStreamReader::new_with_policy`, `set_policy`): parse-time entry
