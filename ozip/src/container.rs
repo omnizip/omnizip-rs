@@ -178,7 +178,9 @@ pub(crate) fn strip_codec_suffix(name: &str) -> String {
     if lower.ends_with(".tar.zst") {
         return stem(name, ".tar.zst", ".tar.zst");
     }
-    for suffix in [".gz", ".bz2", ".bz3", ".xz", ".zst", ".lz", ".lzma", ".lzfse"] {
+    for suffix in [
+        ".gz", ".bz2", ".bz3", ".xz", ".zst", ".lz", ".lzma", ".lzfse",
+    ] {
         if lower.len() > suffix.len() && lower.ends_with(suffix) {
             return name[..name.len() - suffix.len()].to_string();
         }
