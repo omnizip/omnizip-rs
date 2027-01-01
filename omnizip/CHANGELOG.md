@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Keep range-decoder state local and bulk-copy matches by @[object]
+
 ### Added
 
 - Enforce pre-allocation memory bounds in readers ([#1088](https://github.com/omnizip/omnizip-rs/pull/1088)) by @[object]
