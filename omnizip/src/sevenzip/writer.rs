@@ -290,6 +290,7 @@ impl SevenZipWriter {
                     sub_sizes.push(data.len() as u64);
                     sub_crcs.push(crate::archive_core::crc32(data));
                 }
+                let plain_len = plain.len();
                 let filtered = match self.filter {
                     Some(filter) => filter.encode(&plain),
                     None => plain,
@@ -298,7 +299,7 @@ impl SevenZipWriter {
                 let cipher = self.encrypt_stream(&compressed)?;
                 pack_sizes.push(cipher.len() as u64);
                 packed.extend_from_slice(&cipher);
-                folders.push(self.folder_spec(plain.len(), compressed.len()));
+                folders.push(self.folder_spec(plain_len, compressed.len()));
             }
         } else {
             for (_, data) in &streamed {
