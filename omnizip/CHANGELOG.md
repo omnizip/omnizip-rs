@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Add opt-in Tokio async I/O adapters ([#1034](https://github.com/omnizip/omnizip-rs/pull/1034)) by @[object]
+- Fix Windows mtree verify test by omitting Unix-only symlink entry by @[object]
+- Fix LHA CRC test target and BSD ar interop expectation by @[object]
+- Fix unstable slice call in general formats test by @[object]
+- Fix wasm32 ar size check, rustfmt and mtree test expectations by @[object]
+- Add ar/deb, LHA/LZH, WARC and mtree format support by @[object]
+- Add ZIP method 95 (XZ) read and write support by @[object]
+
+### Other
+
 - Use ordered collections in extraction path to avoid Windows RandomState crash by @[object]
 - Use neutral wording for Hutter Prize and decoder review references by @[object]
 
