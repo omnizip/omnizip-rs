@@ -208,7 +208,7 @@ fn extract_archive_streaming(format: &str, input: &Path, out_dir: &Path) -> Resu
     use omnizip::archive_core::EntryKind;
     match format {
         "tar" => {
-            let reader =
+            let reader: omnizip::tar::TarStreamReader<std::fs::File> =
                 omnizip::tar::TarStreamReader::open(input).map_err(|e| format!("tar open: {e}"))?;
             extract_tar_stream(reader, out_dir)
         }
