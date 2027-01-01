@@ -323,9 +323,9 @@ fn infer_output(archive: &Path, explicit: Option<&str>) -> Result<OutputFormat, 
             "zip" => Ok(OutputFormat::Zip),
             "cpio" => Ok(OutputFormat::Cpio),
             "ar" => Ok(OutputFormat::Ar),
-            "deb" => Err(
-                "creating .deb packages is not supported; create an ar archive instead".into(),
-            ),
+            "deb" => {
+                Err("creating .deb packages is not supported; create an ar archive instead".into())
+            }
             "lha" | "lzh" => Ok(OutputFormat::Lha),
             "warc" => Ok(OutputFormat::Warc),
             "7z" => Ok(OutputFormat::SevenZip),
@@ -347,9 +347,9 @@ fn infer_output(archive: &Path, explicit: Option<&str>) -> Result<OutputFormat, 
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     for candidate in [
-        "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tgz", "tbz2", "txz", "tar", "zip", "cpio",
-        "ar", "lha", "lzh", "warc", "7z", "rpm", "iso", "rar", "gzip", "gz", "bzip2", "bz2",
-        "xz", "zstd", "zst", "lzip", "lz", "lzma",
+        "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tgz", "tbz2", "txz", "tar", "zip", "cpio", "ar",
+        "lha", "lzh", "warc", "7z", "rpm", "iso", "rar", "gzip", "gz", "bzip2", "bz2", "xz",
+        "zstd", "zst", "lzip", "lz", "lzma",
     ] {
         if name.ends_with(candidate) {
             return match candidate {

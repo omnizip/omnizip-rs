@@ -96,7 +96,13 @@ impl LhaWriter {
             }
             _ => {
                 let (dir, base) = split_name(name)?;
-                (dir, base, "-lh0-", data.len() as u32, 0o100_000 | (mode & 0o7777))
+                (
+                    dir,
+                    base,
+                    "-lh0-",
+                    data.len() as u32,
+                    0o100_000 | (mode & 0o7777),
+                )
             }
         };
         let mtime = u32::try_from(if options.mtime == 0 {
@@ -304,9 +310,7 @@ fn build_header(input: &HeaderInput<'_>) -> Result<Vec<u8>, ArchiveError> {
         ));
     }
     if input.basename.is_empty() {
-        return Err(ArchiveError::InvalidArchive(
-            "LHA filename is empty".into(),
-        ));
+        return Err(ArchiveError::InvalidArchive("LHA filename is empty".into()));
     }
     let mut header = vec![0u8; 24];
     header[2..7].copy_from_slice(input.method.as_bytes());
@@ -368,8 +372,8 @@ fn build_header(input: &HeaderInput<'_>) -> Result<Vec<u8>, ArchiveError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lha::LhaReader;
     use crate::archive_core::ArchiveReader;
+    use crate::lha::LhaReader;
 
     fn opts() -> WriteOptions {
         WriteOptions::deterministic().with_mtime(1_700_000_000)

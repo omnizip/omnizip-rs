@@ -139,10 +139,7 @@ impl ArchiveReader for LhaReader {
             .get(index)
             .ok_or_else(|| ArchiveError::InvalidArchive(format!("no LHA entry {index}")))?
             .clone();
-        if matches!(
-            header.kind,
-            EntryKind::Directory | EntryKind::Symlink(_)
-        ) {
+        if matches!(header.kind, EntryKind::Directory | EntryKind::Symlink(_)) {
             return Ok(Vec::new());
         }
         let comp_len = usize::try_from(header.comp_size)

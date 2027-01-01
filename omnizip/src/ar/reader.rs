@@ -1,10 +1,10 @@
 //! `ar` reader — parses SysV/GNU and BSD variant archives from memory.
 #![forbid(unsafe_code)]
 
-use crate::archive_core::{ArchiveEntry, ArchiveError, ArchiveReader, EntryKind};
 use crate::ar::{
     BSD_SYMBOL_TABLE, HEADER_SIZE, MAGIC, STRING_TABLE, SYMBOL_TABLE, SYMBOL_TABLE_64,
 };
+use crate::archive_core::{ArchiveEntry, ArchiveError, ArchiveReader, EntryKind};
 use std::path::Path;
 
 /// One raw member header discovered during the first scan pass.
@@ -64,9 +64,9 @@ impl ArReader {
             }
         }
         let strtab: &[u8] = match string_table {
-            Some((start, len)) => data
-                .get(start..start + len)
-                .ok_or_else(|| ArchiveError::InvalidArchive("truncated ar filename table".into()))?,
+            Some((start, len)) => data.get(start..start + len).ok_or_else(|| {
+                ArchiveError::InvalidArchive("truncated ar filename table".into())
+            })?,
             None => &[],
         };
 
@@ -76,9 +76,9 @@ impl ArReader {
             let Some((name, data_start, data_len)) = resolve_member(header, data, strtab)? else {
                 continue;
             };
-            let body = data.get(data_start..data_start + data_len).ok_or_else(|| {
-                ArchiveError::InvalidArchive("truncated ar member data".into())
-            })?;
+            let body = data
+                .get(data_start..data_start + data_len)
+                .ok_or_else(|| ArchiveError::InvalidArchive("truncated ar member data".into()))?;
             let mode = header.mode;
             let kind = match mode & 0o170_000 {
                 0o040_000 => EntryKind::Directory,

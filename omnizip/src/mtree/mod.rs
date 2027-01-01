@@ -135,7 +135,10 @@ pub(crate) fn escape_mtree(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for &byte in text.as_bytes() {
         let safe = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'/' | b'.' | b'-' | b'_' | b'+' | b':' | b'@' | b',' | b'%');
+            || matches!(
+                byte,
+                b'/' | b'.' | b'-' | b'_' | b'+' | b':' | b'@' | b',' | b'%'
+            );
         if safe {
             out.push(char::from(byte));
         } else {
@@ -169,8 +172,7 @@ pub(crate) fn unescape_mtree(bytes: &[u8]) -> Result<Vec<u8>, String> {
             && (b'0'..=b'7').contains(&bytes[i + 2])
             && (b'0'..=b'7').contains(&bytes[i + 3])
         {
-            let value =
-                ((next - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            let value = ((next - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
             out.push(value);
             i += 4;
             continue;

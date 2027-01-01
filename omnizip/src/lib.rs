@@ -34,10 +34,10 @@ mod clock;
 
 pub mod format_support;
 
-#[cfg(feature = "archive_core")]
-pub mod archive_core;
 #[cfg(feature = "ar")]
 pub mod ar;
+#[cfg(feature = "archive_core")]
+pub mod archive_core;
 #[cfg(feature = "blosc")]
 pub mod blosc;
 #[cfg(feature = "brotli")]

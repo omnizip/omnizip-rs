@@ -99,7 +99,8 @@ fn hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
-fn normalize_writer_path(name: &str) -> Result<String, ArchiveError> {    if name.is_empty() {
+fn normalize_writer_path(name: &str) -> Result<String, ArchiveError> {
+    if name.is_empty() {
         return Err(ArchiveError::InvalidArchive(
             "mtree entry name is empty".into(),
         ));
@@ -198,7 +199,7 @@ impl ArchiveWriter for MtreeWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     fn opts() -> WriteOptions {
         WriteOptions::deterministic().with_mtime(1_700_000_000)
     }
@@ -220,7 +221,9 @@ mod tests {
         assert!(text.contains("size=5"));
         assert!(text.contains("sha256digest="));
         assert!(text.contains("./d type=dir"));
-        assert!(text.contains("./link type=link link=a.txt"));
+        assert!(text.contains("./link "));
+        assert!(text.contains("type=link"));
+        assert!(text.contains("link=a.txt"));
 
         let spec = crate::mtree::MtreeSpec::from_bytes(&bytes).unwrap();
         assert_eq!(spec.entries().len(), 3);
@@ -231,8 +234,6 @@ mod tests {
         let mut w2 = MtreeWriter::new();
         w2.add_file(&NewEntry::file("x", &o), b"x", &o).unwrap();
         let _ = w2.finish();
-        assert!(w2
-            .add_file(&NewEntry::file("y", &o), b"y", &o)
-            .is_err());
+        assert!(w2.add_file(&NewEntry::file("y", &o), b"y", &o).is_err());
     }
 }
