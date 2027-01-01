@@ -455,7 +455,7 @@ pub fn extract_parallel<R: ParallelReader + Sync>(
 /// Reject `safe` paths (relative to `root`) whose intermediate
 /// components contain a symlink: `alias/file.txt` after `alias ->
 /// elsewhere` would be written through the link.
-fn ensure_no_symlink_ancestor(root: &Path, safe: &str) -> Result<(), ArchiveError> {
+pub(crate) fn ensure_no_symlink_ancestor(root: &Path, safe: &str) -> Result<(), ArchiveError> {
     let mut current = root.to_path_buf();
     for component in Path::new(safe).components() {
         current = current.join(component.as_os_str());

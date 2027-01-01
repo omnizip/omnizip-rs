@@ -142,6 +142,17 @@ and bounded-memory streaming `ZipEntryStream`. Breaches are
 `ArchiveError::Security` naming the limit. Legacy `from_bytes` / `new`
 stay permissive. See [`docs/zip-packages.md`](docs/zip-packages.md).
 
+**Streaming extraction** — `omnizip::extraction::extract_to_dir` /
+`extract_to_dir_with_policy` / `extract_to_dir_with_options`: file-path
+extraction of TAR, TAR.GZ (`.tgz`), single-file gzip and ZIP archives
+straight to an output directory through fixed working buffers (no whole
+archive or whole-entry materialization for TAR/TAR.GZ and ZIP
+STORE/DEFLATE). Reuses `TarStreamReader`, `gzip_reader`,
+`ZipStreamReader` / `ZipEntryStream`, and the shared `SecurityPolicy` /
+`ExtractionBudget` / `PathCollisionTracker` boundary; returns
+`StreamExtractStats` and supports cooperative cancellation via
+`StreamExtractOptions`. See `docs/EXTRACTION-SECURITY.md`.
+
 **Arrolio** — downstream consumer migrating ZIP I/O to
 `omnizip::zip::{ZipReader, ZipWriter, ZipStreamReader}` for IDML/EPUB
 packages (stored-first `mimetype`, ordered entries, per-entry methods,

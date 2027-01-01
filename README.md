@@ -110,6 +110,37 @@ caps so lying headers cannot allocate past the limit); streaming
 contract, exact limits, and Arrolio consumption example are in
 [`docs/zip-packages.md`](docs/zip-packages.md).
 
+### Streaming extraction to disk (bounded memory)
+
+`omnizip::extraction::extract_to_dir` extracts TAR, TAR.GZ (`.tgz`),
+single-file gzip, and ZIP archives from a file path straight into an
+output directory without materializing the archive or its entries:
+
+```rust
+use omnizip::archive_core::security::SecurityPolicy;
+use omnizip::extraction::{extract_to_dir, extract_to_dir_with_policy};
+
+let stats = extract_to_dir("archive.tar.gz", "out/")?;
+assert_eq!(stats.files, 3);
+
+let policy = SecurityPolicy::default();
+let stats = extract_to_dir_with_policy("archive.zip", "out/", &policy)?;
+```
+
+Entry bodies are copied through one fixed-size buffer (default 64 KiB;
+`StreamExtractOptions::with_buffer_size`); TAR/TAR.GZ stream through
+`TarStreamReader` + `gzip_reader`, ZIP through `ZipStreamReader` +
+`ZipEntryStream` for STORE/DEFLATE entries. The same `SecurityPolicy`
+guards apply (entry count, traversal/absolute/duplicate/case
+collisions, per-entry/total/ratio budgets, symlink target and ancestor
+checks) and violations return `Error::Archive(ArchiveError::Security)`.
+`StreamExtractOptions` also accepts a cooperative cancellation flag
+(`Arc<AtomicBool>`, returning `Error::Cancelled`), and
+`StreamExtractStats` reports counts and bytes written. The memory
+contract and boundaries (non-STORE/DEFLATE ZIP methods use the buffered
+decoder; no recursive nesting) are in
+[`docs/EXTRACTION-SECURITY.md`](docs/EXTRACTION-SECURITY.md).
+
 ### Zstandard seekable, patch-from and `dcz`
 
 - **Seekable format** (`omnizip::zstd::seekable`): `SeekableWriter` /

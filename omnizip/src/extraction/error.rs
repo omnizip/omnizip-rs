@@ -25,6 +25,11 @@ pub enum Error {
     #[error("Filter `{pattern}` matched no file.")]
     FilterNotFound { pattern: String },
 
+    /// Cooperative cancellation was requested through the streaming
+    /// extraction options.
+    #[error("extraction cancelled")]
+    Cancelled,
+
     /// A nested archive failed and has no fallback.
     #[error("extraction failed for {path}: {source}")]
     Extract {
