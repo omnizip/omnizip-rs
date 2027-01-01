@@ -21,5 +21,7 @@ pub use encoder::{
     optimal_table_log, write_ncount, CTable,
 };
 pub use from_stream::read_fse_table;
+pub(crate) use from_stream::read_ncount;
 pub use interleaved::decode_stream;
+pub(crate) use table::{build_states, MAX_TABLE_ENTRIES};
 pub use table::{FseDecoder, FseState, Table};
