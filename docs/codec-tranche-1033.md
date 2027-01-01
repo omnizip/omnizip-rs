@@ -169,7 +169,7 @@ cargo run --release -p omnizip-bench --example zstd_seekable_patch_bench
   bitstreams; LZVN opcode grammar.
 - API: `lzfse::compress`, `lzfse::decompress`,
   `lzfse::decompress_with_limit`, `LzfseCodec` (`CodecId::LZFSE =
-  0x0016`, levels 0–9 all equivalent), streaming
+  0x0017`, levels 0–9 all equivalent), streaming
   `LzfseStreamingEncoder` / `LzfseStreamingDecoder` / `LzfseReader`.
 - Decoder: all five block types, including `bvx1` (772-byte V1 header
   layout the reference encoder never emits); validates header limits,
