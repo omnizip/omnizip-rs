@@ -9,10 +9,10 @@ use crate::archive_core::{ArchiveError, ArchiveWriter, EntryKind, NewEntry, Writ
 use crate::codecs::{Codec, CompressionLevel};
 use crate::zip::{
     ATTR_DIRECTORY, CENTRAL_SIG, EOCD_SIG, FLAG_ENCRYPTED, FLAG_LZMA_EOS, FLAG_UTF8, LOCAL_SIG,
-    METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA, METHOD_STORE, METHOD_ZSTD,
-    UNIX_DIR_MODE, UNIX_EXTRA_FIELD_TAG, UNIX_FILE_MODE, UNIX_SYMLINK_MODE, VERSION_BZIP2,
-    VERSION_DEFAULT, VERSION_DEFLATE64, VERSION_LZMA, VERSION_ZIP64, VERSION_ZSTD, ZIP64_EOCD_SIG,
-    ZIP64_EXTRA_TAG, ZIP64_LOCATOR_SIG,
+    METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA, METHOD_STORE, METHOD_XZ,
+    METHOD_ZSTD, UNIX_DIR_MODE, UNIX_EXTRA_FIELD_TAG, UNIX_FILE_MODE, UNIX_SYMLINK_MODE,
+    VERSION_BZIP2, VERSION_DEFAULT, VERSION_DEFLATE64, VERSION_LZMA, VERSION_ZIP64, VERSION_ZSTD,
+    ZIP64_EOCD_SIG, ZIP64_EXTRA_TAG, ZIP64_LOCATOR_SIG,
 };
 use std::collections::BTreeMap;
 
@@ -25,6 +25,7 @@ pub enum ZipMethod {
     Bzip2,
     Lzma,
     Zstd,
+    Xz,
 }
 
 impl ZipMethod {
@@ -36,6 +37,7 @@ impl ZipMethod {
             Self::Bzip2 => METHOD_BZIP2,
             Self::Lzma => METHOD_LZMA,
             Self::Zstd => METHOD_ZSTD,
+            Self::Xz => METHOD_XZ,
         }
     }
 
@@ -46,6 +48,7 @@ impl ZipMethod {
             Self::Bzip2 => VERSION_BZIP2,
             Self::Lzma => VERSION_LZMA,
             Self::Zstd => VERSION_ZSTD,
+            Self::Xz => VERSION_LZMA,
         }
     }
 }
@@ -383,6 +386,8 @@ fn compress_with(method: ZipMethod, data: &[u8]) -> Result<Vec<u8>, ArchiveError
         }
         ZipMethod::Zstd => crate::zstd::compress(data, crate::zstd::ZstdLevel::Default)
             .map_err(|e| ArchiveError::InvalidArchive(format!("zstd: {e}"))),
+        ZipMethod::Xz => crate::lzma::xz_compress(data)
+            .map_err(|e| ArchiveError::InvalidArchive(format!("xz: {e}"))),
     }
 }
 
@@ -620,6 +625,7 @@ mod tests {
             ZipMethod::Bzip2,
             ZipMethod::Lzma,
             ZipMethod::Zstd,
+            ZipMethod::Xz,
         ] {
             let bytes = demo(m);
             let mut r = ZipReader::from_bytes(&bytes).unwrap();
@@ -647,7 +653,12 @@ mod tests {
         use crate::archive_core::{ArchiveReader, NewEntry, WriteOptions};
         let opts = WriteOptions::deterministic();
         let payload = b"encrypted zipx payload\n".repeat(40);
-        for method in [ZipMethod::Bzip2, ZipMethod::Lzma, ZipMethod::Zstd] {
+        for method in [
+            ZipMethod::Bzip2,
+            ZipMethod::Lzma,
+            ZipMethod::Zstd,
+            ZipMethod::Xz,
+        ] {
             let mut w = ZipWriter::new()
                 .with_password("zipx-secret")
                 .with_method(method);

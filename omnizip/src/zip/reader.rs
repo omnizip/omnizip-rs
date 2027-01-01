@@ -9,7 +9,7 @@ use crate::codecs::StreamingDecoder;
 use crate::libdeflate::streaming::RawDeflateStreamingDecoder;
 use crate::zip::{
     CENTRAL_SIG, EOCD_SIG, LOCAL_SIG, METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA,
-    METHOD_STORE, METHOD_ZSTD, METHOD_ZSTD_LEGACY, UNIX_EXTRA_FIELD_TAG, ZIP64_EOCD_SIG,
+    METHOD_STORE, METHOD_XZ, METHOD_ZSTD, METHOD_ZSTD_LEGACY, UNIX_EXTRA_FIELD_TAG, ZIP64_EOCD_SIG,
     ZIP64_EXTRA_TAG, ZIP64_LOCATOR_SIG,
 };
 use std::fs::File;
@@ -717,6 +717,8 @@ impl StoredEntry {
                 .map_err(|e| ArchiveError::InvalidArchive(format!("bzip2: {e}")))?,
             METHOD_ZSTD | METHOD_ZSTD_LEGACY => crate::zstd::decompress(raw, u32::MAX)
                 .map_err(|e| ArchiveError::InvalidArchive(format!("zstd: {e}")))?,
+            METHOD_XZ => crate::lzma::xz_decompress(raw)
+                .map_err(|e| ArchiveError::InvalidArchive(format!("xz: {e}")))?,
             other => {
                 return Err(ArchiveError::UnsupportedFeature {
                     reason: format!("compression method {other} not supported"),
