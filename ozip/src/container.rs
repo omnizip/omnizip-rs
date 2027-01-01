@@ -586,7 +586,8 @@ pub(crate) fn create_with_threads(
         | OutputFormat::Xz
         | OutputFormat::Zstd
         | OutputFormat::Lzip
-        | OutputFormat::LzmaAlone => {
+        | OutputFormat::LzmaAlone
+        | OutputFormat::Lzfse => {
             unreachable!("single-file formats return in the branch above")
         }
         OutputFormat::Tar => {
