@@ -165,7 +165,7 @@ pub fn known_corpora() -> &'static [CorpusSpec] {
             name: "enwik8",
             description: "Enwik8 — first 100 MB of English Wikipedia XML",
             approx_size: 100_000_000,
-            url: "http://mattmahoney.net/dc/enwik8.zip",
+            url: "https://mattmahoney.net/dc/enwik8.zip",
             files: &["enwik8"],
         },
         // NOTE: AIT 2026 corpus (TODO 90) is exposed as a synthetic

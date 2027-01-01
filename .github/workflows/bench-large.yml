@@ -1,0 +1,49 @@
+name: Large-corpora benchmarks
+
+# Silesia (~200 MB) and enwik8 (~100 MB) comparison against reference
+# CLIs. Manual dispatch only: the corpora download and reference-tool
+# runs are deliberately separate from the per-PR/archive benchmark
+# workflow so normal CI stays fast.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  large:
+    name: Large corpora (silesia, enwik8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-large
+      - name: Install reference tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xz-utils zstd brotli bzip2 gzip lz4 libdeflate-tools p7zip-full || true
+      - name: Build benchmark binary
+        run: cargo build --release -p omnizip-bench
+      - name: Run large-corpora comparisons
+        shell: bash
+        run: |
+          set -euo pipefail
+          for spec in "zstd:3,9" "lzma:3,6" "bzip2:6" "deflate:6"; do
+            codec="${spec%%:*}"
+            levels="${spec#*:}"
+            echo "== $codec levels $levels"
+            ./target/release/omnizip-bench --compare \
+              --corpus silesia,enwik8 --codec "$codec" --level "$levels" \
+              --iterations 1 --format json > "large-${codec}.json"
+          done
+          ls -l large-*.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks-large-corpora
+          path: large-*.json
+          if-no-files-found: error
