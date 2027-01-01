@@ -171,7 +171,7 @@ fn check_tar(path: &Path) {
         .expect("tar entry")
         .expect("tar entry present");
     assert_eq!(entry.name, "big.bin");
-    assert_eq!(entry.size, SIZE);
+    assert_eq!(entry.size, Some(SIZE));
 }
 
 fn check_zip(path: &Path) {
