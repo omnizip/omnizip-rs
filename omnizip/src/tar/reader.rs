@@ -2,8 +2,8 @@
 //! long-name/long-link and pax extended-header consumption.
 #![forbid(unsafe_code)]
 
-use crate::archive_core::{ArchiveEntry, ArchiveError, ArchiveReader};
-use crate::tar::header::{padding_len, parse, to_entry};
+use crate::archive_core::{ArchiveEntry, ArchiveError, ArchiveReader, EntryKind};
+use crate::tar::header::{padding_len, parse, to_entry, RawHeader};
 use crate::tar::sparse::{self, PaxSparse};
 use crate::tar::{
     BLOCK_SIZE, HEADER_SIZE, TYPE_GNU_LONGLINK, TYPE_GNU_LONGNAME, TYPE_GNU_SPARSE,
@@ -207,6 +207,10 @@ pub struct TarStreamReader<R: Read> {
     /// extension chains). `None` keeps the historical unbounded
     /// behavior.
     metadata_limit: Option<u64>,
+    /// Set when the current entry is a GNU sparse member: the validation
+    /// passed and its metadata is returned by `next_entry`, but its body
+    /// cannot be reconstructed, so reads refuse with this reason.
+    sparse_reason: Option<String>,
 }
 
 impl<R: Read> TarStreamReader<R> {
@@ -225,6 +229,7 @@ impl<R: Read> TarStreamReader<R> {
             data_offset: None,
             data_len: None,
             metadata_limit: None,
+            sparse_reason: None,
         }
     }
 
@@ -262,13 +267,22 @@ impl<R: Read> TarStreamReader<R> {
     /// from the previous entry, and consuming GNU/PAX metadata entries).
     /// Returns `None` at the end-of-archive marker or clean EOF.
     ///
+    /// GNU sparse members (old-GNU `typeflag 'S'` and pax `GNU.sparse.*`)
+    /// are yielded with their metadata (as [`EntryKind::Other`]`(b'S')`)
+    /// after their sparse map validates, so index/stat consumers can list
+    /// the archive without reading sparse payload bytes. Their data reads
+    /// still fail with [`ArchiveError::UnsupportedFeature`] (sparse
+    /// reconstruction is not implemented); malformed sparse maps are
+    /// rejected with [`ArchiveError::InvalidArchive`].
+    ///
     /// # Errors
     ///
-    /// [`ArchiveError::InvalidArchive`] on checksum or structure errors, or
-    /// IO errors from the underlying reader.
+    /// [`ArchiveError::InvalidArchive`] on checksum, sparse-map or
+    /// structure errors, or IO errors from the underlying reader.
     pub fn next_entry(&mut self) -> Result<Option<ArchiveEntry>, ArchiveError> {
         self.data_offset = None;
         self.data_len = None;
+        self.sparse_reason = None;
         if self.ended {
             return Ok(None);
         }
@@ -365,40 +379,43 @@ impl<R: Read> TarStreamReader<R> {
                             }
                         }
                         sparse::validate_old_gnu(&header_data, &ext_bytes)?;
-                        return Err(sparse::old_gnu_unsupported(Some(&raw.name)));
+                        let mut entry = self.entry_with_pending_metadata(&raw);
+                        let reason = sparse::old_gnu_reason(Some(&entry.name));
+                        entry.kind = EntryKind::Other(TYPE_GNU_SPARSE);
+                        let pos = self.position;
+                        self.set_sparse_entry(reason, pos, data_len, data_len, padding);
+                        return Ok(Some(entry));
                     }
                     if let Some(pax_sparse) = pending_pax_sparse.take() {
+                        let body_start = self.position;
+                        let mut body_remaining = data_len;
                         let body = if pax_sparse.map_in_body() && data_len <= 4 * 1024 * 1024 {
-                            Some(self.read_body(data_len)?)
+                            let body = self.read_body(data_len)?;
+                            // The body (including the 1.0 map block) was
+                            // consumed for validation; only padding is
+                            // left to skip before the next header.
+                            body_remaining = 0;
+                            Some(body)
                         } else {
                             None
                         };
                         let format = pax_sparse.validate(raw.size, body.as_deref())?;
-                        return Err(sparse::pax_unsupported(&pax_sparse, &format));
-                    }
-                    let mut entry = to_entry(&raw);
-                    if let Some(name) = self.pending_long_name.take() {
-                        entry.name = name;
-                        if matches!(entry.kind, crate::archive_core::EntryKind::Directory)
-                            && !entry.name.ends_with('/')
-                        {
-                            entry.name.push('/');
+                        let mut entry = self.entry_with_pending_metadata(&raw);
+                        if let Some(name) = pax_sparse.name() {
+                            entry.name = name.to_string();
                         }
+                        let reason = sparse::pax_reason(&pax_sparse, &format, &entry.name);
+                        entry.kind = EntryKind::Other(TYPE_GNU_SPARSE);
+                        self.set_sparse_entry(
+                            reason,
+                            body_start,
+                            data_len,
+                            body_remaining,
+                            padding,
+                        );
+                        return Ok(Some(entry));
                     }
-                    if let Some(path) = self.pending_pax_path.take() {
-                        entry.name = path;
-                    }
-                    if let Some(link) = self.pending_long_link.take() {
-                        entry.kind = match entry.kind {
-                            crate::archive_core::EntryKind::Symlink(_) => {
-                                crate::archive_core::EntryKind::Symlink(link)
-                            }
-                            crate::archive_core::EntryKind::HardLink(_) => {
-                                crate::archive_core::EntryKind::HardLink(link)
-                            }
-                            other => other,
-                        };
-                    }
+                    let entry = self.entry_with_pending_metadata(&raw);
                     self.body_remaining = data_len;
                     self.padding_remaining = padding;
                     self.data_offset = Some(self.position);
@@ -407,6 +424,62 @@ impl<R: Read> TarStreamReader<R> {
                 }
             }
         }
+    }
+
+    /// Build an entry from `raw`, applying pending GNU long-name and pax
+    /// `path` / `linkpath` overrides (consuming them).
+    fn entry_with_pending_metadata(&mut self, raw: &RawHeader) -> ArchiveEntry {
+        let mut entry = to_entry(raw);
+        if let Some(name) = self.pending_long_name.take() {
+            entry.name = name;
+            if matches!(entry.kind, EntryKind::Directory) && !entry.name.ends_with('/') {
+                entry.name.push('/');
+            }
+        }
+        if let Some(path) = self.pending_pax_path.take() {
+            entry.name = path;
+        }
+        if let Some(link) = self.pending_long_link.take() {
+            entry.kind = match entry.kind {
+                EntryKind::Symlink(_) => EntryKind::Symlink(link),
+                EntryKind::HardLink(_) => EntryKind::HardLink(link),
+                other => other,
+            };
+        }
+        entry
+    }
+
+    /// Record a yielded sparse entry: its metadata is visible through
+    /// `next_entry` / `entry_data_offset` / `entry_data_len`, its body is
+    /// refused on read, and `body_remaining` / `padding_remaining`
+    /// advance the stream past the entry on the next `next_entry`.
+    fn set_sparse_entry(
+        &mut self,
+        reason: String,
+        data_offset: u64,
+        data_len: u64,
+        body_remaining: u64,
+        padding_remaining: u64,
+    ) {
+        self.sparse_reason = Some(reason);
+        self.data_offset = Some(data_offset);
+        self.data_len = Some(data_len);
+        self.body_remaining = body_remaining;
+        self.padding_remaining = padding_remaining;
+    }
+
+    /// Whether the entry most recently returned by
+    /// [`next_entry`](Self::next_entry) is a GNU sparse member whose
+    /// payload cannot be read (sparse reconstruction is not implemented).
+    #[must_use]
+    pub fn current_entry_is_sparse(&self) -> bool {
+        self.sparse_reason.is_some()
+    }
+
+    /// Why the current sparse entry's data cannot be read, when
+    /// [`current_entry_is_sparse`](Self::current_entry_is_sparse) is true.
+    pub(crate) fn current_sparse_reason(&self) -> Option<&str> {
+        self.sparse_reason.as_deref()
     }
 
     /// Absolute byte offset of the current entry's data within the
@@ -518,6 +591,14 @@ fn padding_u64(size: u64) -> u64 {
 
 impl<R: Read> Read for TarStreamReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(reason) = &self.sparse_reason {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                ArchiveError::UnsupportedFeature {
+                    reason: reason.clone(),
+                },
+            ));
+        }
         if buf.is_empty() || self.body_remaining == 0 {
             return Ok(0);
         }

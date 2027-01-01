@@ -1648,15 +1648,30 @@ pub(crate) fn decode_distance_from_code(
     }
     // Long-distance code with optional postfix. Does NOT write to dist_rb;
     // the caller's LZ77 copy path updates dist_rb and dist_rb_idx.
-    let postfix_mask = (1i32 << npostfix) - 1;
-    let mut distval = dist_code - num_direct as i32;
+    //
+    // Compute in u64: the large-window distance alphabet extends the code
+    // range far beyond what a 32-bit window can address, and a malformed
+    // stream can pick any symbol in the distance Huffman table. Shift and
+    // add without overflowing; a distance that does not fit in u32 (or
+    // needs more than 32 extra bits) is saturated to u32::MAX, which the
+    // callers reject as an invalid back-reference distance.
+    let postfix_mask = (1u64 << npostfix) - 1;
+    let mut distval = (dist_code as u64).saturating_sub(u64::from(num_direct));
     let postfix = distval & postfix_mask;
     distval >>= npostfix;
-    let nbits = ((distval as u32) >> 1) + 1;
+    let nbits = (distval >> 1) + 1;
+    if nbits > 32 {
+        return u32::MAX;
+    }
     let offset = (((distval & 1) + 2) << nbits) - 4;
-    let extra = br.read_bits(nbits);
-    let raw = (offset + extra as i32) << npostfix;
-    (raw + postfix + num_direct as i32 - NUM_DISTANCE_SHORT_CODES + 1) as u32
+    let extra = br.read_bits(nbits as u32);
+    let raw = (offset + u64::from(extra)) << npostfix;
+    let distance = raw
+        .saturating_add(postfix)
+        .saturating_add(u64::from(num_direct))
+        .saturating_sub(NUM_DISTANCE_SHORT_CODES as u64)
+        .saturating_add(1);
+    u32::try_from(distance).unwrap_or(u32::MAX)
 }
 
 /// Read a `DecodeVarLenUint8`-encoded value (RFC 7932 §9.3 `MoreBlockLengths`).

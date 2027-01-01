@@ -200,6 +200,12 @@ impl<'a> QuantumDecoder<'a> {
                     self.frame_todo -= 1;
                 } else {
                     let (match_offset, match_length) = self.decode_match(selector)?;
+                    if match_length > self.frame_todo {
+                        return Err(Error::InvalidField {
+                            field: "Quantum match length exceeds frame",
+                            value: match_length as u32,
+                        });
+                    }
                     if self.window_posn + match_length > self.window_size {
                         return Err(Error::InvalidField {
                             field: "Quantum match exceeds window boundary",
