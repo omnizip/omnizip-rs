@@ -56,11 +56,15 @@ pub fn crc32(data: &[u8]) -> u32 {
     crc.finalize()
 }
 
-/// CRC-32 (IEEE, reflected) lookup table.
-const CRC32_TABLE: [u32; 256] = build_crc32_table();
+/// CRC-32 (IEEE, reflected) sliced-by-8 lookup tables.
+///
+/// `CRC32_TABLES[0]` is the classic byte table; tables 1..8 are the
+/// precomputed shifts used to consume eight input bytes per iteration
+/// (Intel slicing-by-8). Results are bit-identical to the byte loop.
+const CRC32_TABLES: [[u32; 256]; 8] = build_crc32_tables();
 
-const fn build_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn build_crc32_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -73,10 +77,20 @@ const fn build_crc32_table() -> [u32; 256] {
             };
             bit += 1;
         }
-        table[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
 /// Incremental CRC-32 state for streaming writers.
@@ -95,8 +109,21 @@ impl Crc32 {
     /// Fold another chunk of input into the checksum.
     pub fn update(&mut self, data: &[u8]) {
         let mut crc = self.state;
-        for &b in data {
-            crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+        let mut chunks = data.chunks_exact(8);
+        for chunk in &mut chunks {
+            let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+            let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+                ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+                ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+                ^ CRC32_TABLES[4][((lo >> 24) & 0xFF) as usize]
+                ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+                ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+                ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+                ^ CRC32_TABLES[0][((hi >> 24) & 0xFF) as usize];
+        }
+        for &b in chunks.remainder() {
+            crc = CRC32_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
         }
         self.state = crc;
     }
@@ -1135,5 +1162,28 @@ mod tests {
             pos += n;
         }
         assert_eq!(pos, total);
+    }
+    #[test]
+    fn slice_by_8_crc32_matches_known_vectors() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let data: Vec<u8> = (0..4096).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        // Compare incremental chunks against one-shot and a byte-wise
+        // reference for a chunk boundary crossing.
+        let one = crc32(&data);
+        let mut c = Crc32::new();
+        c.update(&data[..3]);
+        c.update(&data[3..1001]);
+        c.update(&data[1001..]);
+        assert_eq!(c.finalize(), one);
+        let mut reference = 0xFFFF_FFFFu32;
+        for &b in &data {
+            reference ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (reference & 1).wrapping_neg();
+                reference = (reference >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        assert_eq!(one, !reference);
     }
 }
