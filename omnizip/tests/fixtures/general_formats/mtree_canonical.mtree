@@ -1,0 +1,7 @@
+#mtree
+/set type=file mode=0644
+. type=dir mode=0755
+./a.txt size=5 time=1700000000.0 sha256digest=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+./d type=dir mode=0755
+./d/b.txt size=3 time=1700000000.0
+./link type=link link=a.txt

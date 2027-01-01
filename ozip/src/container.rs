@@ -218,6 +218,26 @@ const FORMATS: &[FormatSpec] = &[
         write: true,
     },
     FormatSpec {
+        name: "ar",
+        extensions: &["ar"],
+        write: true,
+    },
+    FormatSpec {
+        name: "deb",
+        extensions: &["deb"],
+        write: false,
+    },
+    FormatSpec {
+        name: "lha",
+        extensions: &["lha", "lzh"],
+        write: true,
+    },
+    FormatSpec {
+        name: "warc",
+        extensions: &["warc"],
+        write: true,
+    },
+    FormatSpec {
         name: "7z",
         extensions: &["7z"],
         write: true,
@@ -277,6 +297,9 @@ enum OutputFormat {
     TarZstd,
     Zip,
     Cpio,
+    Ar,
+    Lha,
+    Warc,
     SevenZip,
     Rpm,
     Iso,
@@ -299,6 +322,12 @@ fn infer_output(archive: &Path, explicit: Option<&str>) -> Result<OutputFormat, 
             "tar.zst" => Ok(OutputFormat::TarZstd),
             "zip" => Ok(OutputFormat::Zip),
             "cpio" => Ok(OutputFormat::Cpio),
+            "ar" => Ok(OutputFormat::Ar),
+            "deb" => Err(
+                "creating .deb packages is not supported; create an ar archive instead".into(),
+            ),
+            "lha" | "lzh" => Ok(OutputFormat::Lha),
+            "warc" => Ok(OutputFormat::Warc),
             "7z" => Ok(OutputFormat::SevenZip),
             "rpm" => Ok(OutputFormat::Rpm),
             "iso" => Ok(OutputFormat::Iso),
@@ -318,9 +347,9 @@ fn infer_output(archive: &Path, explicit: Option<&str>) -> Result<OutputFormat, 
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     for candidate in [
-        "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tgz", "tbz2", "txz", "tar", "zip", "cpio", "7z",
-        "rpm", "iso", "rar", "gzip", "gz", "bzip2", "bz2", "xz", "zstd", "zst", "lzip", "lz",
-        "lzma",
+        "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tgz", "tbz2", "txz", "tar", "zip", "cpio",
+        "ar", "lha", "lzh", "warc", "7z", "rpm", "iso", "rar", "gzip", "gz", "bzip2", "bz2",
+        "xz", "zstd", "zst", "lzip", "lz", "lzma",
     ] {
         if name.ends_with(candidate) {
             return match candidate {
@@ -337,6 +366,9 @@ fn infer_output(archive: &Path, explicit: Option<&str>) -> Result<OutputFormat, 
                 "lzma" => Ok(OutputFormat::LzmaAlone),
                 "zip" => Ok(OutputFormat::Zip),
                 "cpio" => Ok(OutputFormat::Cpio),
+                "ar" => Ok(OutputFormat::Ar),
+                "lha" | "lzh" => Ok(OutputFormat::Lha),
+                "warc" => Ok(OutputFormat::Warc),
                 "7z" => Ok(OutputFormat::SevenZip),
                 "rpm" => Ok(OutputFormat::Rpm),
                 "iso" => Ok(OutputFormat::Iso),
@@ -584,6 +616,21 @@ pub(crate) fn create_with_threads(
             write_all(&mut w, &staged, &options)?;
             w.finish_bytes().map_err(|e| e.to_string())?
         }
+        OutputFormat::Ar => {
+            let mut w = omnizip::ar::ArWriter::new();
+            write_all(&mut w, &staged, &options)?;
+            w.finish_bytes().map_err(|e| e.to_string())?
+        }
+        OutputFormat::Lha => {
+            let mut w = omnizip::lha::LhaWriter::new();
+            write_all(&mut w, &staged, &options)?;
+            w.finish_bytes().map_err(|e| e.to_string())?
+        }
+        OutputFormat::Warc => {
+            let mut w = omnizip::warc::WarcWriter::new();
+            write_all(&mut w, &staged, &options)?;
+            w.finish_bytes().map_err(|e| e.to_string())?
+        }
         OutputFormat::SevenZip => {
             // Solid by default; level 0 stores, everything else LZMA2.
             let method = if level == 0 {
@@ -699,6 +746,9 @@ enum Opened {
     Tar(Box<omnizip::tar::TarReader>),
     Zip(Box<omnizip::zip::ZipReader>),
     Cpio(Box<omnizip::cpio::CpioReader>),
+    Ar(Box<omnizip::ar::ArReader>),
+    Lha(Box<omnizip::lha::LhaReader>),
+    Warc(Box<omnizip::warc::WarcReader>),
     SevenZip(Box<omnizip::sevenzip::reader::SevenZipReader>),
     Rpm(Box<omnizip::rpm::reader::RpmReader>),
     Iso(Box<omnizip::iso::reader::IsoReader>),
@@ -715,6 +765,9 @@ impl Opened {
             Self::Tar(r) => r.entries().map_err(|e| e.to_string()),
             Self::Zip(r) => r.entries().map_err(|e| e.to_string()),
             Self::Cpio(r) => r.entries().map_err(|e| e.to_string()),
+            Self::Ar(r) => r.entries().map_err(|e| e.to_string()),
+            Self::Lha(r) => r.entries().map_err(|e| e.to_string()),
+            Self::Warc(r) => r.entries().map_err(|e| e.to_string()),
             Self::SevenZip(r) => r.entries().map_err(|e| e.to_string()),
             Self::Rpm(r) => r.entries().map_err(|e| e.to_string()),
             Self::Iso(r) => r.entries().map_err(|e| e.to_string()),
@@ -737,6 +790,9 @@ impl Opened {
             Self::Tar(r) => r.read_entry(index).map_err(|e| e.to_string()),
             Self::Zip(r) => r.read_entry(index).map_err(|e| e.to_string()),
             Self::Cpio(r) => r.read_entry(index).map_err(|e| e.to_string()),
+            Self::Ar(r) => r.read_entry(index).map_err(|e| e.to_string()),
+            Self::Lha(r) => r.read_entry(index).map_err(|e| e.to_string()),
+            Self::Warc(r) => r.read_entry(index).map_err(|e| e.to_string()),
             Self::SevenZip(r) => r.read_entry(index).map_err(|e| e.to_string()),
             Self::Rpm(r) => r.read_entry(index).map_err(|e| e.to_string()),
             Self::Iso(r) => r.read_entry(index).map_err(|e| e.to_string()),
@@ -785,6 +841,9 @@ impl Opened {
             Self::Tar(r) => r.extract_to(dir, &policy).map_err(|e| e.to_string()),
             Self::Zip(r) => r.extract_to(dir, &policy).map_err(|e| e.to_string()),
             Self::Cpio(r) => r.extract_to(dir, &policy).map_err(|e| e.to_string()),
+            Self::Ar(r) => r.extract_to(dir, &policy).map_err(|e| e.to_string()),
+            Self::Lha(r) => r.extract_to(dir, &policy).map_err(|e| e.to_string()),
+            Self::Warc(r) => r.extract_to(dir, &policy).map_err(|e| e.to_string()),
             Self::SevenZip(r) => r.extract_to(dir, &policy).map_err(|e| e.to_string()),
             Self::Rpm(r) => r.extract_to(dir, &policy).map_err(|e| e.to_string()),
             Self::Iso(r) => r.extract_to(dir, &policy).map_err(|e| e.to_string()),
@@ -885,6 +944,19 @@ fn open_bytes_named(
         FormatKind::Cpio => omnizip::cpio::CpioReader::from_bytes(data)
             .map(|r| Opened::Cpio(Box::new(r)))
             .map_err(|e| e.to_string()),
+        FormatKind::Ar | FormatKind::Deb => omnizip::ar::ArReader::from_bytes(data)
+            .map(|r| Opened::Ar(Box::new(r)))
+            .map_err(|e| e.to_string()),
+        FormatKind::Lha => omnizip::lha::LhaReader::from_bytes(data)
+            .map(|r| Opened::Lha(Box::new(r)))
+            .map_err(|e| e.to_string()),
+        FormatKind::Warc => omnizip::warc::WarcReader::from_bytes(data)
+            .map(|r| Opened::Warc(Box::new(r)))
+            .map_err(|e| e.to_string()),
+        FormatKind::Mtree => Err(
+            "mtree is a manifest (use the omnizip::mtree API to parse/verify it), not an archive"
+                .into(),
+        ),
         FormatKind::SevenZip => {
             omnizip::sevenzip::reader::SevenZipReader::from_bytes_with_password(data, password)
                 .map(|r| Opened::SevenZip(Box::new(r)))
@@ -1399,6 +1471,11 @@ fn format_kind_name(kind: FormatKind) -> &'static str {
         FormatKind::Tar => "tar",
         FormatKind::Zip => "zip",
         FormatKind::Cpio => "cpio",
+        FormatKind::Ar => "ar",
+        FormatKind::Deb => "deb",
+        FormatKind::Lha => "lha",
+        FormatKind::Warc => "warc",
+        FormatKind::Mtree => "mtree",
         FormatKind::SevenZip => "7z",
         FormatKind::Rar5 => "rar5",
         FormatKind::Rar4 => "rar4",
@@ -1424,6 +1501,9 @@ fn canonical_ext(format: &str) -> &'static str {
         "lzma" | "lzma-alone" => "lzma",
         "zip" => "zip",
         "cpio" => "cpio",
+        "ar" => "ar",
+        "lha" | "lzh" => "lha",
+        "warc" => "warc",
         "7z" => "7z",
         "rpm" => "rpm",
         "iso" => "iso",

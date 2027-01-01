@@ -57,15 +57,32 @@ the published data; a library-to-library C benchmark would require linking C
 libraries into a separate harness and is out of scope for the zero-C-dependency
 build.
 
-### General format tranche (`#990`)
+### General format tranche (`#990`, `#1031`)
 
-ZIP Zstandard legacy method 20 read compatibility is implemented. The
-remaining proposals — ar/deb, LHA/LZH, WARC, mtree, ZIP methods 91 (ZEE
-preliminary), 95 (XZ), 98 (PPMd), 99 (LZFSE) and sparse TAR verification —
-are evaluated and deferred: each is a substantial new parser/writer and
-security surface. The format catalog documents current coverage precisely
-instead of claiming libarchive parity. New formats require a design issue,
-fixtures and fuzz targets before merge.
+ZIP Zstandard legacy method 20 read compatibility is implemented.
+Issue #1031 added the general-format tranche:
+
+- `ar`/`.deb`: GNU/BSD `ar` reader (GNU `//` and BSD `#1/` long names,
+  symbol tables skipped), deterministic `ar` writer (no linker symbol
+  table), and `.deb` layout parsing (`debian-binary` 2.0 plus
+  `control.tar.*`/`data.tar.*` names and compression suffixes); inner
+  tarballs are unpacked through the existing gzip/xz/zstd/bzip2 and tar
+  modules.
+- `lha`: header levels 0–3 with extended headers and per-entry CRC-16;
+  read methods `-lh0-`/`-lz4-` (stored), `-lhd-` (directory) and
+  `-lh5-`/`-lh6-`/`-lh7-` (static Huffman + LZSS); writer emits
+  deterministic level-2 stored `-lh0-` entries (no `-lh5-`–`-lh7-`
+  encoder).
+- `warc`: WARC 1.x record reader (bounded headers/blocks, folded
+  headers, required-field validation) and deterministic record writer.
+- `mtree`: BSD mtree parser (`/set`, `/unset`, relative/full paths,
+  escapes, continuations), filesystem verification (type, mode, size,
+  link, uid/gid, mtime seconds, md5/sha1/sha256/sha384/sha512/cksum) and
+  canonical writer.
+
+Still deferred: ZIP methods 91 (ZEE preliminary), 95 (XZ), 98 (PPMd), 99
+(LZFSE), sparse TAR verification, and LHA compression output beyond
+stored `-lh0-` (plus `-lh1-`–`-lh4-`/`-lzs-` decoding).
 
 ### UDF, SquashFS, WIM and RAR 7 fixtures (`#991`)
 

@@ -146,6 +146,18 @@ fn extract_once_inner(
             let mut sink = WalkSink::new(out, policy, budget);
             extract_entries(crate::cpio::CpioReader::from_bytes(data)?, &mut sink, |p| p)
         }
+        Some("ar") => {
+            let mut sink = WalkSink::new(out, policy, budget);
+            extract_entries(crate::ar::ArReader::from_bytes(data)?, &mut sink, |p| p)
+        }
+        Some("lha") => {
+            let mut sink = WalkSink::new(out, policy, budget);
+            extract_entries(crate::lha::LhaReader::from_bytes(data)?, &mut sink, |p| p)
+        }
+        Some("warc") => {
+            let mut sink = WalkSink::new(out, policy, budget);
+            extract_entries(crate::warc::WarcReader::from_bytes(data)?, &mut sink, |p| p)
+        }
         Some("xar") => {
             let mut sink = WalkSink::new(out, policy, budget);
             extract_entries(
@@ -201,8 +213,9 @@ fn extract_inner(
     budget: &ExtractionBudget,
 ) -> Result<()> {
     match detect_bytes(data) {
-        Some("gzip") | Some("xz") | Some("zip") | Some("tar") | Some("cpio") | Some("xar")
-        | Some("ole") | Some("rpm") | Some("cab") | Some("seven_zip") | Some("exe") => {
+        Some("gzip") | Some("xz") | Some("zip") | Some("tar") | Some("cpio") | Some("ar")
+        | Some("lha") | Some("warc") | Some("xar") | Some("ole") | Some("rpm") | Some("cab")
+        | Some("seven_zip") | Some("exe") => {
             extract_once_inner(data, source_name, depth, out, policy, budget)
         }
         _ => {

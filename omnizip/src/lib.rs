@@ -20,8 +20,9 @@
 //!   [`libdeflate`], [`bzip2`], [`lz4`], [`snappy`], [`ppmd`], [`zpaq`],
 //!   [`glza`], [`fsst`], [`ricepp`], [`flac`], [`blosc`]
 //! - archive formats: [`zip`], [`tar`], [`sevenzip`], [`rar`], [`cpio`],
-//!   [`iso`], [`xar`], [`rpm`], [`ole`], [`cab`], [`chm`], [`hlp`], [`lit`],
-//!   [`kwaj`], [`szdd`], [`oab`], [`installshield`], [`par2`], [`archive_core`]
+//!   [`ar`] (and `.deb`), [`lha`], [`warc`], [`mtree`], [`iso`], [`xar`],
+//!   [`rpm`], [`ole`], [`cab`], [`chm`], [`hlp`], [`lit`], [`kwaj`],
+//!   [`szdd`], [`oab`], [`installshield`], [`par2`], [`archive_core`]
 //! - extraction: [`extraction`] (recursive archive extraction)
 //! - infrastructure: [`codecs`], [`filters`], [`checksum`], [`crypto`],
 //!   [`format_support`]
@@ -35,6 +36,8 @@ pub mod format_support;
 
 #[cfg(feature = "archive_core")]
 pub mod archive_core;
+#[cfg(feature = "ar")]
+pub mod ar;
 #[cfg(feature = "blosc")]
 pub mod blosc;
 #[cfg(feature = "brotli")]
@@ -75,6 +78,8 @@ pub mod installshield;
 pub mod iso;
 #[cfg(feature = "kwaj")]
 pub mod kwaj;
+#[cfg(feature = "lha")]
+pub mod lha;
 #[cfg(feature = "libdeflate")]
 pub mod libdeflate;
 #[cfg(feature = "lit")]
@@ -83,6 +88,8 @@ pub mod lit;
 pub mod lz4;
 #[cfg(feature = "lzma")]
 pub mod lzma;
+#[cfg(feature = "mtree")]
+pub mod mtree;
 #[cfg(feature = "oab")]
 pub mod oab;
 #[cfg(feature = "ole")]
@@ -105,6 +112,8 @@ pub mod snappy;
 pub mod szdd;
 #[cfg(feature = "tar")]
 pub mod tar;
+#[cfg(feature = "warc")]
+pub mod warc;
 #[cfg(feature = "xar")]
 pub mod xar;
 #[cfg(feature = "zip")]
