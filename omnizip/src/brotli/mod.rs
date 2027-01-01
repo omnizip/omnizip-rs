@@ -273,9 +273,20 @@ impl Codec for BrotliCodec {
             reason: format!("expected_len {expected_len} exceeds usize"),
         })?;
         let decoded = decoder::decode_with_limit(compressed, expected_us).map_err(|e| {
-            OmnizipError::DecodeFailed {
-                codec: CodecId::BROTLI,
-                reason: format!("brotli decode failed: {e}"),
+            // A stream that expands past `expected_len` is a length mismatch
+            // (the historical post-decode behaviour); the limit stopped it
+            // early before the full expansion was materialised.
+            if e.contains("max_output limit") {
+                OmnizipError::LengthMismatch {
+                    codec: CodecId::BROTLI,
+                    expected: expected_len,
+                    actual: expected_us.saturating_add(1),
+                }
+            } else {
+                OmnizipError::DecodeFailed {
+                    codec: CodecId::BROTLI,
+                    reason: format!("brotli decode failed: {e}"),
+                }
             }
         })?;
         if decoded.len() != expected_us {

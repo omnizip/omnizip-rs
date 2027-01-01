@@ -68,7 +68,7 @@ fn brotli_bounded_decode() {
         .decompress(&compressed, data.len() as u32 - 1)
         .expect_err("codec expected_len too small must fail during decode");
     assert!(
-        matches!(too_small, OmnizipError::DecodeFailed { .. }),
+        matches!(too_small, OmnizipError::LengthMismatch { .. }),
         "unexpected error: {too_small}"
     );
     let too_large = codec
