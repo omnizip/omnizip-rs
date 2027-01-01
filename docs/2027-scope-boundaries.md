@@ -154,6 +154,53 @@ FLAC and Zstd; learned codecs and new large parsers need benchmarks showing a
 deployment-relevant advantage and a maintenance owner. The ratio-frontier
 research is tracked as a follow-up rather than merged without evidence.
 
+### Codec tranche `#1033` (Zstandard items implemented; bzip3 and LZFSE evaluated/deferred)
+
+The Zstandard items from `#993` were adopted and implemented in pure safe
+Rust (no external tool at runtime, deterministic output); the full design,
+boundaries and evaluation evidence live in
+[`codec-tranche-1033.md`](codec-tranche-1033.md).
+
+- **Zstandard seekable format** (`omnizip::zstd::seekable`, part of the
+  `zstd` feature): reader and writer for seekable format 0.1.0 — independent
+  frames, trailing seek-table skippable frame (magic `0x184D2A5E`, footer
+  magic `0x8F92EAB1`), optional per-entry XXH64 checksum flag, random-access
+  `decompress_range`, frozen reference fixture plus `zstd` CLI / contrib
+  seekable-tool interop tests. Boundary: slice-based in-memory reader/writer
+  (no `std::io::Seek` streaming adapter); writer output is deterministic
+  per `(input, options)`.
+- **Zstandard patch-from / prefix API** (`zstd::compress_patch_from`,
+  `zstd::decompress_patch_from`, part of `zstd`): RFC 8878 §5 raw-content
+  dictionary frames (`Dictionary_ID_flag = 0`, target-sized FCS, prefix
+  back-references), compatible with `zstd --patch-from` and `zstd -d -D`.
+  Boundary: reuses the existing prefix match-finder path; the legacy
+  lazy/lazy2 prefix finders cap candidate distance at 128 KiB from the
+  current position, the Fast strategy searches `1 << window_log`, and
+  the optimal-parser tier (`Best`) defers to Lazy2 for prefix frames
+  (same policy as warm frames). Decoding always resolves the full
+  prefix.
+- **RFC 9842 `dcz` framing** (`omnizip::zstd::dcz`, feature `zstd-dcz`,
+  included in `all`): 40-byte fixed header (skippable magic `0x184D2A5E` +
+  32-byte length + SHA-256 of the dictionary) followed by raw-dictionary
+  Zstandard frames; decoder verifies the hash, rejects `Dictionary_ID`
+  frames, and enforces the RFC 128 MiB window ceiling; writer rejects inputs
+  above the ceiling. `zstd-dcz` pulls the existing `crypto` SHA-256 module,
+  so `zstd`-only builds keep their minimal dependency set. Boundary: wire
+  framing only — HTTP negotiation headers (`Accept-Encoding`,
+  `Available-Dictionary`, `Dictionary-ID`) and `dcb` are out of scope.
+- **LZFSE and bzip3**: evaluated and explicitly deferred for this pass. No
+  module, Cargo feature, `CodecId`, stub or placeholder was added (no fake
+  support). Evidence: LZFSE's reference is ~5,000 lines of C code with no
+  standalone prose format spec (BSD-3-Clause; estimated 3,000–4,300 Rust
+  lines across decoder/encoder/LZVN/FSE/fixtures). bzip3's container is
+  documented (`BZ3v1`, blocks, LZP/RLE flags) but its BWT/LZP/RLE and
+  context-mixing arithmetic coder are specified only by the LGPL-3.0
+  reference (~1,100 core lines plus a 14,400-line bundled libsais; estimated
+  1,600–2,500 Rust lines). Both require new bit-exact implementations,
+  reference fixtures and a normative spec first; see
+  [`codec-tranche-1033.md`](codec-tranche-1033.md) for the full breakdown
+  and required next steps.
+
 ### Community and developer experience (`#995`)
 
 Rust edition 2021 and MSRV 1.85 remain the declared policy (see `Cargo.toml`

@@ -35,7 +35,7 @@ Single-member file wrappers (`gzip`, `bzip2_file`, `lzip`,
 | Brotli | `omnizip::brotli` | RFC 7932 stream (from-spec encoder, ADR-0007) |
 | BZip2 | `omnizip::bzip2` | `.bz2` (`BZh`): RLE1 → BWT → MTF → RLE2 → Huffman |
 | LZMA | `omnizip::lzma` | LZMA1 / LZMA2 in `.xz`, `.lzma`, `.lz` |
-| Zstandard | `omnizip::zstd` | Zstandard frame (block + FSE/Huffman) |
+| Zstandard | `omnizip::zstd` | Zstandard frame (block + FSE/Huffman); seekable stream (independent frames + seek-table skippable frame); patch-from (raw content dictionary prefix); RFC 9842 `dcz` framing (40-byte SHA-256 header + raw-dict frame) |
 | LZ4 | `omnizip::lz4` | LZ4 block format + frame format (`lz4 -d` compatible) |
 | Snappy | `omnizip::snappy` | Snappy raw + framed |
 | PPMd | `omnizip::ppmd` | PPMd variant H/I |
@@ -78,6 +78,27 @@ table, brotli *banks*) when sharing would perturb parity.
 matches binned by length class into fixed-slot banks, newest-first.
 The greedy tier (q4–9) runs a single shared bank; higher tiers split
 banks per metablock. See ADR-0007.
+
+**Seekable stream** — a Zstandard stream of independent frames
+followed by a trailing seek-table skippable frame (magic `0x184D2A5E`,
+footer magic `0x8F92EAB1`) mapping decompressed byte ranges to frames.
+`omnizip::zstd::seekable` reads/writes it (`SeekableReader`,
+`SeekableWriter`, `compress_seekable`, `decompress_seekable`). See
+[`docs/specs/16-zstd-seekable.md`](docs/specs/16-zstd-seekable.md).
+
+**Patch-from / raw dictionary prefix** — compressing a target against a
+base supplied as an RFC 8878 §5 raw content dictionary (no
+`Dictionary_ID`, target-sized FCS); `zstd::compress_patch_from` and
+`zstd::decompress_patch_from`, wire-compatible with `zstd --patch-from`
+and `zstd -d -D`. Distinct from `ZstdDictionary` frames (which carry a
+numeric ID). See [`docs/specs/18-zstd-patch-from.md`](docs/specs/18-zstd-patch-from.md).
+
+**DCZ** — RFC 9842 §5 "Dictionary-Compressed Zstandard" content
+encoding: a 40-byte fixed header (8-byte skippable magic
+`0x184D2A5E` + 32-byte length `0x20` + 32-byte SHA-256 of the external
+dictionary) followed by raw-dictionary Zstandard frames.
+`omnizip::zstd::dcz` (feature `zstd-dcz`) encodes/decodes it. See
+[`docs/specs/17-zstd-dcz.md`](docs/specs/17-zstd-dcz.md).
 
 **Parser** — the policy deciding *which* matches to emit: greedy,
 lazy (one-byte lookahead, LZ4 HC / deflate), optimal-parse (dynamic

@@ -149,7 +149,7 @@ jobs:
           set -euo pipefail
           for f in codecs checksum crypto crypto-sha1 crypto-aes crypto-md5 filters lzma \
                    par2 xar zip rar sevenzip rpm extraction cab chm hlp lit kwaj oab szdd \
-                   installshield ar lha mtree warc; do
+                   installshield ar lha mtree warc zstd-dcz; do
             echo "::group::$f"
             cargo check -q -p omnizip --no-default-features --features "$f"
             echo "::endgroup::"
@@ -285,7 +285,7 @@ jobs:
               extraction_policy
               bzip2_round_trip codecs_tree_mf zstd_seq_exec_match_copy
               zstd_seq_split_env zstd_warm zstd_z315_regression
-              zstd_1_6_regressions
+              zstd_1_6_regressions zstd_seekable zstd_patch_from zstd_dcz
           - name: integration-containers
             tests: >-
               ole_msi_extract par2_par2cmdline_interop rar_corpus rar_interop

@@ -26,7 +26,7 @@ omnizip-rs/
 │   └── hash.rs            (FNV-1a, DJB2, tagged variants)
 ├── omnizip/src/filters/      — BCJ, delta, shuffle (Filter trait)
 ├── omnizip/src/lzma/         — LZMA / LZMA2 / XZ / lzip containers
-├── omnizip/src/zstd/         — Zstd (frame, FSE, Huffman, sequences, dict)
+├── omnizip/src/zstd/         — Zstd (frame, FSE, Huffman, sequences, dict, seekable, patch-from, dcz)
 ├── omnizip/src/deflate/      — DEFLATE (miniz_oxide wrapper)
 ├── omnizip/src/deflate64/    — DEFLATE64 (true 64KB window)
 ├── omnizip/src/brotli/       — Brotli (brotli crate wrapper)

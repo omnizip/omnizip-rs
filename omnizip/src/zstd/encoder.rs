@@ -141,6 +141,21 @@ pub fn encode_frame_with_dict(
     block::encode_frame_with_dict(plaintext, level, dict)
 }
 
+/// Compress `plaintext` as a patch against `base` (raw-content
+/// dictionary prefix, no `Dictionary_ID`). See
+/// [`block::encode_frame_patch_from`].
+///
+/// # Errors
+///
+/// Returns [`ZstdError::Corrupt`] on internal arithmetic overflow.
+pub fn encode_frame_patch_from(
+    plaintext: &[u8],
+    level: u8,
+    base: &[u8],
+) -> Result<Vec<u8>, ZstdError> {
+    block::encode_frame_patch_from(plaintext, level, base)
+}
+
 /// Compress `input` warmed by `window` into a STANDALONE-decodable
 /// frame (decodes to `window || input`). See
 /// [`block::encode_frame_warm`].

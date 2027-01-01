@@ -32,6 +32,9 @@ ports live in git history; open work is tracked in GitHub issues.)
 | 13 | `13-zstd-sequences.md` | Sequence execution: literal copy + match copy — *(not yet written)* |
 | 14 | [14-zstd-fse.md](14-zstd-fse.md) | Finite State Entropy: table, bitstream, decode |
 | 15 | `15-zstd-huffman.md` | Huffman coding: header, tree, stream — *(not yet written)* |
+| 16 | [16-zstd-seekable.md](16-zstd-seekable.md) | Seekable format: independent frames + trailing seek-table skippable frame |
+| 17 | [17-zstd-dcz.md](17-zstd-dcz.md) | RFC 9842 `dcz` framing: 40-byte SHA-256 dictionary header + raw-dict frames |
+| 18 | [18-zstd-patch-from.md](18-zstd-patch-from.md) | Patch-from / raw content dictionary prefix frame contract |
 
 ## Notation conventions
 
