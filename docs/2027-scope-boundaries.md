@@ -104,12 +104,23 @@ LZX / XPRESS / LZMS codecs) for revisiting them. The existing RAR5 corpus and
 Windows/7-Zip fixtures remain the priority; new format work is additive and
 must not destabilize current readers.
 
-### 7z writer parity (`#992`)
+### 7z writer parity and RAR write coverage (`#992`, `#1035`)
 
-The current writer supports Copy, Deflate, BZip2, LZMA2 and PPMd with solid
-metadata. BCJ filter pipelines and additional coders are deferred; the writer
-produces standard archives readable by 7-Zip/7zz. The audit is recorded here
-and the CLI/README avoid claiming full 7-Zip writer parity.
+`SevenZipWriter` supports Copy, Deflate, BZip2, LZMA2 and PPMd with solid
+metadata and now an optional `SevenZipFilter` pipeline (`Delta`, BCJ-x86,
+BCJ-ARM, BCJ-ARMThumb, BCJ-ARM64, BCJ-PPC, BCJ-IA64 and BCJ-SPARC), applied
+before compression and decoded after decompression in the same folder coder
+chain as 7zAES. The writer emits standard archives readable by the in-house
+reader and by 7-Zip/7zz; fixtures include BCJ/Delta round trips and optional
+7zz validation.
+
+Remaining boundary: `Deflate64`, `LZMA` (alone), `BCJ2` multi-stream folders
+and arbitrary 7-Zip 26.x method chains are reader-only or unsupported. RAR
+writing remains store-only (`Rar4Writer`); RAR compression methods are
+proprietary and covered by RAR licensing, so the project does not implement
+RAR compression encoding. RAR5 writing remains out of scope until a compatible
+non-proprietary specification and fixture corpus are available. The CLI and
+README do not claim full 7-Zip or RAR writer parity.
 
 ### Codec additions (`#993`, `#999`)
 

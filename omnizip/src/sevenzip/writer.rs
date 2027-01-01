@@ -1,8 +1,9 @@
 //! 7z writer — Phase B/C of : non-solid and
 //! solid archives (one folder for the whole archive, concatenated
 //! unpacked streams with per-file substream sizes and CRCs), folder
-//! coders Copy / Deflate / BZip2 / LZMA2, 7zAES-encrypted streams and
-//! headers, and multi-volume splits — deterministic by construction:
+//! coders Copy / Deflate / BZip2 / LZMA2 / PPMd, optional Delta/BCJ
+//! filter coders, 7zAES-encrypted streams and headers, and
+//! multi-volume splits — deterministic by construction:
 //! fixed FILETIME mtimes from `WriteOptions`, sorted entry order,
 //! stable CRCs, and fixed (zero) AES salt/IV so encrypted output is
 //! byte-identical across runs.
@@ -12,6 +13,61 @@ use crate::archive_core::write_options::WriteOptions;
 use crate::archive_core::{ArchiveError, ArchiveWriter, EntryKind, NewEntry};
 use crate::sevenzip::{method, property, SIGNATURE, START_HEADER_SIZE};
 use std::collections::BTreeMap;
+
+/// Optional pre-filter coder for 7z writer folders (applied before the
+/// compression method; decoded after decompression).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SevenZipFilter {
+    /// Delta filter with distance 1..=256.
+    Delta(u8),
+    BcjX86,
+    BcjArm,
+    BcjArmThumb,
+    BcjArm64,
+    BcjPpc,
+    BcjIa64,
+    BcjSparc,
+}
+
+impl SevenZipFilter {
+    #[must_use]
+    pub const fn id(self) -> u64 {
+        match self {
+            Self::Delta(_) => method::DELTA,
+            Self::BcjX86 => method::BCJ_X86,
+            Self::BcjArm => method::BCJ_ARM,
+            Self::BcjArmThumb => method::BCJ_ARMT,
+            Self::BcjArm64 => method::ARM64,
+            Self::BcjPpc => method::BCJ_PPC,
+            Self::BcjIa64 => method::BCJ_IA64,
+            Self::BcjSparc => method::BCJ_SPARC,
+        }
+    }
+
+    #[must_use]
+    pub fn properties(self) -> Vec<u8> {
+        match self {
+            Self::Delta(distance) => vec![distance.saturating_sub(1)],
+            _ => Vec::new(),
+        }
+    }
+
+    fn encode(self, data: &[u8]) -> Vec<u8> {
+        use crate::filters::Filter;
+        match self {
+            Self::Delta(distance) => {
+                crate::filters::DeltaFilter::new(usize::from(distance.max(1))).encode(data)
+            }
+            Self::BcjX86 => crate::filters::BcjX86Filter.encode(data),
+            Self::BcjArm => crate::filters::BcjArmFilter.encode(data),
+            Self::BcjArmThumb => crate::filters::BcjArmThumbFilter.encode(data),
+            Self::BcjArm64 => crate::filters::BcjArm64Filter.encode(data),
+            Self::BcjPpc => crate::filters::BcjPowerPcFilter.encode(data),
+            Self::BcjIa64 => crate::filters::BcjIa64Filter.encode(data),
+            Self::BcjSparc => crate::filters::BcjSparcFilter.encode(data),
+        }
+    }
+}
 
 /// Folder coder selection for the writer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +151,7 @@ impl SevenZipMethod {
 /// folders, AES encryption of streams and headers, and volume splits.
 pub struct SevenZipWriter {
     method: SevenZipMethod,
+    filter: Option<SevenZipFilter>,
     solid: bool,
     password: Option<String>,
     /// name → (entry, data), sorted on finish.
@@ -107,11 +164,20 @@ impl SevenZipWriter {
     pub fn new(method: SevenZipMethod) -> Self {
         Self {
             method,
+            filter: None,
             solid: false,
             password: None,
             files: BTreeMap::new(),
             dirs: BTreeMap::new(),
         }
+    }
+
+    /// Apply a Delta or BCJ pre-filter before compression and the
+    /// matching inverse filter after decompression.
+    #[must_use]
+    pub const fn with_filter(mut self, filter: SevenZipFilter) -> Self {
+        self.filter = Some(filter);
+        self
     }
 
     /// One folder for every streamed file (solid archive).
@@ -224,7 +290,11 @@ impl SevenZipWriter {
                     sub_sizes.push(data.len() as u64);
                     sub_crcs.push(crate::archive_core::crc32(data));
                 }
-                let compressed = self.method.compress(&plain)?;
+                let filtered = match self.filter {
+                    Some(filter) => filter.encode(&plain),
+                    None => plain,
+                };
+                let compressed = self.method.compress(&filtered)?;
                 let cipher = self.encrypt_stream(&compressed)?;
                 pack_sizes.push(cipher.len() as u64);
                 packed.extend_from_slice(&cipher);
@@ -232,7 +302,11 @@ impl SevenZipWriter {
             }
         } else {
             for (_, data) in &streamed {
-                let compressed = self.method.compress(data)?;
+                let filtered = match self.filter {
+                    Some(filter) => filter.encode(data),
+                    None => data.clone(),
+                };
+                let compressed = self.method.compress(&filtered)?;
                 let cipher = self.encrypt_stream(&compressed)?;
                 pack_sizes.push(cipher.len() as u64);
                 packed.extend_from_slice(&cipher);
@@ -252,21 +326,22 @@ impl SevenZipWriter {
     /// size is the compressed size when encrypting).
     fn folder_spec(&self, plain_len: usize, compressed_len: usize) -> FolderSpec {
         let method_coder = (self.method.id(), self.method.properties());
+        let mut coders = Vec::new();
+        let mut unpack_sizes = Vec::new();
         if self.password.is_some() {
-            FolderSpec {
-                coders: vec![
-                    (method::AES, aes_coder_properties(AES_CYCLES_POWER)),
-                    method_coder,
-                ],
-                unpack_sizes: vec![compressed_len as u64, plain_len as u64],
-                folder_crc: None,
-            }
-        } else {
-            FolderSpec {
-                coders: vec![method_coder],
-                unpack_sizes: vec![plain_len as u64],
-                folder_crc: None,
-            }
+            coders.push((method::AES, aes_coder_properties(AES_CYCLES_POWER)));
+            unpack_sizes.push(compressed_len as u64);
+        }
+        coders.push(method_coder);
+        unpack_sizes.push(plain_len as u64);
+        if let Some(filter) = self.filter {
+            coders.push((filter.id(), filter.properties()));
+            unpack_sizes.push(plain_len as u64);
+        }
+        FolderSpec {
+            coders,
+            unpack_sizes,
+            folder_crc: None,
         }
     }
 
@@ -430,10 +505,11 @@ impl SevenZipWriter {
                         h.extend_from_slice(props);
                     }
                 }
-                if folder.coders.len() == 2 {
-                    // Bind pair: in 1 ← out 0 (the pipeline order).
-                    write_number(&mut h, 1);
-                    write_number(&mut h, 0);
+                // Linear pipeline bind pairs: coder i input i receives
+                // coder i-1 output i-1 (AES -> method -> filter).
+                for i in 1..folder.coders.len() {
+                    write_number(&mut h, i as u64);
+                    write_number(&mut h, (i - 1) as u64);
                 }
             }
             h.push(property::CODERS_UNPACK_SIZE as u8);
@@ -752,6 +828,68 @@ mod tests {
             assert_eq!(entries[0].kind, EntryKind::Regular);
             assert_eq!(r.read_entry(0).unwrap(), data);
         }
+    }
+
+    #[test]
+    fn filter_pipeline_round_trips_and_7zz_accepts() {
+        // x86-like byte stream with relative CALL/JMP patterns.
+        let mut data = Vec::new();
+        for i in 0..2048u32 {
+            data.extend_from_slice(&[0xE8, (i & 0xFF) as u8, 0x12, 0x00, 0x00, 0x90]);
+        }
+        for filter in [
+            SevenZipFilter::BcjX86,
+            SevenZipFilter::Delta(4),
+            SevenZipFilter::BcjArm64,
+        ] {
+            let opts = opts();
+            let mut w = SevenZipWriter::new(SevenZipMethod::Lzma2).with_filter(filter);
+            w.add_file(&NewEntry::file("code.bin", &opts), &data, &opts)
+                .unwrap();
+            let bytes = w.finish_bytes(&opts).unwrap();
+            let mut r = SevenZipReader::from_bytes(&bytes).unwrap();
+            let entries = r.entries().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(r.read_entry(0).unwrap(), data, "filter {filter:?}");
+            // Optional 7zz interoperability when available.
+            if std::process::Command::new("7zz")
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+            {
+                let dir = std::env::temp_dir().join(format!(
+                    "omnizip-7z-filter-{}-{filter:?}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let archive = dir.join("a.7z");
+                std::fs::write(&archive, &bytes).unwrap();
+                let status = std::process::Command::new("7zz")
+                    .args(["t", archive.to_str().unwrap()])
+                    .status()
+                    .expect("run 7zz");
+                assert!(status.success(), "7zz rejected filter {filter:?}");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn filter_with_encryption_round_trips() {
+        let opts = opts();
+        let data = b"secret code \xE8\x01\x02\x03\x04".repeat(400);
+        let mut w = SevenZipWriter::new(SevenZipMethod::Deflate)
+            .with_filter(SevenZipFilter::BcjX86)
+            .with_password("pw");
+        w.add_file(&NewEntry::file("secret.bin", &opts), &data, &opts)
+            .unwrap();
+        let bytes = w.finish_bytes(&opts).unwrap();
+        let mut r = SevenZipReader::from_bytes_with_password(&bytes, "pw").unwrap();
+        let entries = r.entries().unwrap();
+        assert_eq!(r.read_entry(0).unwrap(), data);
+        assert_eq!(entries.len(), 1);
     }
 
     #[test]
