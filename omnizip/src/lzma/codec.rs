@@ -442,6 +442,42 @@ mod tests {
         assert_eq!(decompressed, input);
     }
 
+    #[test]
+    fn round_trip_match_heavy_input_at_level_6() {
+        // Regression coverage for the decode hot paths: period-1 RLE,
+        // period-2 overlapping runs, a long-distance repeat of a
+        // pseudo-random block, and a literal-heavy pseudo-random tail.
+        let mut input = Vec::new();
+        input.extend(std::iter::repeat(b'Z').take(700));
+        input.extend((0..700).map(|i| if i % 2 == 0 { b'a' } else { b'b' }));
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut block = Vec::with_capacity(2500);
+        for _ in 0..2500 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            block.push((state >> 33) as u8);
+        }
+        input.extend_from_slice(&block);
+        input.extend_from_slice(&block[..1200]);
+        input.extend(
+            b"the quick brown fox jumps over the lazy dog; "
+                .iter()
+                .cycle()
+                .take(1000),
+        );
+
+        let codec = LzmaCodec::new();
+        let level = CompressionLevel::new(6);
+        let first = codec.compress(&input, level).expect("encode");
+        let second = codec.compress(&input, level).expect("encode again");
+        assert_eq!(first, second, "level-6 output must stay deterministic");
+        let decoded = codec
+            .decompress(&first, input.len() as u32)
+            .expect("decode");
+        assert_eq!(decoded, input, "decoded bytes must match the input");
+    }
+
     /// Higher levels use the optimal parser; lower levels use the lazy
     /// parser. The decision is encoded into `LzmaOptions.use_optimal_parser`
     /// which the LZMA2 chunk encoder consults (see `encoder/lzma2.rs`).
