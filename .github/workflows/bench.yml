@@ -52,6 +52,10 @@ jobs:
       - name: Install reference archive tools (macOS)
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           brew install 7zip libarchive || true
           command -v bsdtar || true
