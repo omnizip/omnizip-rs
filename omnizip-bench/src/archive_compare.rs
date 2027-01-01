@@ -15,6 +15,7 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -156,6 +157,98 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
+fn archive_rel_path(name: &str) -> Result<String, String> {
+    let rel = name
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .replace('\\', "/");
+    if rel.is_empty() || rel.split('/').any(|p| p == "..") {
+        return Err(format!("unsafe entry path: {name}"));
+    }
+    Ok(rel)
+}
+
+fn create_entry_parent(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn extract_tar_stream<R: std::io::Read>(
+    mut reader: omnizip::tar::TarStreamReader<R>,
+    out_dir: &Path,
+) -> Result<(), String> {
+    use omnizip::archive_core::EntryKind;
+    while let Some(entry) = reader.next_entry().map_err(|e| format!("tar entry: {e}"))? {
+        if matches!(entry.kind, EntryKind::Directory) {
+            continue;
+        }
+        let rel = archive_rel_path(&entry.name)?;
+        let path = out_dir.join(&rel);
+        create_entry_parent(&path)?;
+        let file =
+            fs::File::create(&path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        let mut writer = BufWriter::new(file);
+        std::io::copy(&mut reader, &mut writer)
+            .map_err(|e| format!("extract {}: {e}", entry.name))?;
+        writer
+            .flush()
+            .map_err(|e| format!("flush {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Stream one archive straight from disk to the output directory with
+/// bounded memory: TAR uses `TarStreamReader`, TAR.GZ wraps the same
+/// reader over the incremental gzip decoder, ZIP uses
+/// `ZipStreamReader::open_entry`. No whole-archive or whole-entry
+/// buffers are materialized, matching bsdtar's streaming profile.
+fn extract_archive_streaming(format: &str, input: &Path, out_dir: &Path) -> Result<(), String> {
+    use omnizip::archive_core::EntryKind;
+    match format {
+        "tar" => {
+            let reader =
+                omnizip::tar::TarStreamReader::open(input).map_err(|e| format!("tar open: {e}"))?;
+            extract_tar_stream(reader, out_dir)
+        }
+        "tar.gz" => {
+            let file =
+                fs::File::open(input).map_err(|e| format!("gzip open {}: {e}", input.display()))?;
+            let reader = omnizip::tar::TarStreamReader::new(
+                omnizip::archive_core::formats::gzip::gzip_reader(file),
+            );
+            extract_tar_stream(reader, out_dir)
+        }
+        "zip" => {
+            let mut reader =
+                omnizip::zip::ZipStreamReader::open(input).map_err(|e| format!("zip open: {e}"))?;
+            let entries = reader.entries();
+            for (index, entry) in entries.iter().enumerate() {
+                if matches!(entry.kind, EntryKind::Directory) {
+                    continue;
+                }
+                let rel = archive_rel_path(&entry.name)?;
+                let path = out_dir.join(&rel);
+                create_entry_parent(&path)?;
+                let mut stream = reader
+                    .open_entry(index)
+                    .map_err(|e| format!("zip open entry {}: {e}", entry.name))?;
+                let file = fs::File::create(&path)
+                    .map_err(|e| format!("create {}: {e}", path.display()))?;
+                let mut writer = BufWriter::new(file);
+                std::io::copy(&mut stream, &mut writer)
+                    .map_err(|e| format!("extract {}: {e}", entry.name))?;
+                writer
+                    .flush()
+                    .map_err(|e| format!("flush {}: {e}", path.display()))?;
+            }
+            Ok(())
+        }
+        _ => Err(format!("streaming extract unsupported for {format}")),
+    }
+}
+
 fn extension(format: &str) -> &'static str {
     match format {
         "tar" => "tar",
@@ -277,9 +370,15 @@ pub fn run_archive_worker(
             Ok(())
         }
         "extract" => {
-            let bytes = fs::read(input).map_err(|e| format!("read {}: {e}", input.display()))?;
             fs::create_dir_all(output).map_err(|e| format!("mkdir {}: {e}", output.display()))?;
-            write_files_from_archive(format, &bytes, output)
+            match format {
+                "tar" | "tar.gz" | "zip" => extract_archive_streaming(format, input, output),
+                _ => {
+                    let bytes =
+                        fs::read(input).map_err(|e| format!("read {}: {e}", input.display()))?;
+                    write_files_from_archive(format, &bytes, output)
+                }
+            }
         }
         _ => Err(format!("unknown mode: {mode}")),
     }
