@@ -30,6 +30,11 @@ const MARKER: u8 = 0xFF;
 /// legitimate grammar; if exceeded we treat the payload as corrupt.
 const MAX_DEPTH: u32 = 10_000;
 
+/// Cap on initial `Vec` reserves sized from untrusted grammar counts.
+/// Large legitimate grammars grow the vector normally; a lying count
+/// cannot trigger a huge upfront allocation.
+const INITIAL_VEC_CAPACITY: usize = 1024;
+
 /// Parsed grammar: the uncompressed size from the header, the start rule,
 /// and the rule definitions.
 pub type ParsedGrammar = (u32, Vec<Symbol>, Vec<Vec<Symbol>>);
@@ -74,7 +79,12 @@ fn parse_v1_body(
 ) -> Result<ParsedGrammar, OmnizipError> {
     let mut cursor = 0usize;
     let mut start_rule: Vec<Symbol> = Vec::new();
-    let mut rules: Vec<Vec<Symbol>> = Vec::with_capacity(rule_count);
+    // Each rule needs at least its varint symbol count byte, so
+    // `rule_count` cannot exceed the body length. Clamp the initial
+    // reserve to both the body size and a fixed ceiling: the header's
+    // count is untrusted and must not drive a huge allocation.
+    let rules_cap = rule_count.min(body.len()).min(INITIAL_VEC_CAPACITY);
+    let mut rules: Vec<Vec<Symbol>> = Vec::with_capacity(rules_cap);
 
     let total_rules = rule_count + 1;
     for i in 0..total_rules {
@@ -159,13 +169,11 @@ fn parse_v2_body(
     let body_byte_len = u32::from_le_bytes(body[cursor..cursor + 4].try_into().unwrap()) as usize;
     cursor += 4;
 
-    if body.len() < cursor + body_byte_len {
+    let available = body.len().saturating_sub(cursor);
+    if body_byte_len > available {
         return Err(OmnizipError::Corrupt {
             codec: CodecId::GLZA,
-            reason: format!(
-                "v2 body too short: declared {body_byte_len} bytes, have {}",
-                body.len() - cursor
-            ),
+            reason: format!("v2 body too short: declared {body_byte_len} bytes, have {available}"),
         });
     }
     let body_region = &body[cursor..cursor + body_byte_len];
@@ -179,7 +187,11 @@ fn parse_v2_body(
     //
     // We read the counts first, accumulating how many bytes they consume,
     // then hand the remainder to the bit reader.
-    let mut counts: Vec<usize> = Vec::with_capacity(rule_count + 1);
+    let mut counts: Vec<usize> = Vec::with_capacity(
+        (rule_count + 1)
+            .min(body_region.len())
+            .min(INITIAL_VEC_CAPACITY),
+    );
     let mut cpos = 0usize;
     for i in 0..=rule_count {
         let (c, consumed) =
@@ -188,16 +200,39 @@ fn parse_v2_body(
                 reason: format!("truncated varint count at rule index {i}"),
             })?;
         cpos += consumed;
-        counts.push(c as usize);
+        let c_us = usize::try_from(c).map_err(|_| OmnizipError::Corrupt {
+            codec: CodecId::GLZA,
+            reason: format!("symbol count {c} at rule index {i} exceeds usize"),
+        })?;
+        counts.push(c_us);
     }
     let bit_region = &body_region[cpos..];
+    // Every Huffman code is at least one bit wide, so the declared
+    // symbol total cannot exceed the available bits. Reject impossible
+    // counts before allocating per-rule vectors or entering the decode
+    // loop.
+    let available_bits = u64::try_from(bit_region.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(8);
+    let declared_symbols = counts.iter().fold(0u64, |acc, &c| {
+        acc.saturating_add(u64::try_from(c).unwrap_or(u64::MAX))
+    });
+    if declared_symbols > available_bits {
+        return Err(OmnizipError::Corrupt {
+            codec: CodecId::GLZA,
+            reason: format!(
+                "declared {declared_symbols} symbols exceed the {available_bits} bits in the symbol stream"
+            ),
+        });
+    }
     let mut reader = BitReader::new(bit_region);
 
     let mut start_rule: Vec<Symbol> = Vec::new();
-    let mut rules: Vec<Vec<Symbol>> = Vec::with_capacity(rule_count);
+    let mut rules: Vec<Vec<Symbol>> =
+        Vec::with_capacity(rule_count.min(body_region.len()).min(INITIAL_VEC_CAPACITY));
 
     for (i, &count) in counts.iter().enumerate() {
-        let mut syms: Vec<Symbol> = Vec::with_capacity(count);
+        let mut syms: Vec<Symbol> = Vec::with_capacity(count.min(INITIAL_VEC_CAPACITY));
         for _ in 0..count {
             let idx = decoder
                 .decode(&mut reader)
@@ -234,8 +269,13 @@ fn parse_v2_body(
 /// Returns `(symbols, bytes_consumed)` or `None` if truncated.
 fn read_rule(data: &[u8]) -> Option<(Vec<Symbol>, usize)> {
     let (count, mut pos) = read_varint(data)?;
-    let count = count as usize;
-    let mut syms: Vec<Symbol> = Vec::with_capacity(count);
+    let count = usize::try_from(count).ok()?;
+    // Each symbol consumes at least one byte, so a count larger than the
+    // remaining payload cannot be satisfied; reject it before reserving.
+    if count > data.len().saturating_sub(pos) {
+        return None;
+    }
+    let mut syms: Vec<Symbol> = Vec::with_capacity(count.min(INITIAL_VEC_CAPACITY));
     for _ in 0..count {
         if pos >= data.len() {
             return None;
@@ -285,18 +325,67 @@ fn read_varint(data: &[u8]) -> Option<(u64, usize)> {
     None // truncated
 }
 
+/// Error returned when a GLZA stream's output would exceed a caller's
+/// ceiling.
+pub(crate) fn output_limit_exceeded(limit: usize, declared: u32) -> OmnizipError {
+    OmnizipError::DecodeFailed {
+        codec: CodecId::GLZA,
+        reason: format!("GLZA output ({declared} declared bytes) exceeds the {limit}-byte limit"),
+    }
+}
+
 /// Expand a parsed grammar to the original byte sequence.
 ///
 /// `uncompressed_size` is checked against the actual expanded length and
 /// the call returns [`OmnizipError::LengthMismatch`] on divergence.
+#[allow(dead_code)] // unbounded helper retained for the decoder unit tests
 pub fn expand(
     uncompressed_size: u32,
     start_rule: &[Symbol],
     rules: &[Vec<Symbol>],
 ) -> Result<Vec<u8>, OmnizipError> {
-    let mut out: Vec<u8> = Vec::new();
+    expand_with_limit(uncompressed_size, start_rule, rules, None)
+}
+
+/// Like [`expand`] but refuses to produce more than `max_output` bytes.
+///
+/// The header's declared `uncompressed_size` is checked against
+/// `max_output` before any expansion, and expansion stops as soon as the
+/// output would exceed either the ceiling or the declared size (a
+/// grammar that expands past its own header is invalid). This prevents
+/// small grammar bombs (for example exponentially expanding rule chains)
+/// from materialising an unbounded output buffer.
+///
+/// # Errors
+///
+/// Returns [`OmnizipError::DecodeFailed`] when the declared output
+/// exceeds `max_output`, [`OmnizipError::LengthMismatch`] when the
+/// expanded length is not exactly `uncompressed_size`, and
+/// [`OmnizipError::Corrupt`] on malformed rule references or depth
+/// overflow.
+pub fn expand_with_limit(
+    uncompressed_size: u32,
+    start_rule: &[Symbol],
+    rules: &[Vec<Symbol>],
+    max_output: Option<usize>,
+) -> Result<Vec<u8>, OmnizipError> {
+    let declared = uncompressed_size as usize;
+    if let Some(max) = max_output {
+        if declared > max {
+            return Err(output_limit_exceeded(max, uncompressed_size));
+        }
+    }
+    // Initial reserve is bounded: the declared size is untrusted, and a
+    // legitimate large stream grows the buffer as it expands.
+    let mut out: Vec<u8> = Vec::with_capacity(declared.min(64 * 1024));
+    let expander = Expander {
+        rules,
+        declared,
+        uncompressed_size,
+        max_output,
+    };
     for &s in start_rule {
-        expand_symbol(s, rules, &mut out, 0)?;
+        expander.expand_symbol(s, &mut out, 0)?;
     }
     if out.len() as u32 != uncompressed_size {
         return Err(OmnizipError::LengthMismatch {
@@ -308,35 +397,56 @@ pub fn expand(
     Ok(out)
 }
 
-fn expand_symbol(
-    s: Symbol,
-    rules: &[Vec<Symbol>],
-    out: &mut Vec<u8>,
-    depth: u32,
-) -> Result<(), OmnizipError> {
-    if depth > MAX_DEPTH {
-        return Err(OmnizipError::Corrupt {
-            codec: CodecId::GLZA,
-            reason: format!("expansion depth exceeded {MAX_DEPTH} — cyclic grammar suspected"),
-        });
-    }
-    match s {
-        Symbol::Byte(b) => out.push(b),
-        Symbol::Rule(n) => {
-            let idx = n as usize;
-            let body = rules.get(idx).ok_or_else(|| OmnizipError::Corrupt {
+struct Expander<'a> {
+    rules: &'a [Vec<Symbol>],
+    declared: usize,
+    uncompressed_size: u32,
+    max_output: Option<usize>,
+}
+
+impl Expander<'_> {
+    fn push_byte(&self, out: &mut Vec<u8>, byte: u8) -> Result<(), OmnizipError> {
+        if let Some(max) = self.max_output {
+            if out.len() >= max {
+                return Err(output_limit_exceeded(max, self.uncompressed_size));
+            }
+        }
+        if out.len() >= self.declared {
+            return Err(OmnizipError::LengthMismatch {
                 codec: CodecId::GLZA,
-                reason: format!(
-                    "rule reference {n} out of range (have {} rules)",
-                    rules.len()
-                ),
-            })?;
-            for &inner in body {
-                expand_symbol(inner, rules, out, depth + 1)?;
+                expected: self.uncompressed_size,
+                actual: out.len().saturating_add(1),
+            });
+        }
+        out.push(byte);
+        Ok(())
+    }
+
+    fn expand_symbol(&self, s: Symbol, out: &mut Vec<u8>, depth: u32) -> Result<(), OmnizipError> {
+        if depth > MAX_DEPTH {
+            return Err(OmnizipError::Corrupt {
+                codec: CodecId::GLZA,
+                reason: format!("expansion depth exceeded {MAX_DEPTH} — cyclic grammar suspected"),
+            });
+        }
+        match s {
+            Symbol::Byte(b) => self.push_byte(out, b),
+            Symbol::Rule(n) => {
+                let idx = n as usize;
+                let body = self.rules.get(idx).ok_or_else(|| OmnizipError::Corrupt {
+                    codec: CodecId::GLZA,
+                    reason: format!(
+                        "rule reference {n} out of range (have {} rules)",
+                        self.rules.len()
+                    ),
+                })?;
+                for &inner in body {
+                    self.expand_symbol(inner, out, depth + 1)?;
+                }
+                Ok(())
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

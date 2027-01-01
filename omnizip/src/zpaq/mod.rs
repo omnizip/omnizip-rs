@@ -50,7 +50,10 @@ pub mod model;
 
 use crate::codecs::{Codec, CodecId, CompressionLevel, OmnizipError};
 
-pub use container::{compress_container, compress_container_with_portfolio, decompress_container};
+pub use container::{
+    compress_container, compress_container_with_portfolio, decompress_container,
+    decompress_container_with_limit,
+};
 pub use model::Portfolio;
 
 /// Errors specific to the omnizip-zpaq codec.
@@ -80,11 +83,32 @@ pub fn compress(input: &[u8]) -> Vec<u8> {
 
 /// Decompress a ZPAQ container produced by [`compress`].
 ///
+/// This entry point has no output ceiling; callers decoding untrusted
+/// data should prefer [`decompress_with_limit`] (or the `Codec` trait's
+/// `expected_len`, which is enforced as a hard ceiling).
+///
 /// # Errors
 ///
 /// Returns [`ZpaqError::Container`] on malformed input.
 pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, ZpaqError> {
     decompress_container(compressed).map_err(ZpaqError::Container)
+}
+
+/// Decompress a ZPAQ container produced by [`compress`], refusing to
+/// produce more than `max_output` bytes.
+///
+/// The container header records the exact uncompressed size. It is
+/// checked before any decoding or output allocation, so a stream that
+/// declares more than `max_output` bytes is rejected immediately with
+/// [`container::ContainerError::OutputLimitExceeded`] and cannot grow an
+/// unbounded output buffer.
+///
+/// # Errors
+///
+/// Returns [`ZpaqError::Container`] on malformed input or when the
+/// declared output would exceed `max_output`.
+pub fn decompress_with_limit(compressed: &[u8], max_output: usize) -> Result<Vec<u8>, ZpaqError> {
+    decompress_container_with_limit(compressed, max_output).map_err(ZpaqError::Container)
 }
 
 /// ZPAQ codec implementing [`Codec`].
@@ -138,10 +162,24 @@ impl Codec for ZpaqCodec {
             codec: CodecId::ZPAQ,
             reason: format!("expected_len {expected_len} exceeds usize"),
         })?;
-        let out = decompress_container(compressed).map_err(|e| OmnizipError::DecodeFailed {
-            codec: CodecId::ZPAQ,
-            reason: e.to_string(),
-        })?;
+        // `expected_len` is a hard output ceiling: the container's
+        // declared size is rejected before decoding when it would exceed
+        // it. The declared size is the exact output length the decoder
+        // would produce, so surface it as the historical LengthMismatch.
+        let out =
+            decompress_container_with_limit(compressed, expected_us).map_err(|e| match e {
+                container::ContainerError::OutputLimitExceeded { declared, limit: _ } => {
+                    OmnizipError::LengthMismatch {
+                        codec: CodecId::ZPAQ,
+                        expected: expected_len,
+                        actual: usize::try_from(declared).unwrap_or(usize::MAX),
+                    }
+                }
+                other => OmnizipError::DecodeFailed {
+                    codec: CodecId::ZPAQ,
+                    reason: other.to_string(),
+                },
+            })?;
         if out.len() != expected_us {
             return Err(OmnizipError::LengthMismatch {
                 codec: CodecId::ZPAQ,
@@ -444,6 +482,116 @@ phase2 ratio {:.4} ({} payload bytes, {} total)",
             "Best ({} B) should beat or match Fast ({} B) on repetitive text",
             best.len(),
             fast.len()
+        );
+    }
+
+    #[test]
+    fn decompress_with_limit_exact_limit_succeeds() {
+        let data = b"bounded zpaq decode payload ".repeat(20);
+        let compressed = compress(&data);
+        assert_eq!(
+            decompress_with_limit(&compressed, data.len()).expect("exact limit"),
+            data
+        );
+        assert_eq!(
+            decompress_container_with_limit(&compressed, data.len()).expect("exact limit"),
+            data
+        );
+    }
+
+    #[test]
+    fn decompress_with_limit_one_below_fails_early() {
+        let data = b"bounded zpaq decode payload ".repeat(20);
+        let compressed = compress(&data);
+        let err = decompress_with_limit(&compressed, data.len() - 1).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ZpaqError::Container(container::ContainerError::OutputLimitExceeded {
+                    declared,
+                    limit,
+                }) if declared == data.len() as u32 && limit == data.len() - 1
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn hostile_declared_size_rejected_before_decode() {
+        // Header claims 1 GiB of output with a 1-byte body. With the
+        // declared-size guard the bounded decoder rejects it immediately
+        // instead of pre-allocating or decoding toward the claimed size.
+        let mut hostile = Vec::new();
+        hostile.extend_from_slice(container::MAGIC);
+        hostile.push(container::VERSION);
+        hostile.push(container::CONFIG_ID_MULTIMODEL);
+        hostile.extend_from_slice(&(1u32 << 30).to_le_bytes());
+        hostile.push(0);
+        let err = decompress_with_limit(&hostile, 4096).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ZpaqError::Container(container::ContainerError::OutputLimitExceeded {
+                    declared,
+                    limit,
+                }) if declared == 1 << 30 && limit == 4096
+            ),
+            "unexpected error: {err:?}"
+        );
+        // A 1-byte body with a ceiling at the declared size must still
+        // abort once the body is exhausted rather than decode 1 MiB of
+        // phantom zeros inside the cap.
+        let mut short_body = Vec::new();
+        short_body.extend_from_slice(container::MAGIC);
+        short_body.push(container::VERSION);
+        short_body.push(container::CONFIG_ID_MULTIMODEL);
+        short_body.extend_from_slice(&(1u32 << 20).to_le_bytes());
+        short_body.push(0);
+        let err = decompress_with_limit(&short_body, 1 << 20).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ZpaqError::Container(container::ContainerError::TruncatedBody)
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn codec_trait_expected_len_is_hard_ceiling() {
+        let codec = ZpaqCodec;
+        let data = vec![b'A'; 8 * 1024];
+        let compressed = codec
+            .compress(&data, CompressionLevel::default())
+            .expect("compress");
+        // Smaller ceiling: rejected from the declared size, not after
+        // decoding 8 KiB.
+        let err = codec.decompress(&compressed, 1024).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OmnizipError::LengthMismatch {
+                    expected: 1024,
+                    actual: 8192,
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+        // Larger ceiling: decode succeeds bounded, then reports mismatch.
+        let err = codec
+            .decompress(&compressed, data.len() as u32 + 1)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OmnizipError::LengthMismatch {
+                    expected,
+                    actual: 8192,
+                    ..
+                } if expected == data.len() as u32 + 1
+            ),
+            "unexpected error: {err:?}"
         );
     }
 }

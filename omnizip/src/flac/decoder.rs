@@ -9,13 +9,14 @@ use crate::flac::bitreader::BitReader;
 use crate::flac::frame;
 use crate::flac::streaminfo::StreamInfo;
 
-/// Decode a complete FLAC stream (starting with `fLaC` magic) into
-/// interleaved PCM samples.
-///
-/// # Errors
-///
-/// Returns `String` on malformed data.
-pub fn decode_stream(input: &[u8]) -> Result<Vec<u8>, String> {
+/// Initial output reserve when materializing PCM. The STREAMINFO
+/// declared sample count is untrusted; a lying header must not trigger a
+/// huge upfront allocation. The buffer grows with decoded frames.
+const INITIAL_OUTPUT_RESERVE: usize = 64 * 1024;
+
+/// Parse the FLAC magic and metadata blocks, returning the STREAMINFO
+/// and the byte offset where audio frames start.
+fn parse_stream_metadata(input: &[u8]) -> Result<(StreamInfo, usize), String> {
     if input.len() < 4 {
         return Err("input too short for FLAC magic".into());
     }
@@ -59,21 +60,86 @@ pub fn decode_stream(input: &[u8]) -> Result<Vec<u8>, String> {
     }
 
     let info = info.ok_or("missing STREAMINFO metadata block")?;
+    Ok((info, pos))
+}
+
+/// PCM byte length declared by STREAMINFO, if the total sample count is
+/// known (`total_samples > 0`).
+fn declared_pcm_bytes(info: &StreamInfo) -> Option<usize> {
+    if info.total_samples == 0 {
+        return None;
+    }
+    let bytes_per_sample = usize::from(info.bps()).div_ceil(8);
+    usize::try_from(info.total_samples)
+        .ok()?
+        .checked_mul(usize::from(info.channel_count()))?
+        .checked_mul(bytes_per_sample)
+}
+
+/// Return the PCM byte length declared by a FLAC stream's STREAMINFO
+/// block without decoding audio frames.
+///
+/// Returns `None` when the stream is not a valid FLAC header or the
+/// STREAMINFO does not record a total sample count (`total_samples == 0`).
+/// Used by the `Codec` adapter to reject a mismatched `expected_len`
+/// before decoding.
+pub(crate) fn declared_pcm_len(input: &[u8]) -> Option<usize> {
+    let (info, _frames_start) = parse_stream_metadata(input).ok()?;
+    declared_pcm_bytes(&info)
+}
+
+/// Decode a complete FLAC stream (starting with `fLaC` magic) into
+/// interleaved PCM samples.
+///
+/// This entry point has no output ceiling; callers decoding untrusted
+/// data should prefer [`decode_stream_with_limit`].
+///
+/// # Errors
+///
+/// Returns `String` on malformed data.
+pub fn decode_stream(input: &[u8]) -> Result<Vec<u8>, String> {
+    decode_stream_impl(input, None)
+}
+
+/// Like [`decode_stream`] but refuses to produce more than `max_output`
+/// bytes.
+///
+/// STREAMINFO's declared total sample count is checked before any frame
+/// decoding or output allocation when it is known (`total_samples > 0`).
+/// Each frame is additionally checked from its header against the
+/// remaining allowance before subframe buffers are allocated, and the
+/// interleaved write is bounded to the same cap.
+///
+/// # Errors
+///
+/// Returns `String` on malformed data or when the declared/decoded output
+/// would exceed `max_output`.
+pub fn decode_stream_with_limit(input: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
+    decode_stream_impl(input, Some(max_output))
+}
+
+fn decode_stream_impl(input: &[u8], max_output: Option<usize>) -> Result<Vec<u8>, String> {
+    let (info, mut pos) = parse_stream_metadata(input)?;
 
     // Decode audio frames.
     let bps = info.bps();
     let channels = info.channel_count();
     let bytes_per_sample = (bps as usize).div_ceil(8);
 
-    let mut output: Vec<u8> = Vec::new();
-    if info.total_samples > 0 {
-        let expected = usize::try_from(info.total_samples)
-            .unwrap_or(0)
-            .saturating_mul(usize::from(channels))
-            .saturating_mul(bytes_per_sample);
-        if expected <= 1 << 28 {
-            output.reserve(expected);
+    let declared_bytes = declared_pcm_bytes(&info);
+    if let (Some(max), Some(declared)) = (max_output, declared_bytes) {
+        if declared > max {
+            return Err(format!(
+                "FLAC declared output ({declared} bytes) exceeds the {max}-byte limit"
+            ));
         }
+    }
+
+    let mut output: Vec<u8> = Vec::new();
+    if let Some(declared) = declared_bytes {
+        // Clamp the reserve: the declared count is untrusted, so never
+        // pre-allocate the claimed buffer up front.
+        output.reserve(declared.min(INITIAL_OUTPUT_RESERVE));
     }
     let mut total_samples_decoded: u64 = 0;
 
@@ -82,8 +148,24 @@ pub fn decode_stream(input: &[u8]) -> Result<Vec<u8>, String> {
     {
         let mut reader = BitReader::new(&input[pos..]);
 
-        match frame::decode_frame(&mut reader, &info) {
+        let remaining = max_output.map(|max| max.saturating_sub(output.len()));
+        let frame_result =
+            frame::decode_frame_with_limit(&mut reader, &info, remaining.unwrap_or(usize::MAX));
+
+        match frame_result {
             Ok((audio_frame, consumed)) => {
+                // The frame-level check already validated this bound;
+                // re-check against the cap before writing so the output
+                // buffer can never grow past it.
+                if let Some(max) = max_output {
+                    let frame_bytes = audio_frame
+                        .block_size
+                        .saturating_mul(usize::from(channels))
+                        .saturating_mul(bytes_per_sample);
+                    if output.len().saturating_add(frame_bytes) > max {
+                        return Err(format!("FLAC output exceeds the {max}-byte limit"));
+                    }
+                }
                 // Interleave channel data into output.
                 write_interleaved(
                     &mut output,
@@ -94,7 +176,13 @@ pub fn decode_stream(input: &[u8]) -> Result<Vec<u8>, String> {
                 total_samples_decoded += audio_frame.block_size as u64;
                 pos += consumed;
             }
-            Err(e) => {
+            Err(frame::FrameDecodeError::OutputLimit(msg)) => {
+                // A bounded decode must abort on the ceiling rather than
+                // treat the frame as trailing padding and return a
+                // partial output.
+                return Err(msg);
+            }
+            Err(frame::FrameDecodeError::Malformed(e)) => {
                 // A stream that declares more samples than were decoded is
                 // truncated or corrupt — surface the error instead of
                 // silently returning a partial PCM buffer. Otherwise the
