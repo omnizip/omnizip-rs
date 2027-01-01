@@ -76,14 +76,74 @@ pub fn encode(input: &[u8]) -> Vec<u8> {
 
 /// Decode a Snappy frame. Returns the uncompressed bytes.
 ///
+/// The declared uncompressed length in the preamble is validated against
+/// the maximum expansion the remaining input can produce and the initial
+/// allocation is clamped to that bound, so a hostile preamble cannot
+/// force a large allocation.
+///
 /// # Errors
 ///
 /// Returns `&'static str` on malformed input.
 pub fn decode(input: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let (uncompressed_len, bytes_consumed) =
+    decode_limited(input, None)
+}
+
+/// Like [`decode`] but refuses to produce more than `max_output`
+/// decoded bytes.
+///
+/// The untrusted length preamble is checked against `max_output` before
+/// any allocation, and every literal/copy is checked against the cap
+/// before it grows the output.
+///
+/// # Errors
+///
+/// Returns `&'static str` on malformed input or when the output would
+/// exceed `max_output`.
+pub fn decode_with_limit(input: &[u8], max_output: usize) -> Result<Vec<u8>, &'static str> {
+    decode_limited(input, Some(max_output))
+}
+
+/// Reject an append that would exceed the declared length or the
+/// caller's cap.
+fn check_append(
+    current: usize,
+    additional: usize,
+    declared: usize,
+    max_output: Option<usize>,
+) -> Result<(), &'static str> {
+    let total = current.saturating_add(additional);
+    if let Some(cap) = max_output {
+        if total > cap {
+            return Err("snappy: output exceeds the max_output limit");
+        }
+    }
+    if total > declared {
+        return Err("decoded length mismatch");
+    }
+    Ok(())
+}
+
+fn decode_limited(input: &[u8], max_output: Option<usize>) -> Result<Vec<u8>, &'static str> {
+    let (declared_len, bytes_consumed) =
         read_varint(input).ok_or("invalid varint length preamble")?;
-    let uncompressed_len = uncompressed_len as usize;
-    let mut out = Vec::with_capacity(uncompressed_len);
+    let rest_len = input.len() - bytes_consumed;
+    // Upper bound on what the tag stream can expand into: COPY_2 is the
+    // densest command (64 output bytes per 3 input bytes), so no valid
+    // stream can declare more than `rest_len * 64 / 3` bytes.
+    let max_possible = rest_len.saturating_mul(64) / 3;
+    if let Some(cap) = max_output {
+        if declared_len > cap as u64 {
+            return Err("snappy: output exceeds the max_output limit");
+        }
+    }
+    let uncompressed_len =
+        usize::try_from(declared_len).map_err(|_| "declared uncompressed length exceeds usize")?;
+    if uncompressed_len > max_possible {
+        return Err("declared length exceeds maximum possible for input");
+    }
+    // The preamble is untrusted: reserve only what the input can
+    // legitimately produce, not the declared length.
+    let mut out = Vec::with_capacity(uncompressed_len.min(max_possible));
     let mut i = bytes_consumed;
 
     while i < input.len() && out.len() < uncompressed_len {
@@ -99,6 +159,7 @@ pub fn decode(input: &[u8]) -> Result<Vec<u8>, &'static str> {
                 if end > input.len() {
                     return Err("literal extends past end of input");
                 }
+                check_append(out.len(), lit_len, uncompressed_len, max_output)?;
                 out.extend_from_slice(&input[i..end]);
                 i = end;
             }
@@ -114,6 +175,7 @@ pub fn decode(input: &[u8]) -> Result<Vec<u8>, &'static str> {
                 if dist == 0 || dist > out.len() {
                     return Err("invalid copy distance");
                 }
+                check_append(out.len(), len, uncompressed_len, max_output)?;
                 copy_overlap(&mut out, dist, len);
             }
             2 => {
@@ -127,6 +189,7 @@ pub fn decode(input: &[u8]) -> Result<Vec<u8>, &'static str> {
                 if dist == 0 || dist > out.len() {
                     return Err("invalid copy distance");
                 }
+                check_append(out.len(), len, uncompressed_len, max_output)?;
                 copy_overlap(&mut out, dist, len);
             }
             3 => {
@@ -143,6 +206,7 @@ pub fn decode(input: &[u8]) -> Result<Vec<u8>, &'static str> {
                 if dist == 0 || dist > out.len() {
                     return Err("invalid copy distance");
                 }
+                check_append(out.len(), len, uncompressed_len, max_output)?;
                 copy_overlap(&mut out, dist, len);
             }
             _ => unreachable!("2-bit tag"),

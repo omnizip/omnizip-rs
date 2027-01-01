@@ -107,9 +107,20 @@ pub fn decode_lzma2_stream_with_limit(
     Ok((output, consumed))
 }
 
-/// [`decode_lzma2_stream_with_prefix`] with an output cap charged to
-/// the newly decoded bytes (the prefix is history, not output).
-pub(crate) fn decode_lzma2_stream_with_prefix_limit(
+/// Decode a complete LZMA2 stream warm-started from the preset
+/// dictionary `prefix`, refusing to produce more than `max_output`
+/// newly decoded bytes.
+///
+/// This is the bounded counterpart of
+/// [`decode_lzma2_stream_with_prefix`]. Every chunk's declared
+/// uncompressed size is checked before the chunk is decoded; the cap
+/// applies to decoded bytes only (the prefix is history, not output).
+///
+/// # Errors
+///
+/// Returns [`LzmaError::Corrupt`] on a malformed stream or when the
+/// output would exceed `max_output`.
+pub fn decode_lzma2_stream_with_prefix_limit(
     input: &[u8],
     dict_size: u32,
     prefix: &[u8],

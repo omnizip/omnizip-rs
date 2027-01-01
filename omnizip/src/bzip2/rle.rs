@@ -52,6 +52,18 @@ pub fn rle_encode(data: &[u8]) -> Vec<u8> {
 /// Returns an error message string if the stream is truncated (a run marker
 /// promises a count byte that isn't there).
 pub fn rle_decode(data: &[u8]) -> Result<Vec<u8>, String> {
+    rle_decode_with_limit(data, usize::MAX)
+}
+
+/// Like [`rle_decode`] but refuses to produce more than `max_output`
+/// bytes. The cap is checked before each literal and before each run
+/// expansion, so a run-heavy block cannot allocate past the limit.
+///
+/// # Errors
+///
+/// Returns an error message string if the stream is truncated or when
+/// the output would exceed `max_output`.
+pub fn rle_decode_with_limit(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
     let mut result = Vec::new();
     if data.is_empty() {
         return Ok(result);
@@ -65,6 +77,9 @@ pub fn rle_decode(data: &[u8]) -> Result<Vec<u8>, String> {
 
     while i < data.len() {
         let byte = data[i];
+        if result.len() >= max_output {
+            return Err(format!("RLE1 output exceeds the {max_output}-byte limit"));
+        }
         result.push(byte);
         i += 1;
 
@@ -81,6 +96,9 @@ pub fn rle_decode(data: &[u8]) -> Result<Vec<u8>, String> {
             }
             let count = data[i] as usize;
             i += 1;
+            if result.len().saturating_add(count) > max_output {
+                return Err(format!("RLE1 output exceeds the {max_output}-byte limit"));
+            }
             result.extend(std::iter::repeat(byte).take(count));
             // The Ruby reference sets skip_count = 3 so the 3 trailing copies
             // (positions 2/3/4 of the [byte,byte,byte,byte] marker) are not

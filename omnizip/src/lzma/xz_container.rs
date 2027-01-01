@@ -86,6 +86,29 @@ pub fn xz_decompress_with_prefix(input: &[u8], prefix: &[u8]) -> Result<Vec<u8>,
     xz_decompress_with_prefix_max(input, prefix, None)
 }
 
+/// Decode an XZ stream warm-started from `prefix`, refusing to produce
+/// more than `max_output` newly decoded bytes.
+///
+/// This is the warm-start counterpart of
+/// [`xz_decompress_with_limit`]: the prefix is decoder history, not
+/// output, so the cap applies only to bytes decoded from the stream.
+/// Declared block and LZMA2 chunk sizes are checked before a chunk is
+/// decoded, and output is rejected as soon as it would exceed
+/// `max_output`.
+///
+/// # Errors
+///
+/// Returns [`LzmaError::Corrupt`] on any container or LZMA2 corruption
+/// or when the output would exceed `max_output`.
+#[allow(clippy::similar_names)]
+pub fn xz_decompress_with_prefix_limit(
+    input: &[u8],
+    prefix: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, LzmaError> {
+    xz_decompress_with_prefix_max(input, prefix, Some(max_output))
+}
+
 fn xz_decompress_with_prefix_max(
     input: &[u8],
     prefix: &[u8],

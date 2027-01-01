@@ -10,7 +10,7 @@ use crate::lzma::encoder::xz::{
     xz_compress_with_options, xz_compress_with_options_and_prefix,
     xz_compress_with_options_and_prefix_fast,
 };
-use crate::lzma::xz_container::{xz_decompress, xz_decompress_with_prefix};
+use crate::lzma::xz_container::{xz_decompress_with_limit, xz_decompress_with_prefix_limit};
 use crate::lzma::LzmaError;
 
 /// Codec entry for the LZMA family (XZ container with LZMA2 inside).
@@ -126,11 +126,12 @@ impl LzmaCodec {
         expected_len: u32,
         prefix: &[u8],
     ) -> Result<Vec<u8>, OmnizipError> {
-        let decoded = xz_decompress_with_prefix(compressed, prefix).map_err(map_decode_error)?;
         let expected = usize::try_from(expected_len).map_err(|_| OmnizipError::Corrupt {
             codec: CodecId::LZMA,
             reason: format!("expected_len {expected_len} exceeds usize"),
         })?;
+        let decoded = xz_decompress_with_prefix_limit(compressed, prefix, expected)
+            .map_err(map_decode_error)?;
         if decoded.len() != expected {
             return Err(OmnizipError::LengthMismatch {
                 codec: CodecId::LZMA,
@@ -215,11 +216,11 @@ impl Codec for LzmaCodec {
     }
 
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
-        let decoded = xz_decompress(compressed).map_err(map_decode_error)?;
         let expected = usize::try_from(expected_len).map_err(|_| OmnizipError::Corrupt {
             codec: CodecId::LZMA,
             reason: format!("expected_len {expected_len} exceeds usize"),
         })?;
+        let decoded = xz_decompress_with_limit(compressed, expected).map_err(map_decode_error)?;
         if decoded.len() != expected {
             return Err(OmnizipError::LengthMismatch {
                 codec: CodecId::LZMA,

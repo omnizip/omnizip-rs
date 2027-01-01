@@ -15,7 +15,43 @@
 
 pub mod codec;
 
+pub use codec::{decode, decode_with_limit};
+
 use crate::codecs::{Codec, CodecId, CompressionLevel, OmnizipError};
+
+fn map_decode_error(reason: &'static str) -> OmnizipError {
+    OmnizipError::DecodeFailed {
+        codec: CodecId::SNAPPY,
+        reason: format!("in-house decode failed: {reason}"),
+    }
+}
+
+/// Decode a Snappy frame without an output ceiling.
+///
+/// The preamble is validated against the input expansion bound before
+/// allocation, so even the unbounded entry point does not reserve from a
+/// hostile declared length.
+///
+/// # Errors
+///
+/// Returns [`OmnizipError::DecodeFailed`] on malformed input.
+pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, OmnizipError> {
+    codec::decode(compressed).map_err(map_decode_error)
+}
+
+/// Decode a Snappy frame, refusing to produce more than `max_output`
+/// bytes.
+///
+/// # Errors
+///
+/// Returns [`OmnizipError::DecodeFailed`] on malformed input or when the
+/// declared or decoded output exceeds `max_output`.
+pub fn decompress_with_limit(
+    compressed: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, OmnizipError> {
+    codec::decode_with_limit(compressed, max_output).map_err(map_decode_error)
+}
 
 /// Snappy codec. No compression levels — encode and decode are fixed.
 ///
@@ -46,10 +82,8 @@ impl Codec for SnappyCodec {
             codec: CodecId::SNAPPY,
             reason: format!("expected_len {expected_len} exceeds usize"),
         })?;
-        let decoded = codec::decode(compressed).map_err(|reason| OmnizipError::DecodeFailed {
-            codec: CodecId::SNAPPY,
-            reason: format!("in-house decode failed: {reason}"),
-        })?;
+        let decoded = codec::decode_with_limit(compressed, expected_us)
+            .map_err(|reason| map_decode_error(reason))?;
         if decoded.len() != expected_us {
             return Err(OmnizipError::LengthMismatch {
                 codec: CodecId::SNAPPY,

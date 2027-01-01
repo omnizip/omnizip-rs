@@ -1183,6 +1183,26 @@ pub fn parse_context_mode(
 ///
 /// Returns `&'static str` on malformed input or unsupported features.
 pub fn decode(compressed: &[u8]) -> Result<Vec<u8>, &'static str> {
+    decode_limited(compressed, None)
+}
+
+/// Like [`decode`] but refuses to produce more than `max_output`
+/// decoded bytes.
+///
+/// Decoding stops as soon as the next metablock's declared size or the
+/// next copy would exceed `max_output`; a huge metablock header is
+/// rejected before `Vec::with_capacity(mlen)` is reached, so a hostile
+/// stream cannot force a large allocation.
+///
+/// # Errors
+///
+/// Returns `&'static str` on malformed input or when the output would
+/// exceed `max_output`.
+pub fn decode_with_limit(compressed: &[u8], max_output: usize) -> Result<Vec<u8>, &'static str> {
+    decode_limited(compressed, Some(max_output))
+}
+
+fn decode_limited(compressed: &[u8], max_output: Option<usize>) -> Result<Vec<u8>, &'static str> {
     let (frame, mut bit_pos) = parse_frame_header(compressed, 0)?;
     // Per upstream brotli (`kBrotliWindowGap = 16`): max_backward_distance =
     // (1 << WBITS) - 16. Distances larger than this refer to the static
@@ -1228,17 +1248,29 @@ pub fn decode(compressed: &[u8]) -> Result<Vec<u8>, &'static str> {
             let needed = byte_offset
                 .checked_add(mb.mlen as usize)
                 .ok_or("mlen overflow")?;
+            if let Some(cap) = max_output {
+                if output.len().saturating_add(mb.mlen as usize) > cap {
+                    return Err(crate::brotli::OUTPUT_LIMIT_ERROR);
+                }
+            }
             if needed > compressed.len() {
                 return Err("uncompressed metablock extends past input");
             }
             output.extend_from_slice(&compressed[byte_offset..needed]);
             bit_pos = needed * 8;
         } else {
+            let mlen = mb.mlen as usize;
+            if let Some(cap) = max_output {
+                if output.len().saturating_add(mlen) > cap {
+                    return Err(crate::brotli::OUTPUT_LIMIT_ERROR);
+                }
+            }
             let output_base = output.len();
+            let output_limit = max_output.map(|cap| cap.saturating_sub(output_base));
             let (new_pos, bytes_emitted, new_ctx) = decode_compressed_metablock(
                 compressed,
                 bit_pos,
-                mb.mlen as usize,
+                mlen,
                 output_base,
                 max_backward_distance,
                 large_window,
@@ -1246,10 +1278,16 @@ pub fn decode(compressed: &[u8]) -> Result<Vec<u8>, &'static str> {
                 lit_ctx,
                 &mut dist_rb,
                 &mut dist_rb_idx,
+                output_limit,
             )?;
             bit_pos = new_pos;
             lit_ctx = new_ctx;
             output.extend(bytes_emitted);
+            if let Some(cap) = max_output {
+                if output.len() > cap {
+                    return Err(crate::brotli::OUTPUT_LIMIT_ERROR);
+                }
+            }
         }
 
         if mb.is_last {
@@ -1285,6 +1323,7 @@ fn decode_compressed_metablock(
     ctx_in: (u8, u8),
     dist_rb: &mut [u32; 4],
     dist_rb_idx: &mut i32,
+    output_limit: Option<usize>,
 ) -> Result<(usize, Vec<u8>, (u8, u8)), &'static str> {
     let mut br = BitReader::new(data);
     br.set_bit_pos(bit_pos);
@@ -1311,6 +1350,7 @@ fn decode_compressed_metablock(
             ctx_in,
             dist_rb,
             dist_rb_idx,
+            output_limit,
         );
     }
 
@@ -1330,6 +1370,7 @@ fn decode_compressed_metablock(
             ctx_in,
             dist_rb,
             dist_rb_idx,
+            output_limit,
         );
     }
 
@@ -1349,6 +1390,7 @@ fn decode_compressed_metablock(
             ctx_in,
             dist_rb,
             dist_rb_idx,
+            output_limit,
         );
     }
 
@@ -1399,6 +1441,7 @@ fn decode_compressed_metablock(
             ctx_in,
             dist_rb,
             dist_rb_idx,
+            output_limit,
         );
     }
 
@@ -1422,6 +1465,7 @@ fn decode_compressed_metablock(
             ctx_in,
             dist_rb,
             dist_rb_idx,
+            output_limit,
         );
     }
 
@@ -1542,15 +1586,16 @@ fn decode_compressed_metablock(
             };
             if (distance as i32) > max_distance as i32 {
                 // Static dictionary reference.
-                if crate::brotli::dictionary::dictionary_lookup(
+                match crate::brotli::dictionary::dictionary_lookup_with_limit(
                     &mut output,
                     copy_len as u32,
                     distance as i32,
                     max_distance,
-                )
-                .is_none()
-                {
-                    return Err("invalid static dictionary reference");
+                    output_limit.unwrap_or(usize::MAX),
+                ) {
+                    Ok(Some(())) => {}
+                    Ok(None) => return Err("invalid static dictionary reference"),
+                    Err(e) => return Err(e),
                 }
                 // Compensate the dist_rb_idx rollback for implicit distance.
                 // For explicit distance with distance_context=0, no adjustment.
@@ -1562,6 +1607,11 @@ fn decode_compressed_metablock(
             } else {
                 if distance == 0 || distance as usize > prior_output.len() + output.len() {
                     return Err("invalid back-reference distance");
+                }
+                if let Some(limit) = output_limit {
+                    if output.len().saturating_add(copy_len) > limit {
+                        return Err(crate::brotli::OUTPUT_LIMIT_ERROR);
+                    }
                 }
                 if distance as usize <= output.len() {
                     let src = output.len() - distance as usize;
