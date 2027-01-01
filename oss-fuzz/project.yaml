@@ -1,0 +1,16 @@
+# Staged OSS-Fuzz project metadata for omnizip.
+#
+# This file is not yet submitted to google/oss-fuzz. OSS-Fuzz onboarding
+# requires a pull request to the external google/oss-fuzz repository by the
+# project maintainers; see oss-fuzz/README.md. When submitted, these files
+# are copied into projects/omnizip/ in google/oss-fuzz.
+homepage: "https://github.com/omnizip/omnizip-rs"
+main_repo: "https://github.com/omnizip/omnizip-rs"
+language: rust
+# Public contact published in the omnizip gemspec; confirm before submission.
+primary_contact: "open.source@ribose.com"
+sanitizers:
+  - address
+fuzzing_engines:
+  - libfuzzer
+base_os_version: ubuntu-24-04

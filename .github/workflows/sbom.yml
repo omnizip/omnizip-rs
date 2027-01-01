@@ -8,6 +8,8 @@ on:
     paths:
       - "Cargo.toml"
       - "scripts/generate_sbom.py"
+      - "scripts/validate_sbom.py"
+      - "sbom/omnizip-rs.cdx.json"
       - ".github/workflows/sbom.yml"
 
 permissions:
@@ -22,12 +24,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Validate the committed SBOM
+        run: python3 scripts/validate_sbom.py --min-components 1 sbom/omnizip-rs.cdx.json
       - name: Resolve dependencies (Cargo.lock is untracked in this repo)
         run: cargo generate-lockfile
       - name: Generate SBOM
-        run: python3 scripts/generate_sbom.py --lockfile Cargo.lock --output sbom/omnizip-rs.cdx.json
+        run: |
+          python3 scripts/generate_sbom.py \
+            --lockfile Cargo.lock \
+            --output sbom/omnizip-rs.cdx.json \
+            --check sbom/omnizip-rs.cdx.json
       - name: Validate JSON
-        run: python3 -m json.tool sbom/omnizip-rs.cdx.json > /dev/null
+        run: python3 scripts/validate_sbom.py sbom/omnizip-rs.cdx.json
       - uses: actions/upload-artifact@v4
         with:
           name: sbom-omnizip-rs

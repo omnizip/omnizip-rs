@@ -1,0 +1,65 @@
+name: Assurance
+
+# Validates the security-assurance artefacts that do not need a full build:
+#   * committed CycloneDX 1.5 SBOM
+#   * staged OSS-Fuzz project files vs tests/fuzz/Cargo.toml and fuzz.yml
+#   * assurance script syntax and workflow YAML syntax
+
+on:
+  pull_request:
+    paths:
+      - "oss-fuzz/**"
+      - "tests/fuzz/Cargo.toml"
+      - "tests/fuzz/targets/**"
+      - "scripts/generate_sbom.py"
+      - "scripts/validate_sbom.py"
+      - "scripts/validate_oss_fuzz.py"
+      - "scripts/verify_release_provenance.py"
+      - "sbom/**"
+      - "SECURITY.md"
+      - "docs/security-*.md"
+      - ".github/workflows/scorecard.yml"
+      - ".github/workflows/verify-provenance.yml"
+      - ".github/workflows/sbom.yml"
+      - ".github/workflows/assurance.yml"
+  push:
+    branches: [main]
+    paths:
+      - "oss-fuzz/**"
+      - "scripts/generate_sbom.py"
+      - "scripts/validate_sbom.py"
+      - "scripts/validate_oss_fuzz.py"
+      - "scripts/verify_release_provenance.py"
+      - "sbom/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate assurance artefacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install validator dependency
+        run: python3 -m pip install --disable-pip-version-check pyyaml
+      - name: Validate the committed SBOM
+        run: python3 scripts/validate_sbom.py --min-components 1 sbom/omnizip-rs.cdx.json
+      - name: Validate staged OSS-Fuzz files
+        run: python3 scripts/validate_oss_fuzz.py
+      - name: Byte-compile assurance scripts
+        run: python3 -m py_compile scripts/generate_sbom.py scripts/validate_sbom.py scripts/validate_oss_fuzz.py scripts/verify_release_provenance.py
+      - name: Validate workflow YAML syntax
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import yaml
+
+          for path in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              yaml.safe_load(path.read_text(encoding="utf-8"))
+          print("workflow YAML parsed")
+          PY
