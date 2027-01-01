@@ -112,9 +112,12 @@ contract, exact limits, and Arrolio consumption example are in
 
 ### Streaming extraction to disk (bounded memory)
 
-`omnizip::extraction::extract_to_dir` extracts TAR, TAR.GZ (`.tgz`),
-single-file gzip, and ZIP archives from a file path straight into an
-output directory without materializing the archive or its entries:
+`omnizip::extraction::extract_to_dir` extracts TAR, compressed TAR
+wrappers (`.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`/`.tbz`,
+`.tar.zst`/`.tzst`, `.tar.xz`/`.txz`), single-file compressed streams
+(`.gz`, `.bz2`, `.zst`, `.xz`), and ZIP archives from a file path
+straight into an output directory without materializing the archive or
+its entries:
 
 ```rust
 use omnizip::archive_core::security::SecurityPolicy;
@@ -128,17 +131,20 @@ let stats = extract_to_dir_with_policy("archive.zip", "out/", &policy)?;
 ```
 
 Entry bodies are copied through one fixed-size buffer (default 64 KiB;
-`StreamExtractOptions::with_buffer_size`); TAR/TAR.GZ stream through
-`TarStreamReader` + `gzip_reader`, ZIP through `ZipStreamReader` +
-`ZipEntryStream` for STORE/DEFLATE entries. The same `SecurityPolicy`
-guards apply (entry count, traversal/absolute/duplicate/case
-collisions, per-entry/total/ratio budgets, symlink target and ancestor
-checks) and violations return `Error::Archive(ArchiveError::Security)`.
-`StreamExtractOptions` also accepts a cooperative cancellation flag
-(`Arc<AtomicBool>`, returning `Error::Cancelled`), and
-`StreamExtractStats` reports counts and bytes written. The memory
-contract and boundaries (non-STORE/DEFLATE ZIP methods use the buffered
-decoder; no recursive nesting) are in
+`StreamExtractOptions::with_buffer_size`); TAR, TAR.GZ, TAR.BZ2 and
+TAR.ZST stream through `TarStreamReader` wrapped in the gzip, block
+bzip2 (`Bz2Reader`) or block zstd streaming decoder, and ZIP streams
+through `ZipStreamReader` + `ZipEntryStream` for STORE/DEFLATE/bzip2
+(method 12)/Zstandard (20/93)/Apple IPA LZFSE (99) entries. The same
+`SecurityPolicy` guards apply (entry count, traversal/absolute/
+duplicate/case collisions, per-entry/total/ratio budgets, symlink
+target and ancestor checks) and violations return
+`Error::Archive(ArchiveError::Security)`. `StreamExtractOptions` also
+accepts a cooperative cancellation flag (`Arc<AtomicBool>`, returning
+`Error::Cancelled`), and `StreamExtractStats` reports counts and bytes
+written. The memory contract and boundaries (TAR.XZ and ZIP LZMA/XZ/
+Deflate64/PPMd/encrypted entries use policy-bounded buffered decoders;
+no recursive nesting) are in
 [`docs/EXTRACTION-SECURITY.md`](docs/EXTRACTION-SECURITY.md).
 ### Streaming TAR / ZIP writers (bounded memory)
 

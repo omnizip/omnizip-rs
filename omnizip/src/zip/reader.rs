@@ -5,14 +5,18 @@
 use crate::archive_core::crc32;
 use crate::archive_core::security::{ExtractionBudget, PathCollisionTracker, SecurityPolicy};
 use crate::archive_core::{ArchiveEntry, ArchiveError, ArchiveReader};
+use crate::bzip2::Bz2Reader;
+use crate::codecs::streaming::DecoderReader;
 use crate::codecs::Codec;
 use crate::codecs::StreamingDecoder;
 use crate::libdeflate::streaming::RawDeflateStreamingDecoder;
+use crate::lzfse::streaming::LzfseStreamingDecoder;
 use crate::zip::{
     CENTRAL_SIG, EOCD_SIG, LOCAL_SIG, METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA,
     METHOD_PPMD, METHOD_STORE, METHOD_XZ, METHOD_ZSTD, METHOD_ZSTD_LEGACY, UNIX_EXTRA_FIELD_TAG,
     ZIP64_EOCD_SIG, ZIP64_EXTRA_TAG, ZIP64_LOCATOR_SIG,
 };
+use crate::zstd::streaming::ZstdBlockStreamingDecoder;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -1141,11 +1145,119 @@ fn zip_entry_read_error(source: io::Error, context: &'static str) -> ArchiveErro
     }
 }
 
+/// A ZIP entry's compressed payload as a bounded [`Read`]: yields at
+/// most `remaining` bytes, and errors with `UnexpectedEof` when the
+/// source ends before the declared compressed size. This keeps every
+/// streaming decoder from reading past the entry into the next local
+/// record and surfaces truncated entries as integrity errors.
+struct BoundedRead<'a, R: Read> {
+    source: &'a mut R,
+    remaining: u64,
+}
+
+impl<R: Read> BoundedRead<'_, R> {
+    fn remaining(&self) -> u64 {
+        self.remaining
+    }
+}
+
+impl<R: Read> Read for BoundedRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let want = usize::try_from(self.remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = self.source.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "truncated ZIP entry data ({} bytes missing)",
+                    self.remaining
+                ),
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+/// Entry methods with an incremental, bounded-memory decoder usable by
+/// [`ZipEntryStream`]. Methods without an incremental decoder (LZMA,
+/// XZ, Deflate64, PPMd, encrypted entries, WinZip AES, ZEE) stay on the
+/// bounded buffered fallback through [`ZipStreamReader::read_entry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamedMethod {
+    /// Zstandard frame(s) — methods 93 and legacy 20 (block streaming,
+    /// bounded back-reference window).
+    Zstd,
+    /// bzip2 stream — method 12 (block streaming, bounded by the
+    /// format's 900 KB block limit).
+    Bzip2,
+    /// Apple IPA LZFSE — method 99 without a WinZip AES 0x9901 extra
+    /// (block streaming, 256 KiB history window).
+    Lzfse,
+}
+
+impl StreamedMethod {
+    fn for_entry(st: &StoredEntry) -> Option<Self> {
+        if st.method == crate::zip::METHOD_LZFSE {
+            // Method 99 doubles as WinZip AES; only the unencrypted IPA
+            // LZFSE form has a plain LZFSE payload to stream.
+            if st.aes.is_some() || st.has_aes_extra {
+                return None;
+            }
+            return Some(Self::Lzfse);
+        }
+        match st.method {
+            METHOD_ZSTD | METHOD_ZSTD_LEGACY => Some(Self::Zstd),
+            METHOD_BZIP2 => Some(Self::Bzip2),
+            _ => None,
+        }
+    }
+}
+
+/// Bounded streaming decoder for a ZIP entry whose method has an
+/// incremental decoder. Every variant reads its compressed bytes
+/// through a [`BoundedRead`] limited to the entry's declared compressed
+/// size, so compressed input and decoded output are both bounded
+/// independently of the entry's uncompressed size.
+enum EntryStreamDecoder<'a, R: Read> {
+    Zstd(DecoderReader<BoundedRead<'a, R>, ZstdBlockStreamingDecoder>),
+    Bzip2(Bz2Reader<BoundedRead<'a, R>>),
+    Lzfse(DecoderReader<BoundedRead<'a, R>, LzfseStreamingDecoder>),
+}
+
+impl<R: Read> EntryStreamDecoder<'_, R> {
+    fn compressed_remaining(&self) -> u64 {
+        match self {
+            Self::Zstd(reader) => reader.inner().remaining(),
+            Self::Bzip2(reader) => reader.inner().remaining(),
+            Self::Lzfse(reader) => reader.inner().remaining(),
+        }
+    }
+}
+
+impl<R: Read> Read for EntryStreamDecoder<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Zstd(reader) => Read::read(reader, buf),
+            Self::Bzip2(reader) => Read::read(reader, buf),
+            Self::Lzfse(reader) => Read::read(reader, buf),
+        }
+    }
+}
+
 /// Seek-based streaming ZIP reader: parses the central directory from a
 /// [`Read`] + [`Seek`] source without loading the archive payload, and
-/// opens entries as incremental [`Read`] streams (bounded memory for
-/// STORE/DEFLATE entries; other methods and encrypted entries decode
-/// through [`read_entry`](Self::read_entry)).
+/// opens entries as incremental [`Read`] streams. Unencrypted STORE and
+/// DEFLATE entries, Zstandard (methods 20/93), bzip2 (method 12) and
+/// Apple IPA LZFSE (method 99 without an AES extra) decode with bounded
+/// memory; encrypted entries and methods without an incremental decoder
+/// (LZMA, XZ, Deflate64, PPMd, ZEE) decode through
+/// [`read_entry`](Self::read_entry) into a bounded in-memory buffer.
 pub struct ZipStreamReader<R: Read + Seek> {
     reader: R,
     entries: Vec<StoredEntry>,
@@ -1432,10 +1544,13 @@ impl<R: Read + Seek> ZipStreamReader<R> {
         Ok(out)
     }
 
-    /// Open entry `index` as an incremental [`Read`] stream. STORE and
-    /// DEFLATE entries are decoded on the fly with bounded memory; other
-    /// methods and encrypted entries are decoded with
-    /// [`read_entry`](Self::read_entry) and served from memory. CRC-32 is
+    /// Open entry `index` as an incremental [`Read`] stream. Unencrypted
+    /// STORE and DEFLATE entries plus Zstandard (methods 20/93), bzip2
+    /// (method 12) and Apple IPA LZFSE (method 99 without an AES extra)
+    /// entries are decoded on the fly with bounded memory; other methods
+    /// (LZMA, XZ, Deflate64, PPMd, ZEE) and encrypted entries are
+    /// decoded with [`read_entry`](Self::read_entry) and served from
+    /// memory (bounded by the policy's per-entry cap). CRC-32 is
     /// verified when the stream reaches its end.
     ///
     /// Under a bounded-read policy the declared size is checked up
@@ -1457,10 +1572,19 @@ impl<R: Read + Seek> ZipStreamReader<R> {
         let st = &self.entries[index];
         let method = st.method;
         let crc_expected = st.crc32;
+        let streamed_method = StreamedMethod::for_entry(st);
         let info = self.read_local_info(index)?;
-        let streamable =
-            info.flags & 0x0001 == 0 && (method == METHOD_STORE || method == METHOD_DEFLATE);
-        if !streamable {
+        let unencrypted = info.flags & 0x0001 == 0;
+        let store = unencrypted && method == METHOD_STORE;
+        let deflate = unencrypted && method == METHOD_DEFLATE;
+        let streamed = if unencrypted { streamed_method } else { None };
+        if streamed.is_some() && info.compressed_size == 0 {
+            return Err(ArchiveError::InvalidArchive(format!(
+                "entry '{}' has an empty compressed stream",
+                entry.name
+            )));
+        }
+        if !store && !deflate && streamed.is_none() {
             let data = self.read_entry(index)?;
             return Ok(ZipEntryStream::buffered(entry, data));
         }
@@ -1476,7 +1600,7 @@ impl<R: Read + Seek> ZipStreamReader<R> {
                     entry.name, info.compressed_size
                 )));
             }
-            if method == METHOD_STORE && info.compressed_size > cap as u64 {
+            if store && info.compressed_size > cap as u64 {
                 return Err(ArchiveError::Security(format!(
                     "entry '{}' is {} bytes, over the {cap}-byte read limit",
                     entry.name, info.compressed_size
@@ -1485,12 +1609,12 @@ impl<R: Read + Seek> ZipStreamReader<R> {
         }
         let policy_ref = self.policy.as_ref();
         let budget_ref = &self.budget;
-        let inner = if method == METHOD_STORE {
+        let inner = if store {
             ZipEntryStreamInner::Store {
                 source: &mut self.reader,
                 remaining: info.compressed_size,
             }
-        } else {
+        } else if deflate {
             ZipEntryStreamInner::Deflate {
                 source: &mut self.reader,
                 compressed_remaining: info.compressed_size,
@@ -1499,6 +1623,29 @@ impl<R: Read + Seek> ZipStreamReader<R> {
                 out_pos: 0,
                 in_buf: vec![0u8; 16 * 1024],
             }
+        } else {
+            let Some(streamed) = streamed else {
+                return Err(ArchiveError::InvalidArchive(format!(
+                    "entry '{}' has no streaming decoder",
+                    entry.name
+                )));
+            };
+            let bounded = BoundedRead {
+                source: &mut self.reader,
+                remaining: info.compressed_size,
+            };
+            let reader = match streamed {
+                StreamedMethod::Zstd => EntryStreamDecoder::Zstd(DecoderReader::new(
+                    bounded,
+                    ZstdBlockStreamingDecoder::new(),
+                )),
+                StreamedMethod::Bzip2 => EntryStreamDecoder::Bzip2(Bz2Reader::new(bounded)),
+                StreamedMethod::Lzfse => EntryStreamDecoder::Lzfse(DecoderReader::new(
+                    bounded,
+                    LzfseStreamingDecoder::new(),
+                )),
+            };
+            ZipEntryStreamInner::Streamed { reader }
         };
         Ok(ZipEntryStream {
             entry,
@@ -1547,6 +1694,13 @@ enum ZipEntryStreamInner<'a, R: Read> {
         out: Vec<u8>,
         out_pos: usize,
         in_buf: Vec<u8>,
+    },
+    /// A bounded incremental decoder for
+    /// [`StreamedMethod`]-supported methods (Zstd, bzip2, LZFSE). The
+    /// decoder pulls compressed bytes from its [`BoundedRead`] only as
+    /// needed.
+    Streamed {
+        reader: EntryStreamDecoder<'a, R>,
     },
     Buffered {
         data: Vec<u8>,
@@ -1768,6 +1922,39 @@ impl<R: Read> Read for ZipEntryStream<'_, R> {
                     }
                     *out = plain;
                     *out_pos = 0;
+                }
+                ZipEntryStreamInner::Streamed { reader } => {
+                    let n = reader.read(buf).map_err(|e| match e.kind() {
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData => {
+                            entry_integrity_error(io::ErrorKind::InvalidData, e.to_string())
+                        }
+                        _ => e,
+                    })?;
+                    if n == 0 {
+                        let remaining = reader.compressed_remaining();
+                        if remaining != 0 {
+                            return Err(entry_integrity_error(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "entry '{}' has {remaining} unconsumed compressed byte(s)",
+                                    self.entry.name
+                                ),
+                            ));
+                        }
+                        verify_entry_crc(self.crc_expected, self.crc_raw, &self.entry.name)?;
+                        self.done = true;
+                        return Ok(0);
+                    }
+                    account_stream_output(
+                        self.limit,
+                        &mut self.produced,
+                        self.budget,
+                        self.policy,
+                        &self.entry.name,
+                        n,
+                    )?;
+                    self.crc_raw = crate::checksum::crc32_update_raw(self.crc_raw, &buf[..n]);
+                    return Ok(n);
                 }
             }
         }

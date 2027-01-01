@@ -174,6 +174,24 @@ section-level optimization target.
   in-memory writers for equivalent options (PR #1096). Boundary: ZIP streaming
   supports STORE/DEFLATE without encryption; other containers still build in
   memory.
+- [done] Streaming coverage extension (#1090). ZIP
+  `ZipStreamReader::open_entry` / `ZipEntryStream` stream unencrypted
+  bzip2 (method 12), Zstandard (methods 20/93) and Apple IPA LZFSE
+  (method 99, no AES extra) entries through bounded block decoders in
+  addition to STORE/DEFLATE, with the same policy / budget / CRC /
+  consumed-size accounting; encrypted entries and LZMA/XZ/Deflate64/
+  PPMd/ZEE stay on the policy-bounded buffered fallback.
+  `extraction::extract_to_dir*` supports `.tar.zst`/`.tzst` (multi-frame
+  zstd), `.tar.bz2`/`.tbz2`/`.tbz` (block bzip2 via `Bz2Reader`),
+  `.tar.xz`/`.txz` (policy-bounded buffered fallback), and single-file
+  `.zst`/`.bz2`/`.xz` streams. Solid 7z/RAR:
+  `SecurityPolicy::max_solid_folder_size` (default 512 MiB) caps the
+  decoded solid folder / RAR solid dictionary window before decode, and
+  `extract_to` decodes solid folders/streams sequentially without the
+  cache clone. Remaining boundaries: no incremental XZ decoder (so
+  TAR.XZ/ZIP method 95 buffer under the policy budget), no streaming
+  Brotli encoder/decoder, no Zstd seekable `Read + Seek` adapter, no
+  incremental solid 7z/RAR decoder.
 - [next] Add bounded streaming file APIs to Python and true chunked streaming
   to TypeScript (`compressTransform`/`decompressTransform` currently buffer).
 - [next] Pre-validate declared sizes/ratios and pass decoder limits in

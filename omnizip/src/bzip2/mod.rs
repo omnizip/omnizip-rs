@@ -37,6 +37,7 @@ mod rle;
 pub mod streaming;
 
 pub use codec::{Bzip2Codec, Bzip2Compressor};
+pub use streaming::{Bz2Reader, Bzip2StreamingDecoder};
 
 /// Decompress a `.bz2` stream whose output length is not known a
 /// priori (file-level decoding; multi-block concatenation included).

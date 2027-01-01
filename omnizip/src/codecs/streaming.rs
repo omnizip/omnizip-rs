@@ -97,6 +97,13 @@ impl<R: std::io::Read, D: StreamingDecoder> DecoderReader<R, D> {
     pub fn into_inner(self) -> R {
         self.inner
     }
+
+    /// Borrow the compressed source (e.g. to inspect how many source
+    /// bytes remain or were consumed).
+    #[must_use]
+    pub fn inner(&self) -> &R {
+        &self.inner
+    }
 }
 
 impl<R: std::io::Read, D: StreamingDecoder> std::io::Read for DecoderReader<R, D> {

@@ -4,9 +4,28 @@
 //! (Copy / LZMA / LZMA2 / BZip2 / Deflate with delta + BCJ filters),
 //! with solid-folder caching. Multi-pack folders decode through the
 //! BCJ2 path (Ruby `Bcj2StreamDecompressor`).
+//!
+//! ## Solid folders and memory
+//!
+//! A 7z folder is decoded as a unit: every stream in a solid folder is
+//! a slice of the same decoded buffer. The decoded size is capped by
+//! [`SecurityPolicy::max_solid_folder_size`](crate::archive_core::security::SecurityPolicy::max_solid_folder_size)
+//! (default 512 MiB) on `extract_to`, and by the reader's own cap
+//! (same default, [`SevenZipReader::with_max_solid_folder_size`]) for
+//! direct `read_entry` calls; the cap is checked against the declared
+//! folder size before decoding and the coders are given the same output
+//! limit. `extract_to` decodes one folder at a time in archive order
+//! and writes each entry directly from the decoded buffer (no cache and
+//! no per-entry copy); random-access `read_entry` keeps the existing
+//! solid-folder cache, bounded by the same cap.
 #![forbid(unsafe_code)]
 
-use crate::archive_core::{ArchiveEntry, ArchiveError, ArchiveReader, EntryKind};
+use crate::archive_core::security::{
+    enforce_solid_folder_size, SecurityPolicy, DEFAULT_MAX_SOLID_FOLDER_SIZE,
+};
+use crate::archive_core::{
+    prepare_extraction, write_entry_secured, ArchiveEntry, ArchiveError, ArchiveReader, EntryKind,
+};
 use crate::sevenzip::{
     method, parse_start_header, parser, property, CoderInfo, FileEntry, Folder, StartHeader,
     StreamInfo, START_HEADER_SIZE,
@@ -23,6 +42,9 @@ pub struct SevenZipReader {
     password: Option<String>,
     /// Decoded solid folders, cached until all their files are read.
     solid_cache: HashMap<usize, Vec<u8>>,
+    /// Reader-level solid-folder size cap for `read_entry` (and
+    /// `folder_data`). `extract_to` uses the policy's cap instead.
+    max_solid_folder_size: Option<u64>,
 }
 
 impl SevenZipReader {
@@ -90,9 +112,25 @@ impl SevenZipReader {
             entries,
             password: password.map(String::from),
             solid_cache: HashMap::new(),
+            max_solid_folder_size: Some(DEFAULT_MAX_SOLID_FOLDER_SIZE),
         };
         reader.map_entries_to_streams();
         Ok(reader)
+    }
+
+    /// Override the solid-folder size cap used by `read_entry` and
+    /// `folder_data` (`None` disables the cap). `extract_to` uses the
+    /// [`SecurityPolicy`]'s `max_solid_folder_size` instead.
+    #[must_use]
+    pub fn with_max_solid_folder_size(mut self, cap: Option<u64>) -> Self {
+        self.max_solid_folder_size = cap;
+        self
+    }
+
+    /// The reader-level solid-folder size cap.
+    #[must_use]
+    pub const fn max_solid_folder_size(&self) -> Option<u64> {
+        self.max_solid_folder_size
     }
 
     /// Open from disk.
@@ -169,14 +207,37 @@ impl SevenZipReader {
         offset
     }
 
-    /// Decode (and cache) a whole folder.
+    /// Decode (and cache) a whole folder through the reader's
+    /// solid-folder cap.
     fn folder_data(&mut self, folder_index: usize) -> Result<Vec<u8>, ArchiveError> {
         if let Some(cached) = self.solid_cache.get(&folder_index) {
             return Ok(cached.clone());
         }
+        let decoded = self.decode_folder_uncached(folder_index, self.max_solid_folder_size)?;
+        self.solid_cache.insert(folder_index, decoded.clone());
+        Ok(decoded)
+    }
+
+    /// Decode a folder without consulting or filling the solid cache,
+    /// enforcing `cap` (the declared folder size before any decode and
+    /// the actual decoded length afterwards). `extract_to` calls this
+    /// once per folder in archive order.
+    fn decode_folder_uncached(
+        &mut self,
+        folder_index: usize,
+        cap: Option<u64>,
+    ) -> Result<Vec<u8>, ArchiveError> {
         let folder = self.stream_info.folders.get(folder_index).ok_or_else(|| {
             ArchiveError::InvalidArchive(format!("7z: folder {folder_index} missing"))
         })?;
+        // Check the declared folder size before allocating anything:
+        // a solid folder is decoded as one buffer.
+        enforce_solid_folder_size(
+            cap,
+            folder.uncompressed_size(),
+            &format!("7z: solid folder {folder_index}"),
+        )?;
+        let max_output = cap.map(|c| usize::try_from(c).unwrap_or(usize::MAX));
 
         // Pack-stream index range for this folder.
         let mut pack_idx = 0usize;
@@ -194,7 +255,16 @@ impl SevenZipReader {
         let num_packs = folder.pack_stream_indices.len();
         let pack_pos = START_HEADER_SIZE + self.stream_info.pack_pos as usize + byte_offset;
         if num_packs != 1 {
-            return self.decode_bcj2_folder(folder, pack_idx, num_packs, pack_pos);
+            let decoded = self.decode_bcj2_folder(folder, pack_idx, num_packs, pack_pos)?;
+            if let Some(limit) = max_output {
+                if decoded.len() > limit {
+                    return Err(ArchiveError::Security(format!(
+                        "7z: solid folder {folder_index} decoded {} bytes, over the {limit}-byte solid-folder limit",
+                        decoded.len()
+                    )));
+                }
+            }
+            return Ok(decoded);
         }
         let pack_size = self
             .stream_info
@@ -208,12 +278,21 @@ impl SevenZipReader {
             .ok_or_else(|| ArchiveError::InvalidArchive("7z: packed data out of bounds".into()))?
             .to_vec();
 
-        let decoded = decode_folder(
+        let decoded = decode_folder_with_limit(
             folder,
             &packed,
             self.password.as_deref(),
             folder.uncompressed_size() as usize,
+            max_output,
         )?;
+        if let Some(limit) = max_output {
+            if decoded.len() > limit {
+                return Err(ArchiveError::Security(format!(
+                    "7z: solid folder {folder_index} decoded {} bytes, over the {limit}-byte solid-folder limit",
+                    decoded.len()
+                )));
+            }
+        }
         Ok(decoded)
     }
 
@@ -295,6 +374,7 @@ impl SevenZipReader {
                 pack_bytes(pack_idx)?,
                 self.password.as_deref(),
                 expected,
+                None,
             )
         };
 
@@ -492,6 +572,94 @@ impl ArchiveReader for SevenZipReader {
         }
         Ok(data)
     }
+
+    /// Sequential bounded-memory extraction: each folder is decoded
+    /// once, in archive order, under `policy.max_solid_folder_size`,
+    /// its entries are written directly from the decoded buffer and the
+    /// folder is dropped before the next one is decoded. No
+    /// solid-folder cache and no per-entry `Vec` copy.
+    ///
+    /// # Errors
+    ///
+    /// As the default [`ArchiveReader::extract_to`], plus
+    /// [`ArchiveError::Security`] when a solid folder exceeds the
+    /// policy cap.
+    fn extract_to(
+        &mut self,
+        output_dir: &Path,
+        policy: &SecurityPolicy,
+    ) -> Result<(), ArchiveError> {
+        let listed: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.name.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        let entries = self.entries()?;
+        let (sanitized, budget) = prepare_extraction(&entries, policy)?;
+        // One decoded folder at a time; a folder is reused for its
+        // consecutive entries without re-decoding.
+        let mut current: Option<(usize, Vec<u8>)> = None;
+        for (index, entry) in entries.iter().enumerate() {
+            let Some(safe) = sanitized[index].as_deref() else {
+                continue;
+            };
+            if matches!(
+                entry.kind,
+                EntryKind::Directory | EntryKind::Symlink(_) | EntryKind::HardLink(_)
+            ) {
+                write_entry_secured(output_dir, policy, &budget, safe, entry, None)?;
+                continue;
+            }
+            let entry_i = *listed
+                .get(index)
+                .ok_or_else(|| ArchiveError::InvalidArchive(format!("7z: no entry {index}")))?;
+            let fe = &self.entries[entry_i];
+            if !fe.has_stream {
+                write_entry_secured(output_dir, policy, &budget, safe, entry, Some(&[]))?;
+                continue;
+            }
+            let folder_index = fe.folder_index;
+            let entry_size = usize::try_from(fe.size).unwrap_or(usize::MAX);
+            let entry_crc = fe.crc;
+            let entry_name = fe.name.clone();
+            let num_in_folder = self
+                .stream_info
+                .num_unpack_streams_in_folders
+                .get(folder_index)
+                .copied()
+                .unwrap_or(1);
+            let solid_start = (num_in_folder > 1).then(|| self.solid_offset(fe));
+            if current.as_ref().is_none_or(|(fi, _)| *fi != folder_index) {
+                current = None; // drop the previous folder first
+                let decoded =
+                    self.decode_folder_uncached(folder_index, policy.max_solid_folder_size)?;
+                current = Some((folder_index, decoded));
+            }
+            let Some((_, full)) = current.as_ref() else {
+                return Err(ArchiveError::InvalidArchive(
+                    "7z: folder buffer missing during extraction".into(),
+                ));
+            };
+            let data: &[u8] = if let Some(offset) = solid_start {
+                full.get(offset..offset.saturating_add(entry_size))
+                    .unwrap_or(&[])
+            } else {
+                &full[..entry_size.min(full.len())]
+            };
+            if let Some(crc) = entry_crc {
+                let computed = crate::archive_core::crc32(data);
+                if computed != crc {
+                    return Err(ArchiveError::Checksum(format!(
+                        "7z: entry '{entry_name}': CRC mismatch: stored {crc:08X}, computed {computed:08X}"
+                    )));
+                }
+            }
+            write_entry_secured(output_dir, policy, &budget, safe, entry, Some(data))?;
+        }
+        Ok(())
+    }
 }
 
 /// Decode one folder's packed stream through its coder chain.
@@ -507,6 +675,26 @@ pub fn decode_folder(
     packed: &[u8],
     password: Option<&str>,
     unpack_size: usize,
+) -> Result<Vec<u8>, ArchiveError> {
+    decode_folder_with_limit(folder, packed, password, unpack_size, None)
+}
+
+/// [`decode_folder`] with an output limit: every coder is given the
+/// remaining allowance (LZMA2/BZip2/Deflate stop at the limit; a
+/// declared coder output over the limit is rejected before decoding)
+/// and the produced length is verified after each stage. Used by
+/// [`SevenZipReader`] to bound solid-folder memory.
+///
+/// # Errors
+///
+/// As [`decode_folder`], plus [`ArchiveError::Security`] when the
+/// output would exceed `max_output`.
+pub fn decode_folder_with_limit(
+    folder: &Folder,
+    packed: &[u8],
+    password: Option<&str>,
+    unpack_size: usize,
+    max_output: Option<usize>,
 ) -> Result<Vec<u8>, ArchiveError> {
     // Global in-stream index owned by coder i.
     let mut in_base: Vec<u64> = Vec::with_capacity(folder.coders.len());
@@ -554,7 +742,23 @@ pub fn decode_folder(
             .get(out as usize)
             .copied()
             .unwrap_or(unpack_size as u64);
-        data = decode_coder(coder, data, password, expected as usize)?;
+        if let Some(cap) = max_output {
+            if expected > cap as u64 {
+                return Err(ArchiveError::Security(format!(
+                    "7z: folder coder output declares {expected} bytes, over the {cap}-byte solid-folder limit"
+                )));
+            }
+        }
+        data = decode_coder(coder, data, password, expected as usize, max_output)
+            .map_err(|e| folder_coder_error(e, max_output.is_some()))?;
+        if let Some(cap) = max_output {
+            if data.len() > cap {
+                return Err(ArchiveError::Security(format!(
+                    "7z: folder output {} bytes, over the {cap}-byte solid-folder limit",
+                    data.len()
+                )));
+            }
+        }
         match folder.bind_pairs.iter().find(|&&(_, bout)| bout == out) {
             Some(&(next_in, _)) => current_in = next_in,
             None => return Ok(data),
@@ -562,11 +766,25 @@ pub fn decode_folder(
     }
 }
 
+/// A codec error naming an output "limit" under a bounded decode is a
+/// policy breach, not corruption.
+fn folder_coder_error(err: ArchiveError, limited: bool) -> ArchiveError {
+    if limited {
+        if let ArchiveError::InvalidArchive(message) = &err {
+            if message.to_ascii_lowercase().contains("limit") {
+                return ArchiveError::Security(format!("7z: {message}"));
+            }
+        }
+    }
+    err
+}
+
 fn decode_coder(
     coder: &crate::sevenzip::CoderInfo,
     data: Vec<u8>,
     password: Option<&str>,
     unpack_size: usize,
+    max_output: Option<usize>,
 ) -> Result<Vec<u8>, ArchiveError> {
     match coder.method_id {
         method::COPY => Ok(data),
@@ -581,9 +799,15 @@ fn decode_coder(
                 }
                 None => 1 << 24,
             };
-            let (out, _consumed) =
-                crate::lzma::lzma2::decode_lzma2_stream_with_dict(&data, dict_size)
-                    .map_err(|e| ArchiveError::InvalidArchive(format!("7z LZMA2: {e}")))?;
+            let out = match max_output {
+                Some(limit) => {
+                    crate::lzma::lzma2::decode_lzma2_stream_with_limit(&data, dict_size, limit)
+                        .map(|(out, _consumed)| out)
+                }
+                None => crate::lzma::lzma2::decode_lzma2_stream_with_dict(&data, dict_size)
+                    .map(|(out, _consumed)| out),
+            }
+            .map_err(|e| ArchiveError::InvalidArchive(format!("7z LZMA2: {e}")))?;
             Ok(out)
         }
         method::LZMA => {
@@ -594,8 +818,12 @@ fn decode_coder(
                 .decode(&data, Some(unpack_size as u64), false)
                 .map_err(|e| ArchiveError::InvalidArchive(format!("7z LZMA: {e}")))
         }
-        method::BZIP2 => crate::bzip2::decompress_framed(&data)
-            .map_err(|e| ArchiveError::InvalidArchive(format!("7z BZip2: {e}"))),
+        method::BZIP2 => match max_output {
+            Some(limit) => crate::bzip2::decompress_framed_with_limit(&data, limit)
+                .map_err(|e| ArchiveError::InvalidArchive(format!("7z BZip2: {e}"))),
+            None => crate::bzip2::decompress_framed(&data)
+                .map_err(|e| ArchiveError::InvalidArchive(format!("7z BZip2: {e}"))),
+        },
         method::PPMD => {
             // 7z PPMd coder properties: order (1 byte) + memSize (u32 LE).
             let props = &coder.properties;
@@ -627,8 +855,12 @@ fn decode_coder(
             // growing-hint ladder (it also broke 32-bit compiles:
             // `1usize << 32` overflows on arm).
             let hint = (data.len() * 6).max(64);
-            crate::libdeflate::inflate::inflate(&data, hint)
-                .map_err(|e| ArchiveError::InvalidArchive(format!("7z Deflate: {e}")))
+            match max_output {
+                Some(limit) => crate::libdeflate::inflate::inflate_with_limit(&data, hint, limit)
+                    .map_err(|e| ArchiveError::InvalidArchive(format!("7z Deflate: {e}"))),
+                None => crate::libdeflate::inflate::inflate(&data, hint)
+                    .map_err(|e| ArchiveError::InvalidArchive(format!("7z Deflate: {e}"))),
+            }
         }
         method::DELTA => {
             let distance = coder.properties.first().copied().unwrap_or(0) as usize + 1;

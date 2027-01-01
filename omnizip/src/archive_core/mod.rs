@@ -211,7 +211,7 @@ pub trait ArchiveReader {
 /// root-denoting entries to skip) and the shared budget, armed with
 /// the archive's declared compressed size when every data entry
 /// records one.
-fn prepare_extraction(
+pub(crate) fn prepare_extraction(
     entries: &[ArchiveEntry],
     policy: &security::SecurityPolicy,
 ) -> Result<(Vec<Option<String>>, security::ExtractionBudget), ArchiveError> {
@@ -252,7 +252,7 @@ fn prepare_extraction(
 /// decompression budget). Shared by the serial default
 /// [`ArchiveReader::extract_to`] and [`extract_parallel`] — ONE
 /// security path, never two.
-fn write_entry_secured(
+pub(crate) fn write_entry_secured(
     output_dir: &Path,
     policy: &security::SecurityPolicy,
     budget: &security::ExtractionBudget,

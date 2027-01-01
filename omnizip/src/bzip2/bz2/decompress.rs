@@ -26,6 +26,48 @@ fn err(reason: impl Into<String>) -> OmnizipError {
     }
 }
 
+/// Largest BWT block the bzip2 format permits (level 9 =
+/// `blockSize100k = 900000` bytes). Caps the symbol/MTF buffers so a
+/// malformed stream that never emits EOB cannot grow them without
+/// bound when decoded from an unbounded `Read` source.
+const MAX_BLOCK_BYTES: usize = 900_000;
+
+/// MSB-first bit input shared by the slice decoder ([`BitReader`]) and
+/// the incremental stream decoder (`Bz2Reader`'s pull-based reader in
+/// [`crate::bzip2::streaming`]).
+pub(crate) trait BitInput {
+    /// Peek up to `n` bits (n ≤ 56), or `None` if fewer remain.
+    fn try_peek_bits(&mut self, n: u32) -> Option<u32>;
+
+    /// Consume `n` bits previously returned by
+    /// [`Self::try_peek_bits`] / [`Self::peek_bits`].
+    fn drop_bits(&mut self, n: u32);
+
+    /// Peek `n` bits, erroring at end of input.
+    fn peek_bits(&mut self, n: u32) -> Result<u32, OmnizipError> {
+        self.try_peek_bits(n)
+            .ok_or_else(|| err("unexpected end of bitstream"))
+    }
+
+    #[inline]
+    fn read_bit(&mut self) -> Result<bool, OmnizipError> {
+        let v = self.peek_bits(1)?;
+        self.drop_bits(1);
+        Ok(v != 0)
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: u32) -> Result<u32, OmnizipError> {
+        let v = self.peek_bits(n)?;
+        self.drop_bits(n);
+        Ok(v)
+    }
+
+    fn read48(&mut self) -> Result<u64, OmnizipError> {
+        Ok(u64::from(self.read_bits(24)?) << 24 | u64::from(self.read_bits(24)?))
+    }
+}
+
 /// MSB-first bit reader with a 64-bit refill buffer.
 struct BitReader<'a> {
     data: &'a [u8],
@@ -107,6 +149,16 @@ impl<'a> BitReader<'a> {
     /// from `pos`, which may have read ahead into the next member.
     fn consumed(&self) -> usize {
         (self.pos * 8 - self.nbits as usize).div_ceil(8)
+    }
+}
+
+impl BitInput for BitReader<'_> {
+    fn try_peek_bits(&mut self, n: u32) -> Option<u32> {
+        BitReader::try_peek_bits(self, n)
+    }
+
+    fn drop_bits(&mut self, n: u32) {
+        BitReader::drop_bits(self, n);
     }
 }
 
@@ -208,7 +260,7 @@ impl HufTable {
     }
 
     #[inline]
-    fn decode_symbol(&self, r: &mut BitReader<'_>) -> Result<u16, OmnizipError> {
+    fn decode_symbol<B: BitInput>(&self, r: &mut B) -> Result<u16, OmnizipError> {
         if let Some(bits) = r.try_peek_bits(HUFF_FAST_BITS) {
             let entry = self.fast[bits as usize];
             if entry != 0 {
@@ -302,117 +354,7 @@ pub fn decompress_one_stream_with_limit(
             return Err(err(format!("bad block magic {magic:012X}")));
         }
 
-        let block_crc = r.read_bits(32)?;
-        let randomised = r.read_bit()?;
-        if randomised {
-            return Err(err("randomised blocks are not supported"));
-        }
-        let orig_ptr = r.read_bits(24)? as usize;
-
-        // Symbol map: 16 group-usage bits, then a 16-bit byte map per
-        // used group. The active-byte sequence is byte order.
-        let groups = r.read_bits(16)?;
-        if groups == 0 {
-            return Err(err("empty symbol map"));
-        }
-        let mut sequence: Vec<u8> = Vec::with_capacity(256);
-        for g in 0..16 {
-            if groups & (1 << (15 - g)) != 0 {
-                let map = r.read_bits(16)?;
-                for b in 0..16 {
-                    if map & (1 << (15 - b)) != 0 {
-                        sequence.push((g * 16 + b) as u8);
-                    }
-                }
-            }
-        }
-        let n_in_use = sequence.len();
-
-        // Huffman table group count + selector count.
-        let n_groups = r.read_bits(3)? as usize;
-        if !(2..=MAX_GROUPS).contains(&n_groups) {
-            return Err(err(format!("invalid nGroups {n_groups}")));
-        }
-        let n_selectors = r.read_bits(15)? as usize;
-        if n_selectors == 0 {
-            return Err(err("zero selectors"));
-        }
-
-        // Selectors: unary MTF values, then MTF-decoded to table ids.
-        let mut selector_mtf = Vec::with_capacity(n_selectors);
-        for _ in 0..n_selectors {
-            let mut j = 0u8;
-            while r.read_bit()? {
-                j += 1;
-                if usize::from(j) > MAX_GROUPS {
-                    return Err(err("selector unary run too long"));
-                }
-            }
-            selector_mtf.push(j);
-        }
-        let mut order: Vec<u8> = (0..n_groups as u8).collect();
-        let mut selectors = Vec::with_capacity(n_selectors);
-        for &j in &selector_mtf {
-            let idx = usize::from(j);
-            if idx >= order.len() {
-                return Err(err("selector MTF index out of range"));
-            }
-            let table = order.remove(idx);
-            order.insert(0, table);
-            selectors.push(table);
-        }
-
-        // Huffman tables: 5-bit start length, then per symbol '10'
-        // (+1) / '11' (-1) until '0'.
-        let alphabet = n_in_use + 2;
-        let mut tables = Vec::with_capacity(n_groups);
-        for _ in 0..n_groups {
-            let mut lengths = vec![0u8; alphabet];
-            let mut cur = r.read_bits(5)? as i32;
-            if !(1..=24).contains(&cur) {
-                return Err(err("huffman start length out of range"));
-            }
-            for slot in lengths.iter_mut() {
-                loop {
-                    if !(1..=24).contains(&cur) {
-                        return Err(err("huffman length out of range"));
-                    }
-                    if !r.read_bit()? {
-                        break;
-                    }
-                    cur += if r.read_bit()? { -1 } else { 1 };
-                }
-                *slot = cur as u8;
-            }
-            // Canonical codes + fast lookup table for this table.
-            tables.push(HufTable::new(&lengths)?);
-        }
-
-        // Decode the symbol stream group by group until EOB.
-        let eob = n_in_use as u16 + 1;
-        let mut symbols: Vec<u16> = Vec::new();
-        'blocks: for &sel in &selectors {
-            let table = &tables[usize::from(sel)];
-            for _ in 0..GROUP_SIZE {
-                let sym = table.decode_symbol(&mut r)?;
-                if sym == eob {
-                    break 'blocks;
-                }
-                symbols.push(sym);
-            }
-        }
-
-        // Inverse pipeline: RLE2 -> seeded MTF -> BWT -> RLE1.
-        let mtf = symbols_to_mtf(&symbols, n_in_use)?;
-        let bwt = mtf_decode_seeded(&mtf, &sequence);
-        let block = bwt_decode(&bwt, orig_ptr as u32).map_err(|e| err(format!("bwt: {e}")))?;
-        let data = rle_decode(&block).map_err(|e| err(format!("rle1: {e}")))?;
-        if crc32(&data) != block_crc {
-            return Err(err(format!(
-                "block CRC mismatch: stored {block_crc:08X}, computed {:08X}",
-                crc32(&data)
-            )));
-        }
+        let (data, block_crc) = decode_block_after_magic(&mut r)?;
         combined = combined.rotate_left(1) ^ block_crc;
         if out.len().saturating_add(data.len()) > max_output {
             return Err(err(format!(
@@ -421,6 +363,138 @@ pub fn decompress_one_stream_with_limit(
         }
         out.extend_from_slice(&data);
     }
+}
+
+/// Decode one bzip2 block body (everything after the 48-bit block
+/// magic) from `r`, through the inverse pipeline (`RLE2^-1` →
+/// `MTF^-1` → `BWT^-1` → `RLE1^-1`) and block-CRC verification.
+/// Returns the decoded block plaintext and its stored block CRC.
+///
+/// Shared by the slice decoder above and the incremental
+/// [`Bz2Reader`](crate::bzip2::streaming::Bz2Reader).
+pub(crate) fn decode_block_after_magic<B: BitInput>(
+    r: &mut B,
+) -> Result<(Vec<u8>, u32), OmnizipError> {
+    let block_crc = r.read_bits(32)?;
+    let randomised = r.read_bit()?;
+    if randomised {
+        return Err(err("randomised blocks are not supported"));
+    }
+    let orig_ptr = r.read_bits(24)? as usize;
+
+    // Symbol map: 16 group-usage bits, then a 16-bit byte map per
+    // used group. The active-byte sequence is byte order.
+    let groups = r.read_bits(16)?;
+    if groups == 0 {
+        return Err(err("empty symbol map"));
+    }
+    let mut sequence: Vec<u8> = Vec::with_capacity(256);
+    for g in 0..16 {
+        if groups & (1 << (15 - g)) != 0 {
+            let map = r.read_bits(16)?;
+            for b in 0..16 {
+                if map & (1 << (15 - b)) != 0 {
+                    sequence.push((g * 16 + b) as u8);
+                }
+            }
+        }
+    }
+    let n_in_use = sequence.len();
+
+    // Huffman table group count + selector count.
+    let n_groups = r.read_bits(3)? as usize;
+    if !(2..=MAX_GROUPS).contains(&n_groups) {
+        return Err(err(format!("invalid nGroups {n_groups}")));
+    }
+    let n_selectors = r.read_bits(15)? as usize;
+    if n_selectors == 0 {
+        return Err(err("zero selectors"));
+    }
+
+    // Selectors: unary MTF values, then MTF-decoded to table ids.
+    let mut selector_mtf = Vec::with_capacity(n_selectors);
+    for _ in 0..n_selectors {
+        let mut j = 0u8;
+        while r.read_bit()? {
+            j += 1;
+            if usize::from(j) > MAX_GROUPS {
+                return Err(err("selector unary run too long"));
+            }
+        }
+        selector_mtf.push(j);
+    }
+    let mut order: Vec<u8> = (0..n_groups as u8).collect();
+    let mut selectors = Vec::with_capacity(n_selectors);
+    for &j in &selector_mtf {
+        let idx = usize::from(j);
+        if idx >= order.len() {
+            return Err(err("selector MTF index out of range"));
+        }
+        let table = order.remove(idx);
+        order.insert(0, table);
+        selectors.push(table);
+    }
+
+    // Huffman tables: 5-bit start length, then per symbol '10'
+    // (+1) / '11' (-1) until '0'.
+    let alphabet = n_in_use + 2;
+    let mut tables = Vec::with_capacity(n_groups);
+    for _ in 0..n_groups {
+        let mut lengths = vec![0u8; alphabet];
+        let mut cur = r.read_bits(5)? as i32;
+        if !(1..=24).contains(&cur) {
+            return Err(err("huffman start length out of range"));
+        }
+        for slot in lengths.iter_mut() {
+            loop {
+                if !(1..=24).contains(&cur) {
+                    return Err(err("huffman length out of range"));
+                }
+                if !r.read_bit()? {
+                    break;
+                }
+                cur += if r.read_bit()? { -1 } else { 1 };
+            }
+            *slot = cur as u8;
+        }
+        // Canonical codes + fast lookup table for this table.
+        tables.push(HufTable::new(&lengths)?);
+    }
+
+    // Decode the symbol stream group by group until EOB. A valid block
+    // holds at most `MAX_BLOCK_BYTES` BWT bytes, so the symbol count is
+    // bounded too; reject an unterminated stream before it grows without
+    // bound.
+    let eob = n_in_use as u16 + 1;
+    let mut symbols: Vec<u16> = Vec::new();
+    'blocks: for &sel in &selectors {
+        let table = &tables[usize::from(sel)];
+        for _ in 0..GROUP_SIZE {
+            if symbols.len() >= MAX_BLOCK_BYTES {
+                return Err(err(format!(
+                    "bzip2: block symbol stream exceeds the {MAX_BLOCK_BYTES}-byte block limit"
+                )));
+            }
+            let sym = table.decode_symbol(r)?;
+            if sym == eob {
+                break 'blocks;
+            }
+            symbols.push(sym);
+        }
+    }
+
+    // Inverse pipeline: RLE2 -> seeded MTF -> BWT -> RLE1.
+    let mtf = symbols_to_mtf_with_limit(&symbols, n_in_use, MAX_BLOCK_BYTES)?;
+    let bwt = mtf_decode_seeded(&mtf, &sequence);
+    let block = bwt_decode(&bwt, orig_ptr as u32).map_err(|e| err(format!("bwt: {e}")))?;
+    let data = rle_decode(&block).map_err(|e| err(format!("rle1: {e}")))?;
+    if crc32(&data) != block_crc {
+        return Err(err(format!(
+            "block CRC mismatch: stored {block_crc:08X}, computed {:08X}",
+            crc32(&data)
+        )));
+    }
+    Ok((data, block_crc))
 }
 
 /// Decode every `.bz2` member of a concatenated multi-stream file
@@ -449,7 +523,20 @@ fn corrupt_run() -> OmnizipError {
 }
 
 /// RUNA/RUNB + symbol stream → MTF values (RLE2 inverse).
+#[cfg_attr(not(test), allow(dead_code))]
 fn symbols_to_mtf(symbols: &[u16], n_in_use: usize) -> Result<Vec<u8>, OmnizipError> {
+    symbols_to_mtf_with_limit(symbols, n_in_use, usize::MAX)
+}
+
+/// [`symbols_to_mtf`] with an output cap: a malformed RUNA/RUNB run
+/// can expand to `1 << 24` zeros, so a stream decoding from an
+/// unbounded source must bound the MTF block size (valid bzip2 blocks
+/// hold at most [`MAX_BLOCK_BYTES`]).
+fn symbols_to_mtf_with_limit(
+    symbols: &[u16],
+    n_in_use: usize,
+    max_mtf: usize,
+) -> Result<Vec<u8>, OmnizipError> {
     let eob = n_in_use as u16 + 1;
     let mut mtf: Vec<u8> = Vec::with_capacity(n_in_use * 2 + 8);
     let mut i = 0usize;
@@ -472,12 +559,22 @@ fn symbols_to_mtf(symbols: &[u16], n_in_use: usize) -> Result<Vec<u8>, OmnizipEr
                 bit <<= 1;
                 i += 1;
             }
+            if mtf.len().saturating_add(run.min(1 << 24) as usize) > max_mtf {
+                return Err(err(format!(
+                    "bzip2: block MTF output exceeds the {max_mtf}-byte block limit"
+                )));
+            }
             for _ in 0..run.min(1 << 24) {
                 mtf.push(0);
             }
         } else if sym == eob {
             break;
         } else {
+            if mtf.len() >= max_mtf {
+                return Err(err(format!(
+                    "bzip2: block MTF output exceeds the {max_mtf}-byte block limit"
+                )));
+            }
             mtf.push((sym - 1) as u8);
             i += 1;
         }
