@@ -64,7 +64,7 @@ snappy = ["codecs"]
 tar = ["archive_core"]
 warc = ["archive_core"]
 xar = ["archive_core", "bzip2", "crypto-sha1", "libdeflate", "lzma"]
-zip = ["archive_core", "bzip2", "codecs", "crypto-aes", "deflate64", "libdeflate", "lzma", "zstd"]
+zip = ["archive_core", "bzip2", "codecs", "crypto-aes", "deflate64", "libdeflate", "lzma", "ppmd", "zstd"]
 zpaq = ["codecs"]
 zstd = ["codecs"]
 

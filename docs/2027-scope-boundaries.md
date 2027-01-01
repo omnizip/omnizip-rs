@@ -90,9 +90,32 @@ Issue #1031 added the general-format tranche:
   link, uid/gid, mtime seconds, md5/sha1/sha256/sha384/sha512/cksum) and
   canonical writer.
 
-Still deferred: ZIP methods 91 (ZEE preliminary), 95 (XZ), 98 (PPMd), 99
-(LZFSE), sparse TAR verification, and LHA compression output beyond
-stored `-lh0-` (plus `-lh1-`–`-lh4-`/`-lzs-` decoding).
+Issue #1030 added the ZIP/TAR compatibility tranche:
+
+- `zip` method 98 (PPMd version I, rev 1): read and write using a
+  wire-compatible Ppmd8 coder (2-byte packed parameter word, carryless
+  range decoder, end marker), verified against `7zz 26.00` fixtures in
+  both directions.
+- `zip` method 99: WinZip AES (0x9901 extra) remains supported; method
+  99 without 0x9901 is detected as the Apple IPA LZFSE convention
+  (APPNOTE E.7, `bvx2`/`bvx1`/`bvx-` magic noted when present) and
+  returns `UnsupportedFeature` naming the LZFSE boundary (codec tracked
+  separately in #1033) rather than attempting AES.
+- `zip` method 91: the 0x9101 ZEE extra field (8-byte body: `"ZE"`,
+  SuiteID, inner method, flags) is parsed and validated; method 91
+  returns `UnsupportedFeature` for the external Visware ZEE encrypted
+  container (APPNOTE 6.3.11 records the layout but no public decryption
+  algorithm). Malformed 0x9101 fields are `InvalidArchive`.
+- Sparse TAR: old GNU `typeflag 'S'` (with extension headers), pax
+  `GNU.sparse.*` 0.0/0.1 and pax 1.0 maps are detected and validated;
+  malformed maps are `InvalidArchive`, valid sparse members return
+  `UnsupportedFeature` on read/extraction (no sparse reconstruction),
+  and the TAR writer rejects sparse entries instead of writing the
+  condensed body as an ordinary file.
+
+Still deferred: full GNU sparse reconstruction, LZFSE decoding (#1033),
+ZEE decryption, and LHA compression output beyond stored `-lh0-` (plus
+`-lh1-`–`-lh4-`/`-lzs-` decoding).
 
 ### UDF, SquashFS, WIM and RAR 7 fixtures (`#991`, `#1032`)
 

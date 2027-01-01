@@ -55,6 +55,8 @@
 
 pub mod ppmd7;
 pub mod ppmd8;
+/// PPMd8 (PPMdI rev. 1) in the 7-Zip/ZIP method 98 wire format.
+pub(crate) mod ppmd8_zip;
 
 // Convenience re-exports at crate root — both codecs equally
 // discoverable, with the PPMd version baked into the name to avoid

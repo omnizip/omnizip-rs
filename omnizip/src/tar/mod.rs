@@ -10,6 +10,7 @@
 
 mod header;
 mod reader;
+mod sparse;
 mod writer;
 
 pub use reader::{TarReader, TarStreamReader};
@@ -25,6 +26,8 @@ pub(crate) const TYPE_DIRECTORY: u8 = b'5';
 pub(crate) const TYPE_GNU_LONGNAME: u8 = b'L';
 pub(crate) const TYPE_GNU_LONGLINK: u8 = b'K';
 pub(crate) const TYPE_PAX_EXTENDED: u8 = b'x';
+/// Old GNU sparse member (`typeflag 'S'`): map in the header.
+pub(crate) const TYPE_GNU_SPARSE: u8 = b'S';
 
 pub(crate) const USTAR_MAGIC: &[u8; 6] = b"ustar\x00";
 pub(crate) const USTAR_VERSION: &[u8; 2] = b"00";
