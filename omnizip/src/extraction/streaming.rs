@@ -528,6 +528,11 @@ fn extract_tar_reader<R: Read>(
     let mut hardlinks: Vec<(String, String)> = Vec::new();
     while let Some(entry) = tar.next_entry()? {
         check_cancel(cancel)?;
+        if let Some(reason) = tar.current_sparse_reason() {
+            return Err(Error::Archive(ArchiveError::UnsupportedFeature {
+                reason: reason.to_string(),
+            }));
+        }
         stats.entries += 1;
         budget.charge_entries(policy, 1)?;
         let Some(safe) = policy.sanitize_entry(&entry.name)? else {

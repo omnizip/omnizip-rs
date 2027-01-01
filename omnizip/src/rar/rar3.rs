@@ -219,8 +219,14 @@ fn parse_block(
             // Packed slices from different volumes are not contiguous
             // (headers interleave), so every slice goes into the arena
             // and split parts append to their pending entry.
+            let pack_len = usize::try_from(pack).map_err(|_| {
+                ArchiveError::InvalidArchive("rar4: packed size out of bounds".into())
+            })?;
+            let data_end = end
+                .checked_add(pack_len)
+                .ok_or_else(|| ArchiveError::InvalidArchive("rar4: data out of bounds".into()))?;
             let slice = data
-                .get(end..end + pack as usize)
+                .get(end..data_end)
                 .ok_or_else(|| ArchiveError::InvalidArchive("rar4: data out of bounds".into()))?;
             if split_before {
                 match continuation {
@@ -283,13 +289,20 @@ fn parse_block(
                 entries.push(entry);
             }
             // Advance past the packed data area to the next block.
-            return Ok(Some(end + pack as usize));
+            return Ok(Some(data_end));
         }
         rar4_block::SUBBLOCK | rar4_block::OLD_SUBBLOCK => {
             // Sub blocks carry file-shaped headers with a data area;
-            // skip them entirely.
-            let pack = u32::from_le_bytes(rest[7..11].try_into().expect("4")) as usize;
-            return Ok(Some(end + pack));
+            // skip them entirely. A truncated header may be shorter
+            // than the packed-size field (offset 7..11).
+            let pack_bytes = rest.get(7..11).ok_or_else(|| {
+                ArchiveError::InvalidArchive("rar4: short subblock header".into())
+            })?;
+            let pack = u32::from_le_bytes(pack_bytes.try_into().expect("4")) as usize;
+            let next = end.checked_add(pack).ok_or_else(|| {
+                ArchiveError::InvalidArchive("rar4: subblock data out of bounds".into())
+            })?;
+            return Ok(Some(next));
         }
         rar4_block::END => {
             // A next volume's signature may sit after the end block;

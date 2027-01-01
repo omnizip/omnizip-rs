@@ -364,3 +364,72 @@ fn malformed_archive_headers_never_panic() {
         }
     }
 }
+
+/// Exact crash artifacts from nightly libFuzzer run 53128585917
+/// (issues #1099–#1102). Keeping the bytes in the tree makes each crash
+/// reproducible in a stable-toolchain test run (including CI's
+/// overflow-checked smoke job) instead of waiting on nightly fuzzing.
+const FUZZ_CRASH_RAR: &[u8] = include_bytes!("fixtures/fuzz_regressions/rar.bin");
+const FUZZ_CRASH_CAB: &[u8] = include_bytes!("fixtures/fuzz_regressions/cab.bin");
+const FUZZ_CRASH_RPM: &[u8] = include_bytes!("fixtures/fuzz_regressions/rpm.bin");
+#[cfg(feature = "brotli")]
+const FUZZ_CRASH_BROTLI: &[u8] =
+    include_bytes!("fixtures/fuzz_regressions/brotli_decode_no_panic.bin");
+
+#[test]
+fn nightly_fuzz_crash_inputs_never_panic() {
+    // #1099: RAR4 subblock header shorter than its packed-size field.
+    let rar = FUZZ_CRASH_RAR;
+    if let Ok(reader) = omnizip::rar::rar5::Rar5Reader::from_bytes(rar) {
+        exercise_reader(reader);
+    }
+    if let Ok(reader) = omnizip::rar::rar3::Rar4Reader::from_bytes(rar) {
+        exercise_reader(reader);
+    }
+    assert!(matches!(
+        omnizip::rar::rar3::Rar4Reader::from_bytes(rar),
+        Err(omnizip::archive_core::ArchiveError::InvalidArchive(_))
+    ));
+
+    // #1100: CAB Quantum match length exceeding the frame budget.
+    let cab = FUZZ_CRASH_CAB;
+    if let Ok(cab) = Cabinet::parse(cab.to_vec()) {
+        for folder in 0..cab.folders.len() {
+            let _ = cab.folder_blocks(folder);
+            let output_length = cab
+                .files
+                .iter()
+                .filter(|f| usize::from(f.folder) == folder)
+                .map(|f| u64::from(f.folder_offset) + u64::from(f.size))
+                .max()
+                .unwrap_or(0);
+            if output_length <= MAX_DECODED {
+                let _ = cab.folder_stream(folder);
+                let _ = cab.extract_all();
+            }
+        }
+        let _ = cab.extract_all_salvage();
+    }
+    let _ = Cabinet::parse_salvage(cab.to_vec());
+    let _ = Cabinet::search(cab);
+
+    // #1102: RPM gzip payload whose FEXTRA length runs past the member
+    // (panicked in gzip header parsing via RpmReader::entries).
+    let rpm = FUZZ_CRASH_RPM;
+    let _ = omnizip::rpm::parse_lead(rpm);
+    let _ = omnizip::rpm::parse_header(rpm, 0);
+    let _ = omnizip::rpm::parse_header(rpm, 96);
+    if let Ok(reader) = omnizip::rpm::reader::RpmReader::from_bytes(rpm) {
+        exercise_reader(reader);
+    }
+}
+
+#[cfg(feature = "brotli")]
+#[test]
+fn nightly_fuzz_crash_brotli_decode_no_panic() {
+    use omnizip::codecs::Codec;
+    let codec = omnizip::brotli::BrotliCodec::new();
+    // #1101: large-window distance code shifted past i32 width in
+    // decode_distance_from_code. Malformed input must return an error.
+    assert!(codec.decompress(FUZZ_CRASH_BROTLI, 65536).is_err());
+}

@@ -324,7 +324,7 @@ fn method91_zee_extra_detected_with_explicit_boundary() {
     assert!(err.to_string().contains("ZEE"), "{err}");
 }
 
-fn assert_sparse_unsupported(bytes: &[u8], needles: &[&str]) {
+fn assert_sparse_unsupported(bytes: &[u8], expected_name: &str, needles: &[&str]) {
     let err = TarReader::from_bytes(bytes).err().unwrap();
     assert!(
         matches!(err, ArchiveError::UnsupportedFeature { .. }),
@@ -334,34 +334,50 @@ fn assert_sparse_unsupported(bytes: &[u8], needles: &[&str]) {
     for needle in needles {
         assert!(msg.contains(needle), "missing {needle:?} in: {msg}");
     }
+
+    // The stream reader yields the sparse entry's metadata so index/stat
+    // consumers can list the archive, while reading its data still
+    // refuses sparse reconstruction with UnsupportedFeature.
     let mut stream = TarStreamReader::new(std::io::Cursor::new(bytes));
-    let err = stream.next_entry().unwrap_err();
-    assert!(
-        matches!(err, ArchiveError::UnsupportedFeature { .. }),
-        "{err:?}"
-    );
+    let entry = stream
+        .next_entry()
+        .unwrap()
+        .expect("sparse metadata must be yielded");
+    assert_eq!(entry.name, expected_name);
+    assert_eq!(entry.kind, EntryKind::Other(b'S'));
+    assert!(stream.current_entry_is_sparse());
+    assert!(stream.entry_data_offset().is_some());
+    assert!(stream.entry_data_len().is_some());
+    let mut body = Vec::new();
+    let err = stream.read_to_end(&mut body).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
     let msg = err.to_string();
     for needle in needles {
         assert!(msg.contains(needle), "stream missing {needle:?} in: {msg}");
     }
+    assert!(stream.next_entry().unwrap().is_none());
 }
 
 #[test]
 fn sparse_tar_headers_reject_with_unsupported_feature() {
     assert_sparse_unsupported(
         SPARSE_OLD_GNU,
+        "sparse.bin",
         &["GNU sparse", "old GNU sparse", "typeflag 'S'"],
     );
     assert_sparse_unsupported(
         SPARSE_OLD_GNU_EXTENDED,
+        "sparse_ext.bin",
         &["GNU sparse", "old GNU sparse", "typeflag 'S'"],
     );
     assert_sparse_unsupported(
         SPARSE_PAX_01,
+        "sparse_pax01.bin",
         &["GNU sparse", "pax GNU.sparse 0.1", "sparse_pax01.bin"],
     );
     assert_sparse_unsupported(
         SPARSE_PAX_10,
+        "sparse_pax10.bin",
         &["GNU sparse", "pax GNU.sparse 1.0", "sparse_pax10.bin"],
     );
 }
@@ -373,6 +389,11 @@ fn malformed_sparse_tar_headers_reject_as_invalid() {
         .unwrap();
     assert!(matches!(err, ArchiveError::InvalidArchive(_)), "{err:?}");
     assert!(err.to_string().contains("GNU sparse"), "{err}");
+    let mut stream = TarStreamReader::new(std::io::Cursor::new(SPARSE_OLD_GNU_BAD_SIZE));
+    assert!(matches!(
+        stream.next_entry().unwrap_err(),
+        ArchiveError::InvalidArchive(_)
+    ));
 
     let err = TarReader::from_bytes(SPARSE_PAX_01_BAD_MAP).err().unwrap();
     assert!(matches!(err, ArchiveError::InvalidArchive(_)), "{err:?}");
@@ -394,6 +415,11 @@ fn malformed_sparse_tar_headers_reject_as_invalid() {
     let err = TarReader::from_bytes(&bad_isext).err().unwrap();
     assert!(matches!(err, ArchiveError::InvalidArchive(_)), "{err:?}");
     assert!(err.to_string().contains("isextended"), "{err}");
+    let mut stream = TarStreamReader::new(std::io::Cursor::new(&bad_isext));
+    assert!(matches!(
+        stream.next_entry().unwrap_err(),
+        ArchiveError::InvalidArchive(_)
+    ));
 
     // Old GNU header claiming an extension block when none is present
     // (the body bytes are not a valid sparse extension header).
@@ -405,6 +431,97 @@ fn malformed_sparse_tar_headers_reject_as_invalid() {
     promised_ext[148..156].copy_from_slice(&chk.as_bytes()[..8]);
     let err = TarReader::from_bytes(&promised_ext).err().unwrap();
     assert!(matches!(err, ArchiveError::InvalidArchive(_)), "{err:?}");
+    let mut stream = TarStreamReader::new(std::io::Cursor::new(&promised_ext));
+    assert!(matches!(
+        stream.next_entry().unwrap_err(),
+        ArchiveError::InvalidArchive(_)
+    ));
+}
+
+/// Hand-built 512-byte TAR header for synthetic sparse-stream tests.
+fn raw_tar_header(name: &str, typeflag: u8, size: u64) -> [u8; 512] {
+    let mut h = [0u8; 512];
+    h[..name.len()].copy_from_slice(name.as_bytes());
+    h[100..108].copy_from_slice(b"0000644\0");
+    h[108..116].copy_from_slice(b"0000000\0");
+    h[116..124].copy_from_slice(b"0000000\0");
+    h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+    h[136..148].copy_from_slice(b"00000000000\0");
+    h[156] = typeflag;
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h
+}
+
+fn set_tar_checksum(h: &mut [u8; 512]) {
+    h[148..156].fill(b' ');
+    let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+}
+
+/// Issue #1086: the minimal synthetic old-GNU sparse header used by
+/// downstream index consumers (typeflag 'S', no sparse map entries,
+/// stored size nonzero) must still yield metadata; reads refuse, and the
+/// stream stays aligned for the following regular entry.
+#[test]
+fn stream_reader_yields_minimal_old_gnu_sparse_metadata() {
+    let sparse_body = vec![0x5A; 512];
+    let mut h = raw_tar_header("sparse.bin", b'S', sparse_body.len() as u64);
+    h[257..265].copy_from_slice(b"ustar  \0");
+    set_tar_checksum(&mut h);
+    let after = b"after-sparse";
+    let mut h_after = raw_tar_header("after.txt", b'0', after.len() as u64);
+    set_tar_checksum(&mut h_after);
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&h);
+    bytes.extend_from_slice(&sparse_body);
+    bytes.extend_from_slice(&h_after);
+    bytes.extend_from_slice(after);
+    bytes.resize(bytes.len().next_multiple_of(512), 0);
+    bytes.extend_from_slice(&[0u8; 1024]);
+
+    let mut stream = TarStreamReader::new(std::io::Cursor::new(&bytes));
+    let entry = stream.next_entry().unwrap().unwrap();
+    assert_eq!(entry.name, "sparse.bin");
+    assert_eq!(entry.kind, EntryKind::Other(b'S'));
+    assert_eq!(entry.size, Some(512));
+    assert_eq!(stream.entry_data_offset(), Some(512));
+    assert_eq!(stream.entry_data_len(), Some(512));
+    assert!(stream.current_entry_is_sparse());
+
+    let mut body = Vec::new();
+    let err = stream.read_to_end(&mut body).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("GNU sparse"), "{err}");
+
+    let next = stream.next_entry().unwrap().unwrap();
+    assert_eq!(next.name, "after.txt");
+    assert!(!stream.current_entry_is_sparse());
+    let mut body = Vec::new();
+    stream.read_to_end(&mut body).unwrap();
+    assert_eq!(body, after);
+    assert!(stream.next_entry().unwrap().is_none());
+}
+
+/// Streaming extraction still refuses sparse TAR entries with the
+/// documented UnsupportedFeature boundary and writes nothing for them.
+#[test]
+#[cfg(feature = "extraction")]
+fn streaming_extraction_refuses_sparse_tar_with_unsupported_feature() {
+    let dir = temp_dir("sparse-extract");
+    let archive = dir.join("sparse.tar");
+    std::fs::write(&archive, SPARSE_OLD_GNU).unwrap();
+    let out = dir.join("out");
+    let err = omnizip::extraction::extract_to_dir(&archive, &out).unwrap_err();
+    match err {
+        omnizip::extraction::Error::Archive(ArchiveError::UnsupportedFeature { reason }) => {
+            assert!(reason.contains("old GNU sparse"), "{reason}");
+            assert!(reason.contains("sparse.bin"), "{reason}");
+        }
+        other => panic!("expected UnsupportedFeature, got {other:?}"),
+    }
+    assert!(!out.join("sparse.bin").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

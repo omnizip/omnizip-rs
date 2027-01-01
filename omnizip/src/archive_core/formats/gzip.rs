@@ -234,7 +234,12 @@ fn decompress_member(input: &[u8], start: usize, out: &mut Vec<u8>) -> Result<us
     // body; the Ruby reader skips it. A raw DEFLATE stream cannot
     // start with 1F 8B (the low three bits would be reserved BTYPE 3).
     if input.get(data_offset..data_offset + 2) == Some(&GZIP_MAGIC) {
-        data_offset += 10;
+        data_offset = data_offset
+            .checked_add(10)
+            .filter(|&d| d <= input.len())
+            .ok_or_else(|| {
+                ArchiveError::InvalidArchive("gzip legacy double header truncated".into())
+            })?;
     }
 
     // Find the DEFLATE stream end by inflating from data_offset: the
@@ -319,10 +324,16 @@ fn parse_header_at(input: &[u8], start: usize) -> Result<HeaderParts, ArchiveErr
         }
         let xlen = u16::from_le_bytes([d[pos], d[pos + 1]]) as usize;
         pos += 2 + xlen;
+        if pos > d.len() {
+            return Err(bad("FEXTRA length runs past the member"));
+        }
     }
     let mut original_name = None;
     if flags & FNAME != 0 {
-        let end = d[pos..]
+        let rest = d
+            .get(pos..)
+            .ok_or_else(|| bad("header fields run past the member"))?;
+        let end = rest
             .iter()
             .position(|&b| b == 0)
             .map(|p| pos + p)
@@ -336,7 +347,10 @@ fn parse_header_at(input: &[u8], start: usize) -> Result<HeaderParts, ArchiveErr
     }
     let mut comment = None;
     if flags & FCOMMENT != 0 {
-        let end = d[pos..]
+        let rest = d
+            .get(pos..)
+            .ok_or_else(|| bad("header fields run past the member"))?;
+        let end = rest
             .iter()
             .position(|&b| b == 0)
             .map(|p| pos + p)
@@ -345,7 +359,9 @@ fn parse_header_at(input: &[u8], start: usize) -> Result<HeaderParts, ArchiveErr
         pos = end + 1;
     }
     if flags & FHCRC != 0 {
-        pos += 2;
+        pos = pos
+            .checked_add(2)
+            .ok_or_else(|| bad("header fields run past the member"))?;
     }
     if pos > d.len() {
         return Err(bad("header fields run past the member"));

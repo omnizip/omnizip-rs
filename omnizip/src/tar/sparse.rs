@@ -15,10 +15,12 @@
 //!   with the chunk map stored at the beginning of the entry data.
 //!
 //! Omnizip validates the sparse metadata (so malformed headers are
-//! reported as [`ArchiveError::InvalidArchive`]) and then refuses the
-//! entry with [`ArchiveError::UnsupportedFeature`]: sparse
-//! reconstruction is not implemented, and treating the condensed body as
-//! an ordinary file would silently corrupt the payload.
+//! reported as [`ArchiveError::InvalidArchive`]) and exposes each
+//! sparse member's metadata to index/stat consumers
+//! ([`crate::tar::TarStreamReader::next_entry`]), while data reads and
+//! extraction refuse the entry with [`ArchiveError::UnsupportedFeature`]:
+//! sparse reconstruction is not implemented, and treating the condensed
+//! body as an ordinary file would silently corrupt the payload.
 #![forbid(unsafe_code)]
 
 use crate::archive_core::ArchiveError;
@@ -101,22 +103,45 @@ fn validate_chunks(chunks: &[(u64, u64)], real_size: u64) -> Result<u64, Archive
     Ok(total)
 }
 
-fn sparse_unsupported(format: &str, name: Option<&str>) -> ArchiveError {
+fn sparse_reason(format: &str, name: Option<&str>) -> String {
     let entry = name
         .filter(|n| !n.is_empty())
         .map(|n| format!(" '{n}'"))
         .unwrap_or_default();
+    format!(
+        "GNU sparse TAR entry{entry} ({format}) cannot be extracted: sparse reconstruction is not implemented"
+    )
+}
+
+fn sparse_unsupported(format: &str, name: Option<&str>) -> ArchiveError {
     ArchiveError::UnsupportedFeature {
-        reason: format!(
-            "GNU sparse TAR entry{entry} ({format}) cannot be extracted: sparse reconstruction is not implemented"
-        ),
+        reason: sparse_reason(format, name),
     }
+}
+
+/// Reason string for an old GNU sparse entry whose metadata was
+/// validated but whose data cannot be reconstructed.
+pub(crate) fn old_gnu_reason(name: Option<&str>) -> String {
+    sparse_reason("old GNU sparse, typeflag 'S'", name)
+}
+
+/// Reason string for a pax GNU.sparse entry whose metadata was
+/// validated but whose data cannot be reconstructed.
+pub(crate) fn pax_reason(sparse: &PaxSparse, format: &str, entry_name: &str) -> String {
+    let name = sparse
+        .name()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(entry_name);
+    sparse_reason(format, Some(name))
 }
 
 /// Validate an old GNU sparse header (`typeflag 'S'`) plus any
 /// extension blocks that follow it in `following` (bytes after the
 /// 512-byte main header). Returns `Ok(())` for a structurally valid
-/// sparse map; the caller raises the `UnsupportedFeature` boundary.
+/// sparse map; the caller decides whether to list the metadata (stream
+/// reader) or refuse the entry (`TarReader`). A header with no sparse
+/// map entries and `isextended == 0` is accepted as metadata-only (see
+/// the empty-map branch below).
 ///
 /// # Errors
 ///
@@ -124,8 +149,6 @@ fn sparse_unsupported(format: &str, name: Option<&str>) -> ArchiveError {
 /// out-of-bounds chunks, malformed `isextended`, truncated extension
 /// headers, or a header size that does not match the stored chunks.
 pub(crate) fn validate_old_gnu(header: &[u8; 512], following: &[u8]) -> Result<(), ArchiveError> {
-    let realsize = parse_header_number(header, 483, 12)?;
-    let stored_size = parse_header_number(header, 124, 12)?;
     let mut chunks: Vec<(u64, u64)> = Vec::new();
     let mut terminator_seen = false;
 
@@ -185,6 +208,26 @@ pub(crate) fn validate_old_gnu(header: &[u8; 512], following: &[u8]) -> Result<(
         ext_index += 1;
     }
 
+    // A header with no sparse map entries at all (all four main-header
+    // slots empty, `isextended == 0`) is accepted as a metadata-only
+    // sparse member: minimal synthetic 'S' headers leave realsize unset
+    // (or carry a nonzero stored size) and real all-holes members have
+    // realsize set with a zero-byte stored size. Data reads and
+    // extraction still refuse the entry with UnsupportedFeature, so
+    // there is no reconstruction to validate; reject only malformed
+    // non-empty numeric fields.
+    if chunks.is_empty() {
+        if !field_is_empty(&header[483..495]) {
+            let _ = parse_header_number(header, 483, 12)?;
+        }
+        if !field_is_empty(&header[124..136]) {
+            let _ = parse_header_number(header, 124, 12)?;
+        }
+        return Ok(());
+    }
+
+    let realsize = parse_header_number(header, 483, 12)?;
+    let stored_size = parse_header_number(header, 124, 12)?;
     let total = validate_chunks(&chunks, realsize)?;
     if total != stored_size {
         return Err(ArchiveError::InvalidArchive(format!(
@@ -472,6 +515,25 @@ mod tests {
         let h = old_gnu_header(&[(0, 10)], 200, 12);
         assert!(matches!(
             validate_old_gnu(&h, &[]),
+            Err(ArchiveError::InvalidArchive(_))
+        ));
+    }
+
+    #[test]
+    fn old_gnu_empty_map_metadata_only_headers_accepted() {
+        // Synthetic downstream header: no map slots, no realsize, stored
+        // size 512 (the opaque payload following the header).
+        let mut h = old_gnu_header(&[], 0, 512);
+        h[483..495].fill(0);
+        validate_old_gnu(&h, &[]).unwrap();
+        // All-holes member: realsize set, zero stored bytes.
+        let h = old_gnu_header(&[], 4096, 0);
+        validate_old_gnu(&h, &[]).unwrap();
+        // Malformed non-empty realsize is still rejected.
+        let mut bad = old_gnu_header(&[], 0, 0);
+        bad[483..495].copy_from_slice(b"00000000009\0");
+        assert!(matches!(
+            validate_old_gnu(&bad, &[]),
             Err(ArchiveError::InvalidArchive(_))
         ));
     }
