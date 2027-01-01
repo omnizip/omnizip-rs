@@ -18,7 +18,7 @@ path = "src/lib.rs"
 [features]
 default = ["all"]
 # Every module. `default-features = false` + the modules you need instead.
-all = ["archive_core", "ar", "blosc", "brotli", "bzip2", "cab", "checksum", "chm", "codecs", "cpio", "crypto", "deflate", "deflate64", "filters", "flac", "fsst", "glza", "hlp", "installshield", "iso", "kwaj", "lha", "libdeflate", "lit", "lz4", "lzma", "extraction", "mtree", "oab", "ole", "par2", "ppmd", "rar", "ricepp", "rpm", "sevenzip", "snappy", "szdd", "tar", "warc", "xar", "zip", "zpaq", "zstd"]
+all = ["archive_core", "ar", "blosc", "brotli", "bzip2", "cab", "checksum", "chm", "codecs", "cpio", "crypto", "deflate", "deflate64", "filters", "flac", "fsst", "glza", "hlp", "installshield", "iso", "kwaj", "lha", "libdeflate", "lit", "lz4", "lzma", "extraction", "mtree", "oab", "ole", "par2", "ppmd", "rar", "ricepp", "rpm", "sevenzip", "snappy", "szdd", "tar", "warc", "xar", "zip", "zpaq", "zstd", "zstd-dcz"]
 
 archive_core = ["bzip2", "libdeflate", "lzma"]
 ar = ["archive_core"]
@@ -67,6 +67,10 @@ xar = ["archive_core", "bzip2", "crypto-sha1", "libdeflate", "lzma"]
 zip = ["archive_core", "bzip2", "codecs", "crypto-aes", "deflate64", "libdeflate", "lzma", "ppmd", "zstd"]
 zpaq = ["codecs"]
 zstd = ["codecs"]
+# RFC 9842 "dcz" dictionary framing: 40-byte SHA-256 header + raw-dict
+# zstd stream. Pulls the existing `crypto` SHA-256 stack (not in a
+# `zstd`-only build).
+zstd-dcz = ["zstd", "crypto"]
 
 # Optional SIMD/LPC accelerators (off by default; each implies its module).
 simd-lpc = ["dep:wide", "flac"]

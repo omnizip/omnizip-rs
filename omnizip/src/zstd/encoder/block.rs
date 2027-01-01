@@ -369,28 +369,33 @@ fn encode_frame_into(
 /// Encode `plaintext` as a complete ZSTD frame primed with a
 /// dictionary prefix.
 ///
-/// Phase 1 strategy: build a virtual stream `dict_content ++
-/// plaintext`, seed the match finder's hash table with the dictionary
-/// positions, then compress the plaintext region only. Matches may
-/// back-reference dictionary bytes. The resulting frame:
+/// Phase 1 strategy: build a virtual stream `prefix ++ plaintext`,
+/// seed the match finder's hash table with the prefix positions, then
+/// compress the plaintext region only. Matches may back-reference
+/// prefix bytes. The resulting frame:
 ///
 /// - Has `Frame_Content_Size` = `plaintext.len()` (NOT including the
-///   dictionary).
+///   prefix).
 /// - Has a content checksum over `plaintext` only.
-/// - Carries the dictionary's `id` in the frame header.
+/// - Carries `dict_id` in the frame header (`Some(id)` writes a
+///   `Dictionary_ID`; `None` is the RFC 8878 §5 raw-content-dictionary
+///   form, whose `Dictionary_ID_flag` is 0).
 ///
-/// The frame is **not** decodable by a standalone ZSTD decoder — it
-/// requires the dict-aware path ([`omnizip::zstd::decompress_with_dict`])
-/// which primes the decoder's output window with the dictionary
-/// content before executing sequences.
+/// With `dict_id = None` the frame is the standard "raw dictionary"
+/// / zstd `--patch-from` shape: any conformant decoder primed with the
+/// same prefix bytes (e.g. `ZstdDecoder::decode_stream_with_prefix`
+/// or `zstd -d -D prefix`) decodes it. With `Some(id)` the frame
+/// declares that dictionary and requires the dict-aware path
+/// ([`omnizip::zstd::decompress_with_dict`]).
 ///
 /// # Errors
 ///
 /// Returns [`ZstdError::Corrupt`] on internal failures.
-pub fn encode_frame_with_dict(
+pub fn encode_frame_with_prefix(
     plaintext: &[u8],
     level: u8,
-    dict: &crate::zstd::dict::ZstdDictionary,
+    prefix: &[u8],
+    dict_id: Option<u32>,
 ) -> Result<Vec<u8>, ZstdError> {
     use crate::zstd::encoder::cparams::Strategy;
     use crate::zstd::encoder::match_finder::{
@@ -398,51 +403,50 @@ pub fn encode_frame_with_dict(
         compress_block_lazy_with_prefix,
     };
 
-    let dict_content = dict.content();
     let mut params =
-        crate::zstd::encoder::cparams::get_params_for(level, dict_content.len() + plaintext.len());
-    params.hash_log = cap_hash_log_for_input(params.hash_log, dict_content.len() + plaintext.len());
+        crate::zstd::encoder::cparams::get_params_for(level, prefix.len() + plaintext.len());
+    params.hash_log = cap_hash_log_for_input(params.hash_log, prefix.len() + plaintext.len());
 
-    // Virtual stream: dict_content ++ plaintext. Match positions are
+    // Virtual stream: prefix ++ plaintext. Match positions are
     // absolute within this buffer.
-    let mut virtual_stream: Vec<u8> = Vec::with_capacity(dict_content.len() + plaintext.len());
-    virtual_stream.extend_from_slice(dict_content);
+    let mut virtual_stream: Vec<u8> = Vec::with_capacity(prefix.len() + plaintext.len());
+    virtual_stream.extend_from_slice(prefix);
     let prefix_len = virtual_stream.len();
     virtual_stream.extend_from_slice(plaintext);
 
     let mut out = Vec::with_capacity(plaintext.len() / 2 + 64);
     let mut match_state = MatchState::new(params.hash_log);
 
-    let uses_opt = matches!(
-        params.strategy,
-        Strategy::Lazy2
-            | Strategy::Btlazy2
-            | Strategy::Btopt
-            | Strategy::Btultra
-            | Strategy::Btultra2
-    );
-    let mut opt_state = uses_opt.then(|| {
-        let opt_level = if params.strategy == Strategy::Btopt {
-            0
-        } else {
-            2
-        };
-        crate::zstd::encoder::opt::OptState::new(&params, virtual_stream.len(), opt_level)
-    });
+    // Prefix encoding reuses the legacy prefix match finders. The
+    // optimal-parser state (Btopt/Btultra/Btultra2) has no seeded-prefix
+    // entry point, so those levels defer to Lazy2 for prefix frames —
+    // the same policy `encode_frame_warm` uses. Decoding is unaffected.
+    let strategy = match params.strategy {
+        Strategy::Btopt | Strategy::Btultra | Strategy::Btultra2 => Strategy::Lazy2,
+        other => other,
+    };
 
-    // Seed the hash table with dictionary positions, using the
-    // finder's hash family (mls) — seed_prefix uses hash4 which is
-    // invisible to mls>=5 probes (task: LimniFS handoff bug #2).
-    let seed_mls = params.min_match.max(4) as usize;
-    if prefix_len >= seed_mls {
+    // Seed the hash table with dictionary positions, matching the hash
+    // family the selected parser probes:
+    // - Strategy::Fast runs `compress_block_fast4_with_prefix`, which
+    //   probes the mls-keyed 5/6/7-byte hash families (`hash_mls`).
+    // - Every other prefix strategy (Greedy/Lazy/Lazy2 legacy finders)
+    //   probes the 4-byte hash (`hash4`), so it must be seeded with
+    //   `seed_prefix` — seeding 5/6/7-byte hashes there leaves the
+    //   prefix invisible and the frame degenerates to a plain
+    //   full-frame compress.
+    if matches!(strategy, Strategy::Fast) {
+        let seed_mls = params.min_match.max(4) as usize;
         match_state.seed_prefix_mls(&virtual_stream, prefix_len, seed_mls);
+    } else {
+        match_state.seed_prefix(&virtual_stream, prefix_len);
     }
 
     // Magic.
     out.extend_from_slice(&crate::zstd::constants::MAGIC_BYTES);
 
-    // Frame header: FCS = plaintext.len(), with Dictionary_ID.
-    write_frame_header(&mut out, plaintext.len(), Some(dict.id()));
+    // Frame header: FCS = plaintext.len(), with optional Dictionary_ID.
+    write_frame_header(&mut out, plaintext.len(), dict_id);
 
     // Blocks: iterate plaintext in BLOCK_MAX_SIZE chunks, but pass
     // the full virtual_stream slice + prefix_len to the dict-aware
@@ -467,7 +471,7 @@ pub fn encode_frame_with_dict(
             seq_store.reset(rep_offsets);
             let min_match = params.min_match.max(5) as usize;
 
-            match params.strategy {
+            match strategy {
                 Strategy::Fast => {
                     // The C fast parser searches the full window
                     // (windowLog 19-20 at L1/L2), not just one block
@@ -501,19 +505,6 @@ pub fn encode_frame_with_dict(
                         &mut seq_store,
                         &mut match_state,
                         min_match,
-                    );
-                }
-                crate::zstd::encoder::cparams::Strategy::Btopt
-                | crate::zstd::encoder::cparams::Strategy::Btultra
-                | crate::zstd::encoder::cparams::Strategy::Btultra2 => {
-                    let st = opt_state
-                        .as_mut()
-                        .expect("opt state exists for opt strategies");
-                    crate::zstd::encoder::opt::compress_block_opt_with_prefix(
-                        &virtual_stream[..offset + chunk_size],
-                        offset,
-                        &mut seq_store,
-                        st,
                     );
                 }
                 _ => {
@@ -577,6 +568,45 @@ pub fn encode_frame_with_dict(
     out.extend_from_slice(&checksum.to_le_bytes());
 
     Ok(out)
+}
+
+/// Encode `plaintext` as a complete ZSTD frame primed with a
+/// [`ZstdDictionary`](crate::zstd::dict::ZstdDictionary): same
+/// prefix strategy as [`encode_frame_with_prefix`], with the
+/// dictionary's `id` written into the frame header.
+///
+/// The frame requires the dict-aware decode path
+/// ([`omnizip::zstd::decompress_with_dict`]) unless the decoder is
+/// explicitly given the same dictionary.
+///
+/// # Errors
+///
+/// Returns [`ZstdError::Corrupt`] on internal failures.
+pub fn encode_frame_with_dict(
+    plaintext: &[u8],
+    level: u8,
+    dict: &crate::zstd::dict::ZstdDictionary,
+) -> Result<Vec<u8>, ZstdError> {
+    encode_frame_with_prefix(plaintext, level, dict.content(), Some(dict.id()))
+}
+
+/// Encode a patch-from frame: `plaintext` compressed with the raw
+/// content of `base` as its dictionary prefix.
+///
+/// This is the RFC 8878 §5 raw-content-dictionary form (no
+/// `Dictionary_ID`) that `zstd --patch-from=REF` produces: a
+/// conformant decoder given `base` as its dictionary prefix decodes
+/// the frame to `plaintext`.
+///
+/// # Errors
+///
+/// Returns [`ZstdError::Corrupt`] on internal failures.
+pub fn encode_frame_patch_from(
+    plaintext: &[u8],
+    level: u8,
+    base: &[u8],
+) -> Result<Vec<u8>, ZstdError> {
+    encode_frame_with_prefix(plaintext, level, base, None)
 }
 
 /// Compress `input` into a STANDALONE-DECODABLE frame warmed by

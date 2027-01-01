@@ -33,9 +33,11 @@ omnizip = { version = "0.21", default-features = false, features = ["zstd", "zip
 Modules (each is a Cargo feature; cross-module needs are pulled in
 automatically):
 
-- **codecs** — `lzma`, `zstd`, `brotli`, `deflate`, `deflate64`,
-  `libdeflate`, `bzip2`, `lz4`, `snappy`, `ppmd`, `zpaq`, `glza`, `fsst`,
-  `ricepp`, `flac`, `blosc`
+- **codecs** — `lzma`, `zstd` (Zstandard frames plus the seekable-format
+  reader/writer and patch-from/prefix API; `zstd-dcz` — included in `all` —
+  adds RFC 9842 `dcz` framing and pulls the `crypto` SHA-256 stack),
+  `brotli`, `deflate`, `deflate64`, `libdeflate`, `bzip2`, `lz4`, `snappy`,
+  `ppmd`, `zpaq`, `glza`, `fsst`, `ricepp`, `flac`, `blosc`
 - **archive formats** — `zip`, `tar`, `sevenzip`, `rar`, `cpio`, `ar`
   (GNU/BSD `ar` + `.deb` layout), `lha` (LHA/LZH), `warc`, `mtree`,
   `iso`, `xar`, `rpm`, `ole`, `par2`, `cab` (none/MSZIP/LZX/Quantum/LZSS),
@@ -66,6 +68,32 @@ let codec = ZstdCodec::default();
 let compressed = codec.compress(data, CompressionLevel::new(3))?;
 assert_eq!(codec.decompress(&compressed, data.len() as u32)?, data);
 ```
+
+### Zstandard seekable, patch-from and `dcz`
+
+- **Seekable format** (`omnizip::zstd::seekable`): `SeekableWriter` /
+  `compress_seekable` split input into independent Zstandard frames and
+  append the standard seek-table skippable frame; `SeekableReader` /
+  `decompress_seekable` validate the table (with optional XXH64 entry
+  checksums) and decode arbitrary `decompress_range(offset, len)` ranges
+  from only the overlapping frames. Streams remain readable by plain
+  `zstd -d` (the skippable table is ignored). Spec:
+  [`docs/specs/16-zstd-seekable.md`](docs/specs/16-zstd-seekable.md).
+- **Patch-from / prefix** (`zstd::compress_patch_from`,
+  `zstd::decompress_patch_from`): compress a target against a base using
+  an RFC 8878 §5 raw-content-dictionary frame (no `Dictionary_ID`),
+  wire-compatible with `zstd --patch-from` and `zstd -d -D`. Spec:
+  [`docs/specs/18-zstd-patch-from.md`](docs/specs/18-zstd-patch-from.md).
+- **RFC 9842 `dcz` framing** (`omnizip::zstd::dcz`, feature `zstd-dcz`):
+  `dcz::encode` / `dcz::decode` wrap a raw-dictionary Zstandard frame in
+  the 40-byte fixed header (skippable magic `0x184D2A5E` + 32-byte
+  length + SHA-256 of the dictionary), verifying the hash and the RFC
+  128 MiB window ceiling. Spec:
+  [`docs/specs/17-zstd-dcz.md`](docs/specs/17-zstd-dcz.md).
+
+Implemented vs evaluated boundaries for the 2027 codec tranche (bzip3 and
+LZFSE are evaluated and deferred, with no stubbed code) are recorded in
+[`docs/codec-tranche-1033.md`](docs/codec-tranche-1033.md).
 
 ### Async I/O (`tokio` feature, opt-in)
 

@@ -2,3 +2,4 @@
 # Windows core.autocrlf would otherwise rewrite LF bytes inside archives.
 omnizip/tests/fixtures/general_formats/* binary
 omnizip/tests/fixtures/zip_tar_tranche/* binary
+omnizip/tests/fixtures/zstd/* binary

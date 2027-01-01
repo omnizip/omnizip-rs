@@ -23,6 +23,10 @@ cargo run -p omnizip-bench --release -- --corpus calgary --format json > results
 # bzip2, libdeflate-gzip, lz4, 7zz) on the corpus concatenated into one
 # stream — ratio + encode/decode throughput side by side
 cargo run -p omnizip-bench --release -- --compare --corpus calgary
+
+# Zstandard tranche benchmark (#1033): seekable-format overhead, random
+# access, patch-from ratio vs full frame and RFC 9842 dcz framing
+cargo run --release -p omnizip-bench --example zstd_seekable_patch_bench
 ```
 
 `--compare` runs each codec in-process and the matching CLI (from

@@ -1,7 +1,7 @@
 # Spec Coverage — omnizip-zstd
 
 **Spec:** RFC 8878 (Zstandard), https://datatracker.ietf.org/doc/html/rfc8878
-**Last updated:** 2026-08-03
+**Last updated:** 2027-01-01
 
 ## Coverage matrix
 
@@ -20,8 +20,12 @@
 | §3.3 | Sequences section | Literal lengths + offsets + match lengths | zstd/src/sequences.rs | ✅ |
 | §3.3 | Sequence execution | Copy literals + match from history | zstd/src/sequences.rs | ✅ |
 | §4 | Dictionary format | Magic + dict ID + entropy tables + content | zstd/src/dict.rs | ✅ |
+| §5 | Raw content dictionary / prefix | Patch-from frame (no Dictionary_ID, target FCS, prefix back-references) | zstd/src/patch_from.rs, docs/specs/18-zstd-patch-from.md | ✅ |
 | — | Encoder | Frame/block/literals/sequences/FSE/Huffman | zstd/src/encoder/ | ✅ |
 | — | Dictionary trainer | Frequency + FastCover algorithms | zstd/src/dict_trainer.rs | ✅ |
+| — | Skippable frames | Magic 0x184D2A5n skipped by decoders | zstd/src/decoder.rs, zstd/src/streaming.rs | ✅ |
+| — | Seekable format 0.1.0 | Independent frames + trailing seek-table skippable frame (0x184D2A5E / 0x8F92EAB1), range access, checksum flag | zstd/src/seekable.rs, docs/specs/16-zstd-seekable.md | ✅ |
+| — | RFC 9842 §5 `dcz` framing | 40-byte SHA-256 dictionary header + raw-dict Zstandard payload, raw-dictionary and 128 MiB window validation | zstd/src/dcz.rs, docs/specs/17-zstd-dcz.md | ✅ |
 
 ## Gaps
 
@@ -29,9 +33,16 @@
    decoder could process 2-4 bytes per step via precomputed tables
    (ACM 2024 paper). Not implemented. **Priority: medium**.
 
-2. **Window size enforcement**: The decoder doesn't strictly enforce
+2. **Window size enforcement**: The core decoder doesn't strictly enforce
    the window size from the frame header. Could cause issues on
-   memory-constrained devices. **Priority: low**.
+   memory-constrained devices. (The RFC 9842 `dcz` reader separately
+   enforces the 128 MiB ceiling on its payload frames.) **Priority: low**.
 
-3. **Skippable frames**: Frame magic 0x184D2A5n allows application-
-   specific metadata. Not implemented. **Priority: very low**.
+3. **Patch-from prefix reach**: the legacy lazy/lazy2 prefix match
+   finders used by the shared prefix path cap candidate distance at
+   128 KiB from the current position; the `Fast` strategy searches
+   `1 << window_log`, and the optimal-parser tier (`Best`) defers to
+   Lazy2 for prefix frames (same policy as warm frames). Raw-dictionary
+   frames still decode correctly at every level (decoders resolve
+   offsets against the full prefix); only encoder match reach is
+   bounded. See `docs/codec-tranche-1033.md`. **Priority: low**. 
