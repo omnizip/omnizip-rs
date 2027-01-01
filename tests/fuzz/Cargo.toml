@@ -134,3 +134,7 @@ path = "targets/rpm.rs"
 [[bin]]
 name = "extraction"
 path = "targets/extraction.rs"
+
+[profile.release]
+overflow-checks = true
+debug-assertions = true

@@ -21,6 +21,20 @@ permissions:
   issues: write
 
 jobs:
+  overflow-smoke:
+    name: Overflow-checked parser regressions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run hostile-corpus and Zstd overflow regressions
+        env:
+          RUSTFLAGS: "-C overflow-checks=on"
+        run: |
+          cargo test -p omnizip --quiet --test archive_parser_regressions
+          cargo test -p omnizip --quiet --test zstd_1_6_regressions
+
   libfuzzer:
     runs-on: ubuntu-latest
     strategy:
