@@ -71,6 +71,8 @@ fn codec_by_name(name: &str) -> Result<Box<dyn Codec>, String> {
     match base {
         "zstd" => Ok(Box::new(omnizip::zstd::ZstdCodec)),
         "bzip2" => Ok(Box::new(omnizip::bzip2::Bzip2Codec)),
+        "lz4" => Ok(Box::new(omnizip::lz4::Lz4FastCodec)),
+        "lz4hc" => Ok(Box::new(omnizip::lz4::Lz4HcCodec)),
         "lzma" | "xz" => Ok(Box::new(omnizip::lzma::LzmaCodec)),
         "deflate" => Ok(Box::new(RawDeflateAdapter)),
         "deflate64" => Ok(Box::new(omnizip::deflate64::Deflate64Codec)),
@@ -88,7 +90,7 @@ fn codec_by_name(name: &str) -> Result<Box<dyn Codec>, String> {
             }
         }
         other => Err(format!(
-            "unknown codec '{other}' (available: zstd, bzip2, lzma, xz, deflate, deflate64, lzma-alone, lzma1, lzma2, lzip, zlib, gzip, ppmd7:*, ppmd8:*)"
+            "unknown codec '{other}' (available: zstd, bzip2, lz4, lz4hc, lzma, xz, deflate, deflate64, lzma-alone, lzma1, lzma2, lzip, zlib, gzip, ppmd7:*, ppmd8:*)"
         )),
     }
 }
@@ -250,6 +252,21 @@ unsafe fn try_decompress(
             match base {
             "zstd" => omnizip::zstd::decompress(data, u32::MAX).map_err(|e| e.to_string()),
             "bzip2" => omnizip::bzip2::decompress_framed(data).map_err(|e| e.to_string()),
+            "lz4" | "lz4hc" => {
+                if data.len() < 4 {
+                    return Err("lz4 input too short for size prefix".to_string());
+                }
+                let expected = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                if base == "lz4hc" {
+                    omnizip::lz4::Lz4HcCodec
+                        .decompress(data, expected)
+                        .map_err(|e| e.to_string())
+                } else {
+                    omnizip::lz4::Lz4FastCodec
+                        .decompress(data, expected)
+                        .map_err(|e| e.to_string())
+                }
+            }
             "lzma" | "xz" => omnizip::lzma::xz_decompress(data).map_err(|e| e.to_string()),
             "deflate" => omnizip::libdeflate::decompress_raw_unknown_len(data)
                 .map_err(|e| e.to_string()),
@@ -293,7 +310,7 @@ unsafe fn try_decompress(
                 }
             }
             other => Err(format!(
-                "unknown codec '{other}' (available: zstd, bzip2, lzma, xz, deflate, deflate64, lzma-alone, lzma1, lzma2, lzip, zlib, gzip, ppmd7:*, ppmd8:*)"
+                "unknown codec '{other}' (available: zstd, bzip2, lz4, lz4hc, lzma, xz, deflate, deflate64, lzma-alone, lzma1, lzma2, lzip, zlib, gzip, ppmd7:*, ppmd8:*)"
             )),
         }
         })
@@ -3705,6 +3722,8 @@ mod tests {
     fn roundtrips_all_codecs() {
         roundtrip("zstd", 6, &sample(50_000));
         roundtrip("bzip2", 9, &sample(50_000));
+        roundtrip("lz4", 1, &sample(50_000));
+        roundtrip("lz4hc", 9, &sample(50_000));
         roundtrip("lzma", 6, &sample(50_000));
         roundtrip("xz", 6, &sample(1000)); // alias
         roundtrip("deflate", 6, &sample(50_000));
