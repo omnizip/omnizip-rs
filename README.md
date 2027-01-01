@@ -36,11 +36,13 @@ automatically):
 - **codecs** — `lzma`, `zstd`, `brotli`, `deflate`, `deflate64`,
   `libdeflate`, `bzip2`, `lz4`, `snappy`, `ppmd`, `zpaq`, `glza`, `fsst`,
   `ricepp`, `flac`, `blosc`
-- **archive formats** — `zip`, `tar`, `sevenzip`, `rar`, `cpio`, `iso`,
-  `xar`, `rpm`, `ole`, `par2`, `cab` (none/MSZIP/LZX/Quantum/LZSS), `chm`,
-  `hlp`, `lit`, `kwaj`, `szdd`, `oab`, `installshield`, `archive_core`
+- **archive formats** — `zip`, `tar`, `sevenzip`, `rar`, `cpio`, `ar`
+  (GNU/BSD `ar` + `.deb` layout), `lha` (LHA/LZH), `warc`, `mtree`,
+  `iso`, `xar`, `rpm`, `ole`, `par2`, `cab` (none/MSZIP/LZX/Quantum/LZSS),
+  `chm`, `hlp`, `lit`, `kwaj`, `szdd`, `oab`, `installshield`,
+  `archive_core`
 - **extraction** — `extraction` (recursive archive extraction over
-  zip/tar/gzip/xz/cpio/rpm/xar/OLE/CAB/7z)
+  zip/tar/gzip/xz/cpio/ar/lha/warc/rpm/xar/OLE/CAB/7z)
 - **infrastructure** — `codecs` (trait + registry), `filters` (BCJ, delta,
   shuffle), `checksum`, `crypto` (the sha2 base the xz container needs;
   `crypto-sha1`, `crypto-aes` and `crypto-md5` add SHA-1, the AES/HMAC/PBKDF2

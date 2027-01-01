@@ -1,0 +1,21 @@
+#	   user: root
+#	machine: Ronalds-MacBook-Pro.local
+#	   tree: /private/tmp/mtree_src
+#	   date: Fri Jan  1 12:20:13 2027
+
+# .
+/set type=file uid=502 gid=0 mode=0755 nlink=1 flags=none
+.               type=dir nlink=5 size=160 time=1699971200.000000000
+    a.txt       mode=0644 size=5 time=1699971200.000000000
+    link        type=link size=5 time=1798777213.909392333 link=a.txt
+
+# ./d
+/set type=file uid=502 gid=0 mode=0644 nlink=1 flags=none
+d               type=dir mode=0755 nlink=3 size=96 \
+                time=1699971200.000000000
+    b.txt       size=3 time=1699971200.000000000
+# ./d
+..
+
+..
+

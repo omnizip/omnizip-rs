@@ -148,7 +148,8 @@ jobs:
         run: |
           set -euo pipefail
           for f in codecs checksum crypto crypto-sha1 crypto-aes crypto-md5 filters lzma \
-                   par2 xar zip rar sevenzip rpm extraction cab chm hlp lit kwaj oab szdd installshield; do
+                   par2 xar zip rar sevenzip rpm extraction cab chm hlp lit kwaj oab szdd \
+                   installshield ar lha mtree warc; do
             echo "::group::$f"
             cargo check -q -p omnizip --no-default-features --features "$f"
             echo "::endgroup::"
@@ -267,7 +268,7 @@ jobs:
           - name: codecs-rest
             unit: "--lib -- bzip2:: lz4:: snappy:: ppmd:: glza:: zpaq:: fsst:: ricepp:: blosc:: checksum:: filters:: crypto::"
           - name: containers-a
-            unit: "--lib -- archive_core:: tar:: zip:: cpio:: sevenzip:: rpm::"
+            unit: "--lib -- archive_core:: tar:: zip:: cpio:: ar:: lha:: warc:: mtree:: sevenzip:: rpm::"
           - name: containers-b
             unit: "--lib -- iso:: xar:: ole:: par2:: rar::"
           - name: formats
@@ -279,6 +280,7 @@ jobs:
               cab_salvage cab_search cab_testsuite chm chm_writer hlp
               hlp_writer installshield lit lit_writer kwaj_szdd_oab
               format_fuzz_smoke format_tools archive_parser_regressions
+              general_formats
               extraction_archive extraction_recursive extraction_testsuite
               extraction_policy
               bzip2_round_trip codecs_tree_mf zstd_seq_exec_match_copy

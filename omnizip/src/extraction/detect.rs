@@ -14,6 +14,14 @@ pub const SIGNATURES: &[(&str, usize, &[u8])] = &[
     ("cpio", 0, b"070707"),
     ("cpio", 0, b"070701"),
     ("cpio", 0, b"070702"),
+    ("ar", 0, b"!<arch>\n"),
+    ("lha", 2, b"-lh0-"),
+    ("lha", 2, b"-lh5-"),
+    ("lha", 2, b"-lh6-"),
+    ("lha", 2, b"-lh7-"),
+    ("lha", 2, b"-lhd-"),
+    ("lha", 2, b"-lz4-"),
+    ("warc", 0, b"WARC/"),
     ("exe", 0, b"MZ"),
 ];
 

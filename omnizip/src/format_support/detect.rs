@@ -19,6 +19,11 @@ pub enum FormatKind {
     Cpio,
     Lzip,
     LzmaAlone,
+    Ar,
+    Deb,
+    Lha,
+    Warc,
+    Mtree,
     Cab,
     Chm,
     Hlp,
@@ -98,6 +103,28 @@ pub fn detect_format(data: &[u8]) -> FormatKind {
     if data.starts_with(b"0707") || data.starts_with(b"\x71\xC7") {
         return FormatKind::Cpio;
     }
+    if data.starts_with(b"!<arch>\n") {
+        if data.len() >= 8 + 16 && data[8..24].trim_ascii_start().starts_with(b"debian-binary") {
+            return FormatKind::Deb;
+        }
+        return FormatKind::Ar;
+    }
+    if looks_like_lha_header(data) {
+        return FormatKind::Lha;
+    }
+    if data.len() >= 8
+        && data.starts_with(b"WARC/")
+        && data[5].is_ascii_digit()
+        && data[6] == b'.'
+        && data[7].is_ascii_digit()
+    {
+        return FormatKind::Warc;
+    }
+    if data.starts_with(b"#mtree")
+        && (data.len() == 6 || matches!(data[6], b'\n' | b'\r' | b' ' | b'\t'))
+    {
+        return FormatKind::Mtree;
+    }
     if data.starts_with(b"LZIP") {
         return FormatKind::Lzip;
     }
@@ -111,6 +138,26 @@ pub fn detect_format(data: &[u8]) -> FormatKind {
         return FormatKind::Tar;
     }
     FormatKind::Unknown
+}
+
+/// LHA has no fixed offset-0 magic: byte 0 is the header size, the
+/// 5-byte `-xxx-` method id sits at offset 2, and the header level sits
+/// at offset 20. Require a plausible method id and level 0–3.
+fn looks_like_lha_header(data: &[u8]) -> bool {
+    if data.len() < 21 || data[0] == 0 {
+        return false;
+    }
+    if data[2] != b'-' || data[6] != b'-' {
+        return false;
+    }
+    let method = &data[3..6];
+    if !matches!(method[0], b'l' | b'p') {
+        return false;
+    }
+    if !method[1].is_ascii_alphanumeric() || !method[2].is_ascii_alphanumeric() {
+        return false;
+    }
+    data[20] <= 3
 }
 
 /// Pre-POSIX tar (no magic): the header checksum must match.
@@ -169,6 +216,33 @@ mod tests {
         assert_eq!(detect_format(b"PK\x03\x04xxxx"), FormatKind::Zip);
         assert_eq!(detect_format(b"070701xx"), FormatKind::Cpio);
         assert_eq!(detect_format(b"LZIP-1.0"), FormatKind::Lzip);
+    }
+
+    #[test]
+    fn sniffs_general_format_tranche() {
+        assert_eq!(detect_format(b"!<arch>\nrest"), FormatKind::Ar);
+        let mut deb = b"!<arch>\n".to_vec();
+        let mut name = [b' '; 16];
+        name[..13].copy_from_slice(b"debian-binary");
+        deb.extend_from_slice(&name);
+        assert_eq!(detect_format(&deb), FormatKind::Deb);
+
+        // Minimal LHA header: size byte, checksum, "-lh5-", ..., level 2.
+        let mut lha = vec![0u8; 32];
+        lha[0] = 40;
+        lha[2..7].copy_from_slice(b"-lh5-");
+        lha[20] = 2;
+        assert_eq!(detect_format(&lha), FormatKind::Lha);
+        lha[20] = 9;
+        assert_eq!(detect_format(&lha), FormatKind::Unknown);
+
+        assert_eq!(
+            detect_format(b"WARC/1.1\r\nWARC-Type: resource\r\n"),
+            FormatKind::Warc
+        );
+        assert_eq!(detect_format(b"#mtree\n./a type=file\n"), FormatKind::Mtree);
+        assert_eq!(detect_format(b"#mtreeish"), FormatKind::Unknown);
+        assert_eq!(detect_format(b"WARC/x"), FormatKind::Unknown);
     }
 
     #[test]

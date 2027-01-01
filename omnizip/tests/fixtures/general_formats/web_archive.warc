@@ -1,0 +1,24 @@
+WARC/1.1
+WARC-Type: warcinfo
+WARC-Record-ID: <urn:uuid:00000000-0000-4000-8000-000000000001>
+WARC-Date: 2023-11-14T22:13:20Z
+WARC-Filename: sample.warc
+Content-Type: application/warc-fields
+Content-Length: 27
+
+software: omnizip-test/1.0
+
+
+WARC/1.1
+WARC-Type: response
+WARC-Record-ID: <urn:uuid:00000000-0000-4000-8000-000000000002>
+WARC-Date: 2023-11-14T22:13:21Z
+WARC-Target-URI: http://example.com/
+Content-Type: application/http; msgtype=response
+Content-Length: 43
+
+HTTP/1.0 200 OK
+Content-Length: 5
+
+hello
+
