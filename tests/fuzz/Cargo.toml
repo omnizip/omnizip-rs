@@ -56,6 +56,10 @@ name = "bzip2_decode"
 path = "targets/bzip2_decode.rs"
 
 [[bin]]
+name = "bzip3_decode"
+path = "targets/bzip3_decode.rs"
+
+[[bin]]
 name = "deflate_decode"
 path = "targets/deflate_decode.rs"
 

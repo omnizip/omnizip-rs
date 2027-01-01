@@ -223,7 +223,13 @@ fixture parity; (4) implement encoder and validate its output decodes
 under the reference CLI; (5) wire `lzfse` feature, CodecId, benchmarks
 vs zlib/zstd, and fuzz/property tests.
 
-### 5. bzip3 — deferred, not approximated
+### 5. bzip3 — deferred in this pass; implemented subsequently
+
+> **Status update:** bzip3 is now implemented as `omnizip::bzip3`
+> (feature `bzip3`, `CodecId::BZIP3`) with spec
+> [`docs/specs/19-bzip3.md`](specs/19-bzip3.md), frozen reference
+> fixtures, and reference-CLI byte-parity interop tests. The text below
+> records the original tranche evaluation.
 
 **Decision:** not implemented in this pass. No module, Cargo feature,
 `CodecId`, or placeholder code was added.

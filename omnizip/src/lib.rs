@@ -17,8 +17,8 @@
 //! Modules:
 //!
 //! - codecs: [`lzma`], [`zstd`], [`brotli`], [`deflate`], [`deflate64`],
-//!   [`libdeflate`], [`bzip2`], [`lz4`], [`snappy`], [`ppmd`], [`zpaq`],
-//!   [`glza`], [`fsst`], [`ricepp`], [`flac`], [`blosc`]
+//!   [`libdeflate`], [`bzip2`], [`bzip3`], [`lz4`], [`snappy`], [`ppmd`],
+//!   [`zpaq`], [`glza`], [`fsst`], [`ricepp`], [`flac`], [`blosc`]
 //! - archive formats: [`zip`], [`tar`], [`sevenzip`], [`rar`], [`cpio`],
 //!   [`ar`] (and `.deb`), [`lha`], [`warc`], [`mtree`], [`iso`], [`xar`],
 //!   [`rpm`], [`ole`], [`cab`], [`chm`], [`hlp`], [`lit`], [`kwaj`],
@@ -47,6 +47,8 @@ pub mod blosc;
 pub mod brotli;
 #[cfg(feature = "bzip2")]
 pub mod bzip2;
+#[cfg(feature = "bzip3")]
+pub mod bzip3;
 #[cfg(feature = "cab")]
 pub mod cab;
 #[cfg(feature = "checksum")]

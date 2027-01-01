@@ -76,6 +76,8 @@ impl CodecId {
     pub const GLZA: CodecId = Self::new(0x0014);
     /// 0x0015: ZPAQ (context-mixing archival).
     pub const ZPAQ: CodecId = Self::new(0x0015);
+    /// 0x0016: bzip3 (BWT + context-mixing arithmetic coder).
+    pub const BZIP3: CodecId = Self::new(0x0016);
 }
 
 impl std::fmt::Display for CodecId {

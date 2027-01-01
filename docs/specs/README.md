@@ -36,6 +36,12 @@ ports live in git history; open work is tracked in GitHub issues.)
 | 17 | [17-zstd-dcz.md](17-zstd-dcz.md) | RFC 9842 `dcz` framing: 40-byte SHA-256 dictionary header + raw-dict frames |
 | 18 | [18-zstd-patch-from.md](18-zstd-patch-from.md) | Patch-from / raw content dictionary prefix frame contract |
 
+## bzip3 format specification
+
+| # | File | Topic |
+|---|---|---|
+| 19 | [19-bzip3.md](19-bzip3.md) | bzip3 container, blocks, CRC-32C, RLE, LZP, BWT, context-mixing coder |
+
 ## Notation conventions
 
 All multi-byte integers are **little-endian** unless stated otherwise. Bit

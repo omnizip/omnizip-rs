@@ -13,6 +13,7 @@ This document catalogues what's tunable per codec, with examples.
 | omnizip-blosc | ✓    | —             | —             | —                 | `BloscCodec::compress_with_options(_, item_size, shuffle)`, item_size ∈ {1,2,4,8}, shuffle ∈ {None, Byte, Bit} |
 | omnizip-brotli | ✓   | —             | mode + dict   | —                 | `BrotliOptions { quality, window_size, mode, custom_dictionary }` |
 | omnizip-bzip2 | ✓    | —             | —             | —                 | `Bzip2Codec::compress_with_block_size(_, bytes)`, 100 KB..=900 KB |
+| bzip3 | ✓    | —             | —             | —                 | `compress_with_block_size(_, bytes)` / `Bzip3Codec::compress_with_block_size`, 65 KiB..=511 MiB; levels 1..=9 map to 1..256 MiB blocks |
 | omnizip-deflate | ✓  | —             | format        | **strategy**      | `DeflateOptions { level, format, strategy }`, strategy ∈ {Default, Filtered, HuffmanOnly, Rle, Fixed} |
 | omnizip-deflate64 | ✓ | —            | —             | —                 | `MIN_LEVEL`, `MAX_LEVEL` |
 | omnizip-flac | —     | —             | —             | —                 | `PcmParams { sample_rate, channels, bits_per_sample }` |

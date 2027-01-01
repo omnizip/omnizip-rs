@@ -36,8 +36,8 @@ automatically):
 - **codecs** — `lzma`, `zstd` (Zstandard frames plus the seekable-format
   reader/writer and patch-from/prefix API; `zstd-dcz` — included in `all` —
   adds RFC 9842 `dcz` framing and pulls the `crypto` SHA-256 stack),
-  `brotli`, `deflate`, `deflate64`, `libdeflate`, `bzip2`, `lz4`, `snappy`,
-  `ppmd`, `zpaq`, `glza`, `fsst`, `ricepp`, `flac`, `blosc`
+  `brotli`, `deflate`, `deflate64`, `libdeflate`, `bzip2`, `bzip3`, `lz4`,
+  `snappy`, `ppmd`, `zpaq`, `glza`, `fsst`, `ricepp`, `flac`, `blosc`
 - **archive formats** — `zip`, `tar`, `sevenzip`, `rar`, `cpio`, `ar`
   (GNU/BSD `ar` + `.deb` layout), `lha` (LHA/LZH), `warc`, `mtree`,
   `iso`, `xar`, `rpm`, `ole`, `par2`, `cab` (none/MSZIP/LZX/Quantum/LZSS),
@@ -91,8 +91,12 @@ assert_eq!(codec.decompress(&compressed, data.len() as u32)?, data);
   128 MiB window ceiling. Spec:
   [`docs/specs/17-zstd-dcz.md`](docs/specs/17-zstd-dcz.md).
 
-Implemented vs evaluated boundaries for the 2027 codec tranche (bzip3 and
-LZFSE are evaluated and deferred, with no stubbed code) are recorded in
+bzip3 (`omnizip::bzip3`, feature `bzip3`, `CodecId::BZIP3`) is a pure-Rust,
+deterministic encode/decode implementation of the `BZ3v1` file and frame
+containers with CLI- and frame-level interop against reference bzip3 1.5.5;
+the spec is [`docs/specs/19-bzip3.md`](docs/specs/19-bzip3.md). Evaluated vs
+implemented boundaries for the 2027 codec tranche (LZFSE remains deferred,
+with no stubbed code) are recorded in
 [`docs/codec-tranche-1033.md`](docs/codec-tranche-1033.md).
 
 ### Async I/O (`tokio` feature, opt-in)
@@ -140,7 +144,7 @@ omnizip = { version = "0.21", features = ["tokio"] }
 ozip c archive.tar.zst dir/          # create (deterministic by default)
 ozip x archive.tar.zst               # extract
 ozip t archive.zip                   # list
-ozip l file.xz                       # single-file codecs: xz zstd gzip bzip2 lzip lzma-alone
+ozip l file.xz                       # single-file codecs: xz zstd gzip bzip2 bzip3 lzip lzma-alone
 ```
 
 ### Prebuilt `ozip` binaries

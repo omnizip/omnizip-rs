@@ -117,6 +117,26 @@ fn numbered_decode(input: &Path, _output: &Path) -> Vec<String> {
     ]
 }
 
+fn bzip3_encode(level: u8, input: &Path, _output: &Path) -> Vec<String> {
+    // Level N maps to a 2^(N-1) MiB block size, matching omnizip's
+    // Bzip3Codec level table.
+    let mib = 1u32 << (u32::from(level.clamp(1, 9)) - 1);
+    vec![
+        "-c".to_string(),
+        "-b".to_string(),
+        mib.to_string(),
+        input.display().to_string(),
+    ]
+}
+
+fn bzip3_decode(input: &Path, _output: &Path) -> Vec<String> {
+    vec![
+        "-d".to_string(),
+        "-c".to_string(),
+        input.display().to_string(),
+    ]
+}
+
 fn sevenzip_deflate64_encode(level: u8, input: &Path, output: &Path) -> Vec<String> {
     vec![
         "a".to_string(),
@@ -236,6 +256,17 @@ const REFERENCES: &[ReferenceSpec] = &[
         decode_stdout: true,
         encode_args: numbered_encode,
         decode_args: numbered_decode,
+    },
+    ReferenceSpec {
+        codec: "bzip3",
+        reference: "bzip3",
+        note: "block size 2^(level-1) MiB (-b N)",
+        program: "bzip3",
+        ext: "bz3",
+        encode_stdout: true,
+        decode_stdout: true,
+        encode_args: bzip3_encode,
+        decode_args: bzip3_decode,
     },
     ReferenceSpec {
         codec: "lz4",

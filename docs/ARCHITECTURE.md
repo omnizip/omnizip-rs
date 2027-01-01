@@ -33,6 +33,7 @@ omnizip-rs/
 ├── omnizip/src/snappy/       — Snappy (snap wrapper)
 ├── omnizip/src/lz4/          — LZ4 + LZ4 HC (lz4_flex wrapper)
 ├── omnizip/src/bzip2/        — BZip2 (BWT + MTF + RLE + Huffman)
+├── omnizip/src/bzip3/        — bzip3 (RLE + LZP + BWT + context-mixing arithmetic coder; BZ3v1 file/frame)
 ├── omnizip/src/flac/         — FLAC (verbatim + FIXED + LPC + Rice)
 ├── omnizip/src/fsst/         — FSST (Fast Static Symbol Table)
 ├── omnizip/src/ricepp/       — Rice++ (DwarFS ricepp)
