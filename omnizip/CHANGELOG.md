@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Speed up DEFLATE inflate hot paths by @[object]
+- Optimize Deflate64 encode hot paths and stream archive extraction by @[object]
+- Add deterministic IDML/EPUB package writer and bounded ZIP reads by @[object]
+- Fix ZIP AES extra assertion and handle Lzfse in ozip create match by @[object]
+- Add pure-Rust LZFSE codec with streaming and ZIP method 99 IPA support by @[object]
+- Add pure-Rust bzip3 codec (encode/decode, file+frame, streaming) by @[object]
+- Speed up archive CRC32 with slicing-by-8 tables by @[object]
+
+### Other
+
 - Use distinct dictionary bytes in dcz mismatch assertion by @[object]
 - Use non-word test dictionary bytes in dcz test by @[object]
 - Add Zstandard seekable format, patch-from and RFC 9842 dcz framing by @[object]
