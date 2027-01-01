@@ -86,8 +86,17 @@ pub struct ZipWriter {
     password: Option<String>,
     aes_version: u16,
     aes_strength: crate::zip::aes::AesStrength,
+    /// Deterministic package mode: fixed DOS timestamp + unix attrs,
+    /// stored-first `mimetype` enforcement, duplicate / traversal
+    /// rejection.
+    package: bool,
     finished: bool,
 }
+
+/// Fixed DOS timestamp for deterministic packages: 1980-01-01 00:00:00
+/// (`dos_time = 0`, `dos_date = 0x21`), the DOS epoch.
+const PACKAGE_DOS_TIME: u16 = 0;
+const PACKAGE_DOS_DATE: u16 = 0x21;
 
 impl ZipWriter {
     #[must_use]
@@ -100,8 +109,103 @@ impl ZipWriter {
             password: None,
             aes_version: 2,
             aes_strength: crate::zip::aes::AesStrength::Aes256,
+            package: false,
             finished: false,
         }
+    }
+
+    /// Create a deterministic package writer for IDML / EPUB (OCF)
+    /// containers.
+    ///
+    /// Package mode guarantees byte-identical output for the same
+    /// sequence of add calls, independent of wall clock,
+    /// `SOURCE_DATE_EPOCH`, locale and filesystem metadata:
+    ///
+    /// - every entry carries the fixed DOS timestamp 1980-01-01
+    ///   00:00:00 (`dos_time = 0`, `dos_date = 0x21`) and fixed unix
+    ///   attributes (`0644` files, `0755` directories), regardless of
+    ///   the [`WriteOptions`] or [`NewEntry`] metadata passed to the
+    ///   [`ArchiveWriter`] methods;
+    /// - entries are emitted in **insertion order** (one local header
+    ///   each, then the central directory in the same order) — no
+    ///   sorting or map iteration;
+    /// - the default compression method is Deflate; override per entry
+    ///   with [`Self::add_package_file_with_method`] or
+    ///   [`Self::with_entry_method`];
+    /// - a `mimetype` entry, when present, must be the **first** entry,
+    ///   stored (method 0) and unencrypted with no local extra field —
+    ///   the OCF / IDML rule. [`Self::add_mimetype`],
+    ///   [`Self::add_epub_mimetype`] and [`Self::add_idml_mimetype`]
+    ///   write it first/stored, and any attempt to add it later or
+    ///   compressed is rejected;
+    /// - duplicate entry names and unsafe names (absolute paths, drive
+    ///   letters, `..` traversal) are rejected.
+    ///
+    /// All entry data is compressed with deterministic encoders, so the
+    /// byte-identity guarantee holds across runs, machines, and Rust
+    /// versions.
+    #[must_use]
+    pub fn package() -> Self {
+        Self {
+            package: true,
+            ..Self::new()
+        }
+    }
+
+    /// Whether this writer is in deterministic package mode.
+    #[must_use]
+    pub const fn is_package(&self) -> bool {
+        self.package
+    }
+
+    /// Fixed [`WriteOptions`] for the direct package add helpers: mtime
+    /// 0 (DOS 1980 epoch), modes 0644/0755, root ownership.
+    fn package_options() -> WriteOptions {
+        WriteOptions::preserving()
+    }
+
+    /// Validate one package entry before it is written: safe relative
+    /// name, no duplicate, and the stored-first `mimetype` rule.
+    fn validate_package_entry(
+        &self,
+        entry: &NewEntry,
+        method: u16,
+        is_special: bool,
+        data: Option<&[u8]>,
+    ) -> Result<(), ArchiveError> {
+        crate::archive_core::security::SecurityPolicy::default().validate_entry(&entry.name)?;
+        if self.entries.iter().any(|e| e.name == entry.name) {
+            return Err(ArchiveError::InvalidArchive(format!(
+                "duplicate package entry '{}'",
+                entry.name
+            )));
+        }
+        if entry.name == "mimetype" {
+            if !self.entries.is_empty() {
+                return Err(ArchiveError::InvalidArchive(
+                    "package mimetype must be the first entry".into(),
+                ));
+            }
+            if is_special {
+                return Err(ArchiveError::InvalidArchive(
+                    "package mimetype must be a regular stored file".into(),
+                ));
+            }
+            if method != METHOD_STORE {
+                return Err(ArchiveError::InvalidArchive(format!(
+                    "package mimetype must be stored uncompressed (method 0), got method {method}"
+                )));
+            }
+            if self.password.is_some() {
+                return Err(ArchiveError::InvalidArchive(
+                    "package mimetype must not be encrypted".into(),
+                ));
+            }
+            if let Some(data) = data {
+                validate_mimetype_bytes(data)?;
+            }
+        }
+        Ok(())
     }
 
     /// Encrypt subsequent entries with WinZip AES (task 05). AE-2
@@ -127,6 +231,128 @@ impl ZipWriter {
     pub fn with_entry_method(mut self, name: impl Into<String>, method: ZipMethod) -> Self {
         self.entry_methods.insert(name.into(), method);
         self
+    }
+
+    /// Append a regular file to a deterministic package using the
+    /// writer's default compression method (Deflate unless changed with
+    /// [`Self::with_method`]).
+    ///
+    /// Entry order is preserved exactly as added. In package mode
+    /// ([`Self::package`]) the entry is written with fixed metadata
+    /// (1980-01-01 DOS time, `0644` unix attributes), names are
+    /// validated against traversal / absolute paths, duplicates are
+    /// rejected, and a `mimetype` entry must be first and stored (use
+    /// [`Self::add_mimetype`] or [`ZipMethod::Store`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::InvalidArchive`] on invalid package shape,
+    /// [`ArchiveError::Security`] on an unsafe entry name, or a
+    /// compression failure.
+    pub fn add_package_file(&mut self, name: &str, data: &[u8]) -> Result<(), ArchiveError> {
+        self.add_package_file_inner(name, data, None)
+    }
+
+    /// Append a regular file to a deterministic package with an
+    /// explicit per-entry compression method (e.g. [`ZipMethod::Store`]
+    /// for an already-compressed image). Same order, metadata and
+    /// validation rules as [`Self::add_package_file`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_package_file`].
+    pub fn add_package_file_with_method(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        method: ZipMethod,
+    ) -> Result<(), ArchiveError> {
+        self.add_package_file_inner(name, data, Some(method))
+    }
+
+    fn add_package_file_inner(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        method: Option<ZipMethod>,
+    ) -> Result<(), ArchiveError> {
+        let opts = Self::package_options();
+        let entry = NewEntry::file(name, &opts);
+        let previous = method.map(|m| self.entry_methods.insert(name.to_string(), m));
+        let result = self.write_entry(&entry, 0, data, &opts);
+        if method.is_some() {
+            match previous {
+                Some(Some(prev)) => {
+                    self.entry_methods.insert(name.to_string(), prev);
+                }
+                Some(None) => {
+                    self.entry_methods.remove(name);
+                }
+                None => {}
+            }
+        }
+        result
+    }
+
+    /// Write the package `mimetype` entry: name `mimetype`, stored
+    /// uncompressed (method 0), first entry, fixed metadata, no extra
+    /// field, unencrypted. `media_type` must be visible ASCII with no
+    /// whitespace or trailing newline (OCF / IDML require the exact
+    /// media-type bytes).
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::InvalidArchive`] when the writer already has
+    /// entries (mimetype must be first), is encrypted, or `media_type`
+    /// is empty / contains whitespace or control bytes.
+    pub fn add_mimetype(&mut self, media_type: &str) -> Result<(), ArchiveError> {
+        validate_mimetype_bytes(media_type.as_bytes())?;
+        if !self.entries.is_empty() {
+            return Err(ArchiveError::InvalidArchive(
+                "package mimetype must be the first entry".into(),
+            ));
+        }
+        if self.password.is_some() {
+            return Err(ArchiveError::InvalidArchive(
+                "package mimetype must not be encrypted".into(),
+            ));
+        }
+        let opts = Self::package_options();
+        let entry = NewEntry::file("mimetype", &opts);
+        let previous = self
+            .entry_methods
+            .insert("mimetype".to_string(), ZipMethod::Store);
+        let result = self.write_entry(&entry, 0, media_type.as_bytes(), &opts);
+        match previous {
+            Some(prev) => {
+                self.entry_methods.insert("mimetype".to_string(), prev);
+            }
+            None => {
+                self.entry_methods.remove("mimetype");
+            }
+        }
+        result
+    }
+
+    /// Write the EPUB 3 / OCF `mimetype` entry
+    /// (`application/epub+zip`, stored first). See [`Self::add_mimetype`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_mimetype`].
+    pub fn add_epub_mimetype(&mut self) -> Result<(), ArchiveError> {
+        self.add_mimetype(crate::zip::EPUB_MIMETYPE)
+    }
+
+    /// Write the IDML `mimetype` entry
+    /// (`application/vnd.adobe.indesign-idml-package`, stored first).
+    /// See [`Self::add_mimetype`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_mimetype`].
+    pub fn add_idml_mimetype(&mut self) -> Result<(), ArchiveError> {
+        self.add_mimetype(crate::zip::IDML_MIMETYPE)
     }
 
     /// Finish and return the archive bytes.
@@ -175,6 +401,22 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// OCF / IDML require the `mimetype` body to be the exact media-type
+/// bytes: non-empty, visible ASCII, no whitespace or trailing newline.
+fn validate_mimetype_bytes(data: &[u8]) -> Result<(), ArchiveError> {
+    if data.is_empty() {
+        return Err(ArchiveError::InvalidArchive(
+            "package mimetype must not be empty".into(),
+        ));
+    }
+    if data.iter().any(|&b| !(0x21..=0x7E).contains(&b)) {
+        return Err(ArchiveError::InvalidArchive(
+            "package mimetype must be visible ASCII with no whitespace or newline".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl ZipWriter {
     fn write_entry(
         &mut self,
@@ -212,6 +454,14 @@ impl ZipWriter {
         } else {
             entry_method.code()
         };
+        if self.package {
+            self.validate_package_entry(
+                entry,
+                method,
+                is_dir || is_link || is_hardlink,
+                if prepared.is_none() { Some(data) } else { None },
+            )?;
+        }
         let content_crc = if is_dir || is_hardlink {
             0
         } else {
@@ -269,12 +519,16 @@ impl ZipWriter {
         };
         let zip64 = csize >= u32::MAX as u64 || usize_ >= u32::MAX as u64;
 
-        let mtime = if options.mtime == 0 {
-            entry.mtime
+        let (dos_time, dos_date) = if self.package {
+            (PACKAGE_DOS_TIME, PACKAGE_DOS_DATE)
         } else {
-            options.mtime
+            let mtime = if options.mtime == 0 {
+                entry.mtime
+            } else {
+                options.mtime
+            };
+            dos_datetime(mtime)
         };
-        let (dos_time, dos_date) = dos_datetime(mtime);
 
         let local_offset = self.out.len() as u64;
 
@@ -327,7 +581,15 @@ impl ZipWriter {
         let _ = header_pos;
         self.out.extend_from_slice(&payload);
 
-        let external_attrs = if is_dir {
+        let external_attrs = if self.package {
+            if is_dir {
+                UNIX_DIR_MODE | ATTR_DIRECTORY
+            } else if is_link {
+                UNIX_SYMLINK_MODE
+            } else {
+                UNIX_FILE_MODE
+            }
+        } else if is_dir {
             UNIX_DIR_MODE | ATTR_DIRECTORY
         } else if is_link {
             UNIX_SYMLINK_MODE
@@ -542,6 +804,9 @@ impl ArchiveWriter for ZipWriter {
         if self.finished {
             return Ok(());
         }
+        if self.package {
+            self.validate_package()?;
+        }
         let cd_offset = self.out.len() as u64;
         let mut cd_size = 0u64;
         let zip64_needed = cd_offset >= u32::MAX as u64
@@ -627,6 +892,29 @@ impl ArchiveWriter for ZipWriter {
         self.out.extend_from_slice(&eocd);
 
         self.finished = true;
+        Ok(())
+    }
+}
+
+impl ZipWriter {
+    /// Final package-shape check run by [`ArchiveWriter::finish`] in
+    /// package mode: if a `mimetype` entry exists it must be entry 0,
+    /// stored uncompressed and unencrypted.
+    fn validate_package(&self) -> Result<(), ArchiveError> {
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.name == "mimetype" {
+                if index != 0 {
+                    return Err(ArchiveError::InvalidArchive(
+                        "package mimetype must be the first entry".into(),
+                    ));
+                }
+                if entry.method != METHOD_STORE || entry.real_method != METHOD_STORE || entry.aes {
+                    return Err(ArchiveError::InvalidArchive(
+                        "package mimetype must be stored uncompressed and unencrypted".into(),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }

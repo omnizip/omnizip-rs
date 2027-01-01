@@ -69,6 +69,47 @@ let compressed = codec.compress(data, CompressionLevel::new(3))?;
 assert_eq!(codec.decompress(&compressed, data.len() as u32)?, data);
 ```
 
+### ZIP packages: deterministic IDML / EPUB writing and bounded reading
+
+`omnizip::zip::ZipWriter::package()` is a first-class deterministic
+package writer for OCF containers (EPUB 3 / IDML): fixed DOS timestamp
+(1980-01-01 00:00:00) and unix attrs, strict insertion order,
+per-entry compression methods, and the stored-first uncompressed
+`mimetype` rule enforced (no wrapper code needed):
+
+```rust
+use omnizip::archive_core::security::SecurityPolicy;
+use omnizip::zip::{ZipMethod, ZipReader, ZipStreamReader, ZipWriter};
+
+let mut w = ZipWriter::package();
+w.add_epub_mimetype()?; // "mimetype", STORED, first entry
+w.add_package_file("META-INF/container.xml", container_xml)?;
+w.add_package_file("OEBPS/content.opf", content_opf)?;
+w.add_package_file_with_method("OEBPS/cover.png", png, ZipMethod::Store)?;
+let bytes = w.finish_bytes()?; // byte-identical on every build
+
+// Bounded, zip-bomb-safe reading with shared SecurityPolicy limits:
+let policy = SecurityPolicy::default(); // 100k entries, 2 GiB/entry, 4 GiB total, 1000:1 ratio
+let mut r = ZipReader::from_bytes_with_policy(&bytes, &policy)?;
+let mimetype = r.read_entry(0)?;
+let mut s = ZipStreamReader::new_with_policy(std::io::Cursor::new(&bytes), &policy)?;
+let mut first = Vec::new();
+std::io::Read::read_to_end(&mut s.open_entry(0)?, &mut first)?;
+```
+
+`add_idml_mimetype()` writes the IDML media type
+(`application/vnd.adobe.indesign-idml-package`); `add_mimetype()` takes
+any media type. Package mode rejects a `mimetype` that is not first,
+not stored, encrypted, or malformed, and rejects duplicate or unsafe
+names. `ZipReader::from_bytes_with_policy` / `open_with_policy` and
+`ZipStreamReader::new_with_policy` / `open_with_policy` enforce entry
+count, per-entry and total uncompressed size, ratio, duplicate and
+traversal checks at parse and decode time (with per-decoder output
+caps so lying headers cannot allocate past the limit); streaming
+`ZipEntryStream` reads charge chunks to the shared budget. The full
+contract, exact limits, and Arrolio consumption example are in
+[`docs/zip-packages.md`](docs/zip-packages.md).
+
 ### Zstandard seekable, patch-from and `dcz`
 
 - **Seekable format** (`omnizip::zstd::seekable`): `SeekableWriter` /

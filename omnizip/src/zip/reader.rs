@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::archive_core::crc32;
+use crate::archive_core::security::{ExtractionBudget, PathCollisionTracker, SecurityPolicy};
 use crate::archive_core::{ArchiveEntry, ArchiveError, ArchiveReader};
 use crate::codecs::Codec;
 use crate::codecs::StreamingDecoder;
@@ -15,6 +16,11 @@ use crate::zip::{
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+
+/// Maximum size of one central-directory record: 46-byte fixed header +
+/// name + extra + comment (each a `u16` length field), used to reject
+/// implausible directory offsets/sizes before allocating.
+const MAX_CENTRAL_RECORD_SIZE: u64 = 46 + 3 * 65_535;
 
 struct StoredEntry {
     entry: ArchiveEntry,
@@ -32,7 +38,17 @@ struct StoredEntry {
 
 #[allow(clippy::too_many_lines)]
 fn parse_central_directory(cd: &[u8], n_entries: u64) -> Result<Vec<StoredEntry>, ArchiveError> {
-    let mut entries = Vec::with_capacity(n_entries.min(1 << 20) as usize);
+    // Each central record has a 46-byte fixed header, so a count
+    // larger than the directory can hold is malformed (and would
+    // otherwise size the entries Vec from an untrusted header).
+    let max_records = (cd.len() / 46) as u64;
+    if n_entries > max_records {
+        return Err(ArchiveError::InvalidArchive(format!(
+            "central directory claims {n_entries} entries but {max_records} records fit in {} bytes",
+            cd.len()
+        )));
+    }
+    let mut entries = Vec::with_capacity(n_entries as usize);
     let mut pos = 0usize;
     for _ in 0..n_entries {
         let rec = cd.get(pos..pos + 46).ok_or_else(|| {
@@ -222,11 +238,55 @@ fn parse_local_header_fields(
     })
 }
 
+/// Apply the bounded-read policy to a parsed entry list: entry-count
+/// cap, entry-name sanitization (no traversal / absolute paths),
+/// duplicate and case-collision rejection, declared per-entry and total
+/// uncompressed size caps, and the compression-ratio guard. Returns the
+/// cumulative [`ExtractionBudget`] armed with the archive's declared
+/// compressed size so read-time budget checks share one accounting
+/// model with extraction.
+fn validate_entries(
+    entries: &[StoredEntry],
+    policy: &SecurityPolicy,
+) -> Result<ExtractionBudget, ArchiveError> {
+    policy.check_entry_count(entries.len() as u64)?;
+    let mut tracker = PathCollisionTracker::new();
+    let mut total_declared: u64 = 0;
+    let mut total_compressed: u64 = 0;
+    for st in entries {
+        let entry = &st.entry;
+        let safe = policy.sanitize_entry(&entry.name)?;
+        if let Some(path) = safe.as_deref() {
+            tracker.register(policy, path)?;
+        }
+        let declared = entry.size.unwrap_or(0);
+        total_declared = total_declared.saturating_add(declared);
+        total_compressed = total_compressed.saturating_add(st.compressed_size);
+        policy.check_decompression_budget(declared, entry)?;
+    }
+    if let Some(cap) = policy.max_total_size {
+        if total_declared > cap {
+            return Err(ArchiveError::Security(format!(
+                "archive declares {total_declared} uncompressed bytes, over the {cap}-byte total limit"
+            )));
+        }
+    }
+    policy.check_ratio(total_declared, total_compressed)?;
+    let budget = ExtractionBudget::new();
+    budget.set_input_bytes(total_compressed);
+    Ok(budget)
+}
+
 /// Reads a ZIP archive held in memory.
 pub struct ZipReader {
     data: Vec<u8>,
     entries: Vec<StoredEntry>,
     password: Option<String>,
+    /// Bounded-read policy; `None` keeps the permissive legacy behavior
+    /// of `from_bytes` / `open`.
+    policy: Option<SecurityPolicy>,
+    /// Cumulative decompressed-byte accounting for reads under `policy`.
+    budget: ExtractionBudget,
 }
 
 impl ZipReader {
@@ -271,20 +331,87 @@ impl ZipReader {
             }
         }
         let _ = cd_len;
-
+        // Bound the record count before parsing: every record is at
+        // least 46 bytes, and the directory cannot extend past the
+        // archive.
         let cd_start = usize::try_from(cd_start).map_err(|_| {
             ArchiveError::InvalidArchive("central directory offset out of range".into())
         })?;
         let cd = data.get(cd_start..).ok_or_else(|| {
             ArchiveError::InvalidArchive("central directory offset past end of archive".into())
         })?;
+        if n64 > (cd.len() / 46) as u64 {
+            return Err(ArchiveError::InvalidArchive(format!(
+                "central directory claims {n64} entries but only {} records fit in the archive",
+                cd.len() / 46
+            )));
+        }
         let entries = parse_central_directory(cd, n64)?;
 
         Ok(Self {
             data: data.to_vec(),
             entries,
             password: None,
+            policy: None,
+            budget: ExtractionBudget::new(),
         })
+    }
+
+    /// Parse a ZIP from raw bytes and apply a bounded-read
+    /// [`SecurityPolicy`].
+    ///
+    /// This is the bounded-reading entry point for untrusted packages
+    /// (IDML / EPUB / arbitrary ZIP): the policy's entry-count cap,
+    /// name sanitization (traversal / absolute paths), duplicate and
+    /// case-collision rules, and declared per-entry / total size and
+    /// ratio caps are enforced at parse time, and every subsequent
+    /// [`read_entry`](ArchiveReader::read_entry) is capped by the
+    /// policy's remaining budget. Actual decompressed output is bounded
+    /// inside the decoders, so a stream whose header lies about its
+    /// size still cannot allocate past the cap.
+    ///
+    /// The policy defaults (`SecurityPolicy::default()`) are:
+    /// 100,000 entries, 2 GiB per entry, 4 GiB total, 1000:1 ratio with
+    /// a 1 MiB grace floor, and traversal / absolute paths / duplicate
+    /// paths / case collisions rejected.
+    ///
+    /// # Errors
+    ///
+    /// Parse errors, or [`ArchiveError::Security`] when the archive
+    /// violates `policy`.
+    pub fn from_bytes_with_policy(
+        data: &[u8],
+        policy: &SecurityPolicy,
+    ) -> Result<Self, ArchiveError> {
+        let mut reader = Self::from_bytes(data)?;
+        reader.set_policy(policy)?;
+        Ok(reader)
+    }
+
+    /// Apply (or replace) the bounded-read policy on an already parsed
+    /// reader. Re-validates the entry list and resets the cumulative
+    /// read budget.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::Security`] when the parsed entries violate
+    /// `policy`.
+    pub fn set_policy(&mut self, policy: &SecurityPolicy) -> Result<(), ArchiveError> {
+        let budget = validate_entries(&self.entries, policy)?;
+        self.policy = Some(policy.clone());
+        self.budget = budget;
+        Ok(())
+    }
+
+    /// Open a ZIP file from disk and apply a bounded-read policy. See
+    /// [`Self::from_bytes_with_policy`].
+    ///
+    /// # Errors
+    ///
+    /// IO, parse, or [`ArchiveError::Security`] errors.
+    pub fn open_with_policy(path: &Path, policy: &SecurityPolicy) -> Result<Self, ArchiveError> {
+        let data = std::fs::read(path).map_err(|e| ArchiveError::io("read", path, e))?;
+        Self::from_bytes_with_policy(&data, policy)
     }
 
     /// Supply the password for WinZip-AES (method 99) entries.
@@ -363,14 +490,16 @@ impl ZipReader {
 impl ArchiveReader for ZipReader {
     fn entries(&mut self) -> Result<Vec<ArchiveEntry>, ArchiveError> {
         // Symlink targets live in the entry body; resolve them now so
-        // the unified model carries them.
+        // the unified model carries them. Metadata listing must not
+        // consume the read budget, so decode bounded by the per-entry
+        // cap only (never charging the cumulative budget).
         for i in 0..self.entries.len() {
             let needs_target = matches!(
                 &self.entries[i].entry.kind,
                 crate::archive_core::EntryKind::Symlink(t) if t.is_empty()
             );
             if needs_target {
-                if let Ok(body) = self.read_entry(i) {
+                if let Ok(body) = self.read_entry_inner_with(i, false) {
                     if let crate::archive_core::EntryKind::Symlink(ref mut empty) =
                         self.entries[i].entry.kind
                     {
@@ -624,9 +753,33 @@ impl crate::archive_core::ParallelReader for ZipReader {
 }
 
 impl ZipReader {
+    /// The maximum number of bytes a read may produce under the active
+    /// policy (per-entry cap, remaining total budget and ratio
+    /// allowance combined). `None` when no policy is active.
+    fn decode_limit(&self, charge: bool) -> Option<usize> {
+        let policy = self.policy.as_ref()?;
+        let limit = if charge {
+            self.budget.remaining_stream_limit(policy)
+        } else {
+            policy.max_entry_size
+        };
+        Some(limit.map_or(usize::MAX, |l| usize::try_from(l).unwrap_or(usize::MAX)))
+    }
+
+    fn charge_read(&self, name: &str, bytes: u64) -> Result<(), ArchiveError> {
+        if let Some(policy) = &self.policy {
+            self.budget.charge_bytes(policy, name, bytes)?;
+        }
+        Ok(())
+    }
+
     /// The single decode path (SSOT): `ArchiveReader::read_entry`
     /// and `ParallelReader::read_entry_shared` both delegate here.
     fn read_entry_inner(&self, index: usize) -> Result<Vec<u8>, ArchiveError> {
+        self.read_entry_inner_with(index, true)
+    }
+
+    fn read_entry_inner_with(&self, index: usize, charge: bool) -> Result<Vec<u8>, ArchiveError> {
         let (data_start, csize, _method, flags) = self.raw_entry(index)?;
         let end = data_start
             .checked_add(csize)
@@ -636,8 +789,46 @@ impl ZipReader {
             .get(data_start..end)
             .ok_or_else(|| ArchiveError::InvalidArchive("truncated entry data".into()))?;
         let st = &self.entries[index];
-        st.decode_payload(raw, flags, self.password.as_deref())
+        let limit = self.decode_limit(charge);
+        let out = st.decode_payload(raw, flags, self.password.as_deref(), limit)?;
+        if charge {
+            self.charge_read(&st.entry.name, out.len() as u64)?;
+        }
+        Ok(out)
     }
+}
+
+/// Wrap a codec decode error: errors reporting an output-limit breach
+/// under a bounded read become [`ArchiveError::Security`]; ordinary
+/// corruption stays [`ArchiveError::InvalidArchive`] with the historic
+/// message prefix.
+fn codec_decode_error(
+    name: &str,
+    prefix: &str,
+    err: impl std::fmt::Display,
+    limited: bool,
+) -> ArchiveError {
+    let msg = err.to_string();
+    if limited && msg.to_ascii_lowercase().contains("limit") {
+        ArchiveError::Security(format!("entry '{name}': {prefix}: {msg}"))
+    } else {
+        ArchiveError::InvalidArchive(format!("{prefix}: {msg}"))
+    }
+}
+
+fn declared_over_limit_error(name: &str, declared: u64, limit: usize) -> ArchiveError {
+    ArchiveError::Security(format!(
+        "entry '{name}' declares {declared} uncompressed bytes, over the {limit}-byte read limit"
+    ))
+}
+
+/// Largest compressed payload a bounded read will buffer for an entry
+/// whose uncompressed output is capped at `limit`: compression overhead
+/// (stored blocks, frame headers, encryption) is well under 2× plus
+/// 1 MiB, so anything larger cannot legitimately decode under the cap
+/// and is rejected before allocation.
+fn compressed_alloc_cap(limit: usize) -> u64 {
+    (limit as u64).saturating_mul(2).saturating_add(1 << 20)
 }
 
 impl StoredEntry {
@@ -647,10 +838,32 @@ impl StoredEntry {
         raw: &[u8],
         flags: u16,
         password: Option<&str>,
+        max_output: Option<usize>,
     ) -> Result<Vec<u8>, ArchiveError> {
         let method = self.method;
         if method == crate::zip::zee::METHOD_ZEE {
             return Err(self.zee_unsupported_error());
+        }
+        let limited = max_output.is_some();
+        let cap = max_output.unwrap_or(usize::MAX);
+        if let Some(limit) = max_output {
+            let declared = self.entry.size.unwrap_or(0);
+            if declared > limit as u64 {
+                return Err(declared_over_limit_error(&self.entry.name, declared, limit));
+            }
+            // Bound decompressor/decryptor input too: an entry that
+            // claims a small uncompressed size cannot legitimately carry
+            // a compressed payload orders of magnitude larger than its
+            // output (compression overhead is a fraction of a percent),
+            // so reject before any allocation proportional to `raw`.
+            let compressed_cap = compressed_alloc_cap(limit);
+            if raw.len() as u64 > compressed_cap {
+                return Err(ArchiveError::Security(format!(
+                    "entry '{}' compressed data ({} bytes) exceeds the {limit}-byte read limit",
+                    self.entry.name,
+                    raw.len()
+                )));
+            }
         }
         let (method, buffer): (u16, Vec<u8>) = if method == crate::zip::aes::METHOD_AES {
             if let Some(info) = self.aes {
@@ -708,29 +921,49 @@ impl StoredEntry {
             (method, raw.to_vec())
         };
         let raw: &[u8] = &buffer;
+        let name = self.entry.name.as_str();
 
         let out = match method {
-            METHOD_STORE => raw.to_vec(),
+            METHOD_STORE => {
+                if raw.len() > cap {
+                    return Err(ArchiveError::Security(format!(
+                        "entry '{name}' is {0} bytes, over the {cap}-byte read limit",
+                        raw.len()
+                    )));
+                }
+                raw.to_vec()
+            }
             METHOD_DEFLATE => {
                 // The declared size only sizes the first allocation.
                 // inflate detects truncation at the bit level and caps
                 // expansion at 1032× the input (unreachable by valid
                 // streams), so corrupt data fails fast instead of
-                // retrying with ever-larger buffers.
+                // retrying with ever-larger buffers. Under a bounded
+                // read the cap is also passed into inflate so the
+                // decoder stops at the limit.
                 let declared = usize::try_from(self.entry.size.unwrap_or(0)).unwrap_or(0);
                 let hint = if declared > 0 {
                     declared
                 } else {
                     (raw.len() * 6).max(64)
                 };
-                crate::libdeflate::inflate::inflate(raw, hint)
-                    .map_err(|e| ArchiveError::InvalidArchive(format!("inflate: {e}")))?
+                match max_output {
+                    Some(limit) => crate::libdeflate::inflate::inflate_with_limit(raw, hint, limit)
+                        .map_err(|e| codec_decode_error(name, "inflate", e, limited))?,
+                    None => crate::libdeflate::inflate::inflate(raw, hint)
+                        .map_err(|e| codec_decode_error(name, "inflate", e, limited))?,
+                }
             }
             METHOD_DEFLATE64 => {
                 let declared = u32::try_from(self.entry.size.unwrap_or(0)).unwrap_or(u32::MAX);
-                crate::deflate64::Deflate64Codec
-                    .decompress(raw, declared)
-                    .map_err(|e| ArchiveError::InvalidArchive(format!("deflate64: {e}")))?
+                match max_output {
+                    Some(limit) => crate::deflate64::Deflate64Codec
+                        .decompress_with_limit(raw, declared, limit)
+                        .map_err(|e| codec_decode_error(name, "deflate64", e, limited))?,
+                    None => crate::deflate64::Deflate64Codec
+                        .decompress(raw, declared)
+                        .map_err(|e| codec_decode_error(name, "deflate64", e, limited))?,
+                }
             }
             METHOD_LZMA => {
                 if raw.len() < 4 {
@@ -757,20 +990,39 @@ impl StoredEntry {
                 }
                 let dict_size = u32::from_le_bytes([props[1], props[2], props[3], props[4]]);
                 let declared = self.entry.size.unwrap_or(0);
+                if declared > cap as u64 {
+                    return Err(declared_over_limit_error(name, declared, cap));
+                }
                 let mut decoder = crate::lzma::Lzma1Decoder::new(lc, lp, pb, dict_size.max(1));
                 decoder
                     .decode(&raw[body_start..], Some(declared), true)
-                    .map_err(|e| ArchiveError::InvalidArchive(format!("zip lzma: {e}")))?
+                    .map_err(|e| codec_decode_error(name, "zip lzma", e, limited))?
             }
-            METHOD_BZIP2 => crate::bzip2::decompress_framed(raw)
-                .map_err(|e| ArchiveError::InvalidArchive(format!("bzip2: {e}")))?,
-            METHOD_ZSTD | METHOD_ZSTD_LEGACY => crate::zstd::decompress(raw, u32::MAX)
-                .map_err(|e| ArchiveError::InvalidArchive(format!("zstd: {e}")))?,
-            METHOD_XZ => crate::lzma::xz_decompress(raw)
-                .map_err(|e| ArchiveError::InvalidArchive(format!("xz: {e}")))?,
-            METHOD_PPMD => decode_zip_ppmd(raw, self.entry.size.unwrap_or(0))?,
-            crate::zip::METHOD_LZFSE => crate::lzfse::decompress(raw)
-                .map_err(|e| ArchiveError::InvalidArchive(format!("lzfse: {e}")))?,
+            METHOD_BZIP2 => match max_output {
+                Some(limit) => crate::bzip2::decompress_framed_with_limit(raw, limit)
+                    .map_err(|e| codec_decode_error(name, "bzip2", e, limited))?,
+                None => crate::bzip2::decompress_framed(raw)
+                    .map_err(|e| codec_decode_error(name, "bzip2", e, limited))?,
+            },
+            METHOD_ZSTD | METHOD_ZSTD_LEGACY => match max_output {
+                Some(limit) => crate::zstd::decompress_with_limit(raw, limit)
+                    .map_err(|e| codec_decode_error(name, "zstd", e, limited))?,
+                None => crate::zstd::decompress(raw, u32::MAX)
+                    .map_err(|e| codec_decode_error(name, "zstd", e, limited))?,
+            },
+            METHOD_XZ => match max_output {
+                Some(limit) => crate::lzma::xz_decompress_with_limit(raw, limit)
+                    .map_err(|e| codec_decode_error(name, "xz", e, limited))?,
+                None => crate::lzma::xz_decompress(raw)
+                    .map_err(|e| codec_decode_error(name, "xz", e, limited))?,
+            },
+            METHOD_PPMD => decode_zip_ppmd(raw, self.entry.size.unwrap_or(0), max_output)?,
+            crate::zip::METHOD_LZFSE => match max_output {
+                Some(limit) => crate::lzfse::decompress_with_limit(raw, limit)
+                    .map_err(|e| codec_decode_error(name, "lzfse", e, limited))?,
+                None => crate::lzfse::decompress(raw)
+                    .map_err(|e| codec_decode_error(name, "lzfse", e, limited))?,
+            },
             other => {
                 return Err(ArchiveError::UnsupportedFeature {
                     reason: format!("compression method {other} not supported"),
@@ -811,7 +1063,11 @@ impl StoredEntry {
 }
 
 /// Decode a ZIP method 98 payload: 2-byte parameter word + Ppmd8 stream.
-fn decode_zip_ppmd(raw: &[u8], declared_size: u64) -> Result<Vec<u8>, ArchiveError> {
+fn decode_zip_ppmd(
+    raw: &[u8],
+    declared_size: u64,
+    max_output: Option<usize>,
+) -> Result<Vec<u8>, ArchiveError> {
     use crate::ppmd::ppmd8_zip::{decompress, RestoreMethod};
 
     if raw.len() < 2 {
@@ -841,10 +1097,27 @@ fn decode_zip_ppmd(raw: &[u8], declared_size: u64) -> Result<Vec<u8>, ArchiveErr
     let out_len = usize::try_from(declared_size).map_err(|_| {
         ArchiveError::InvalidArchive("zip ppmd: uncompressed size out of range".into())
     })?;
+    let arena = mem_mb << 20;
+    if let Some(limit) = max_output {
+        if declared_size > limit as u64 {
+            return Err(ArchiveError::Security(format!(
+                "zip ppmd: declares {declared_size} uncompressed bytes, over the {limit}-byte read limit"
+            )));
+        }
+        // The 2-byte parameter word can request up to 256 MiB of model
+        // arena from a tiny payload; bounded reads cap that arena so a
+        // malicious header cannot force a large allocation.
+        const MAX_BOUNDED_PPMD_ARENA: u32 = 64 << 20;
+        if arena > MAX_BOUNDED_PPMD_ARENA {
+            return Err(ArchiveError::Security(format!(
+                "zip ppmd: model arena {arena} bytes exceeds the {MAX_BOUNDED_PPMD_ARENA}-byte bounded-read limit"
+            )));
+        }
+    }
     decompress(
         &raw[2..],
         order,
-        mem_mb << 20,
+        arena,
         RestoreMethod::from(restore_bits),
         out_len,
     )
@@ -876,6 +1149,14 @@ pub struct ZipStreamReader<R: Read + Seek> {
     reader: R,
     entries: Vec<StoredEntry>,
     password: Option<String>,
+    /// Total source length, used to reject headers whose sizes run past
+    /// the end of the archive before allocating a read buffer.
+    archive_len: u64,
+    /// Bounded-read policy; `None` keeps the permissive legacy
+    /// behavior of `new` / `open`.
+    policy: Option<SecurityPolicy>,
+    /// Cumulative decompressed-byte accounting under `policy`.
+    budget: ExtractionBudget,
 }
 
 impl<R: Read + Seek> ZipStreamReader<R> {
@@ -885,8 +1166,36 @@ impl<R: Read + Seek> ZipStreamReader<R> {
     ///
     /// [`ArchiveError::InvalidArchive`] on a missing or malformed central
     /// directory, or IO errors from the source.
+    pub fn new(reader: R) -> Result<Self, ArchiveError> {
+        Self::new_with_policy_opt(reader, None)
+    }
+
+    /// Parse the central directory from `reader` and apply a
+    /// bounded-read [`SecurityPolicy`].
+    ///
+    /// The policy is validated before the central directory is read
+    /// (entry-count cap, directory-size plausibility) and against the
+    /// parsed entries (traversal / absolute paths, duplicates and case
+    /// collisions, declared per-entry and total size caps, ratio).
+    /// [`read_entry`](Self::read_entry) and
+    /// [`open_entry`](Self::open_entry) then enforce the remaining
+    /// per-entry / total / ratio allowance on actual decompressed
+    /// output, and never preallocate more than the archive length or
+    /// the bounded compressed-size allowance.
+    ///
+    /// # Errors
+    ///
+    /// Parse / IO errors, or [`ArchiveError::Security`] when the
+    /// archive violates `policy`.
+    pub fn new_with_policy(reader: R, policy: &SecurityPolicy) -> Result<Self, ArchiveError> {
+        Self::new_with_policy_opt(reader, Some(policy))
+    }
+
     #[allow(clippy::too_many_lines)]
-    pub fn new(mut reader: R) -> Result<Self, ArchiveError> {
+    fn new_with_policy_opt(
+        mut reader: R,
+        policy: Option<&SecurityPolicy>,
+    ) -> Result<Self, ArchiveError> {
         let len = reader
             .seek(SeekFrom::End(0))
             .map_err(|e| zip_stream_io("zip seek", e))?;
@@ -936,6 +1245,23 @@ impl<R: Read + Seek> ZipStreamReader<R> {
                 }
             }
         }
+        // Structural bounds checked before allocating the directory
+        // buffer: every record is at least 46 bytes and at most
+        // MAX_CENTRAL_RECORD_SIZE (header + three u16-bounded fields).
+        if n_total > cd_len / 46 {
+            return Err(ArchiveError::InvalidArchive(format!(
+                "central directory claims {n_total} entries but only {} records fit in its {cd_len} bytes",
+                cd_len / 46
+            )));
+        }
+        if cd_len > n_total.saturating_mul(MAX_CENTRAL_RECORD_SIZE) {
+            return Err(ArchiveError::InvalidArchive(format!(
+                "central directory size {cd_len} exceeds the maximum for {n_total} entries"
+            )));
+        }
+        if let Some(policy) = policy {
+            policy.check_entry_count(n_total)?;
+        }
         let cd_end = cd_start.checked_add(cd_len).ok_or_else(|| {
             ArchiveError::InvalidArchive("central directory offset overflow".into())
         })?;
@@ -954,10 +1280,17 @@ impl<R: Read + Seek> ZipStreamReader<R> {
             .read_exact(&mut cd)
             .map_err(|e| zip_stream_io("zip read", e))?;
         let entries = parse_central_directory(&cd, n_total)?;
+        let budget = match policy {
+            Some(policy) => validate_entries(&entries, policy)?,
+            None => ExtractionBudget::new(),
+        };
         Ok(Self {
             reader,
             entries,
             password: None,
+            archive_len: len,
+            policy: policy.cloned(),
+            budget,
         })
     }
 
@@ -971,6 +1304,35 @@ impl<R: Read + Seek> ZipStreamReader<R> {
         ZipStreamReader::<File>::new(file)
     }
 
+    /// Open a ZIP file from disk for streaming reads under a
+    /// bounded-read policy. See [`Self::new_with_policy`].
+    ///
+    /// # Errors
+    ///
+    /// IO, parse, or [`ArchiveError::Security`] errors.
+    pub fn open_with_policy(
+        path: &Path,
+        policy: &SecurityPolicy,
+    ) -> Result<ZipStreamReader<File>, ArchiveError> {
+        let file = File::open(path).map_err(|e| ArchiveError::io("open", path, e))?;
+        ZipStreamReader::<File>::new_with_policy(file, policy)
+    }
+
+    /// Apply (or replace) the bounded-read policy on an already parsed
+    /// streaming reader. Re-validates the entry list and resets the
+    /// cumulative read budget.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::Security`] when the parsed entries violate
+    /// `policy`.
+    pub fn set_policy(&mut self, policy: &SecurityPolicy) -> Result<(), ArchiveError> {
+        let budget = validate_entries(&self.entries, policy)?;
+        self.policy = Some(policy.clone());
+        self.budget = budget;
+        Ok(())
+    }
+
     /// Entry metadata from the central directory.
     #[must_use]
     pub fn entries(&self) -> Vec<ArchiveEntry> {
@@ -981,6 +1343,24 @@ impl<R: Read + Seek> ZipStreamReader<R> {
     /// [`read_entry`](Self::read_entry)).
     pub fn set_password(&mut self, password: &str) {
         self.password = Some(password.to_string());
+    }
+
+    /// Maximum uncompressed output allowed for the next read under the
+    /// active policy (per-entry / remaining total / ratio combined).
+    fn decode_limit(&self) -> Option<usize> {
+        let policy = self.policy.as_ref()?;
+        Some(
+            self.budget
+                .remaining_stream_limit(policy)
+                .map_or(usize::MAX, |l| usize::try_from(l).unwrap_or(usize::MAX)),
+        )
+    }
+
+    fn charge_read(&self, name: &str, bytes: u64) -> Result<(), ArchiveError> {
+        if let Some(policy) = &self.policy {
+            self.budget.charge_bytes(policy, name, bytes)?;
+        }
+        Ok(())
     }
 
     fn read_local_info(&mut self, index: usize) -> Result<LocalEntryInfo, ArchiveError> {
@@ -997,6 +1377,19 @@ impl<R: Read + Seek> ZipStreamReader<R> {
             .read_exact(&mut header)
             .map_err(|e| zip_entry_read_error(e, "zip entry read"))?;
         let info = parse_local_header_fields(local_offset, &header, st)?;
+        // Reject a header whose payload extends past the source: this
+        // bounds the buffer `read_entry` allocates to the real archive
+        // size instead of an attacker-claimed 32/64-bit size.
+        let data_end = info
+            .data_start
+            .checked_add(info.compressed_size)
+            .ok_or_else(|| ArchiveError::InvalidArchive("entry data offset overflow".into()))?;
+        if data_end > self.archive_len {
+            return Err(ArchiveError::InvalidArchive(format!(
+                "entry '{}' data runs past end of archive ({data_end} > {})",
+                st.entry.name, self.archive_len
+            )));
+        }
         self.reader
             .seek(SeekFrom::Start(info.data_start))
             .map_err(|e| zip_stream_io("zip seek", e))?;
@@ -1006,11 +1399,26 @@ impl<R: Read + Seek> ZipStreamReader<R> {
     /// Read one whole entry into memory (all supported methods and
     /// encryption).
     ///
+    /// Under a bounded-read policy the declared size and the compressed
+    /// allocation are checked before reading, and decompression is
+    /// capped by the policy's remaining budget.
+    ///
     /// # Errors
     ///
-    /// Archive structure, IO, decryption, or checksum errors.
+    /// Archive structure, IO, decryption, checksum, or
+    /// [`ArchiveError::Security`] errors.
     pub fn read_entry(&mut self, index: usize) -> Result<Vec<u8>, ArchiveError> {
         let info = self.read_local_info(index)?;
+        let limit = self.decode_limit();
+        let name = self.entries[index].entry.name.clone();
+        if let Some(cap) = limit {
+            if info.compressed_size > compressed_alloc_cap(cap) {
+                return Err(ArchiveError::Security(format!(
+                    "entry '{name}' compressed data ({} bytes) exceeds the {cap}-byte read limit",
+                    info.compressed_size
+                )));
+            }
+        }
         let len = usize::try_from(info.compressed_size)
             .map_err(|_| ArchiveError::InvalidArchive("entry size out of range".into()))?;
         let mut raw = vec![0u8; len];
@@ -1018,7 +1426,9 @@ impl<R: Read + Seek> ZipStreamReader<R> {
             .read_exact(&mut raw)
             .map_err(|e| zip_entry_read_error(e, "zip entry read"))?;
         let st = &self.entries[index];
-        st.decode_payload(&raw, info.flags, self.password.as_deref())
+        let out = st.decode_payload(&raw, info.flags, self.password.as_deref(), limit)?;
+        self.charge_read(&name, out.len() as u64)?;
+        Ok(out)
     }
 
     /// Open entry `index` as an incremental [`Read`] stream. STORE and
@@ -1027,9 +1437,16 @@ impl<R: Read + Seek> ZipStreamReader<R> {
     /// [`read_entry`](Self::read_entry) and served from memory. CRC-32 is
     /// verified when the stream reaches its end.
     ///
+    /// Under a bounded-read policy the declared size is checked up
+    /// front and the stream refuses to yield more than the policy's
+    /// remaining per-entry / total / ratio allowance, charging each
+    /// chunk to the shared budget as it is produced.
+    ///
     /// # Errors
     ///
-    /// Archive structure or IO errors positioning the source.
+    /// Archive structure, IO, or [`ArchiveError::Security`] errors
+    /// positioning the source or validating the entry against the
+    /// policy.
     pub fn open_entry(&mut self, index: usize) -> Result<ZipEntryStream<'_, R>, ArchiveError> {
         let entry = self
             .entries
@@ -1046,6 +1463,27 @@ impl<R: Read + Seek> ZipStreamReader<R> {
             let data = self.read_entry(index)?;
             return Ok(ZipEntryStream::buffered(entry, data));
         }
+        let limit = self.decode_limit();
+        if let Some(cap) = limit {
+            let declared = entry.size.unwrap_or(0);
+            if declared > cap as u64 {
+                return Err(declared_over_limit_error(&entry.name, declared, cap));
+            }
+            if info.compressed_size > compressed_alloc_cap(cap) {
+                return Err(ArchiveError::Security(format!(
+                    "entry '{}' compressed data ({} bytes) exceeds the {cap}-byte read limit",
+                    entry.name, info.compressed_size
+                )));
+            }
+            if method == METHOD_STORE && info.compressed_size > cap as u64 {
+                return Err(ArchiveError::Security(format!(
+                    "entry '{}' is {} bytes, over the {cap}-byte read limit",
+                    entry.name, info.compressed_size
+                )));
+            }
+        }
+        let policy_ref = self.policy.as_ref();
+        let budget_ref = &self.budget;
         let inner = if method == METHOD_STORE {
             ZipEntryStreamInner::Store {
                 source: &mut self.reader,
@@ -1066,6 +1504,10 @@ impl<R: Read + Seek> ZipStreamReader<R> {
             crc_expected,
             crc_raw: 0xFFFF_FFFF,
             done: false,
+            limit: limit.map(|l| l as u64),
+            produced: 0,
+            budget: policy_ref.map(|_| budget_ref),
+            policy: policy_ref,
             inner,
         })
     }
@@ -1078,6 +1520,16 @@ pub struct ZipEntryStream<'a, R: Read> {
     crc_expected: u32,
     crc_raw: u32,
     done: bool,
+    /// Remaining uncompressed-output allowance for this entry under the
+    /// reader's bounded-read policy (`None` = unlimited, or a buffered
+    /// entry already decoded and charged via `read_entry`).
+    limit: Option<u64>,
+    /// Uncompressed bytes produced by this stream so far.
+    produced: u64,
+    /// Shared cumulative budget (when a policy is active) and the
+    /// policy used to charge chunks.
+    budget: Option<&'a ExtractionBudget>,
+    policy: Option<&'a SecurityPolicy>,
     inner: ZipEntryStreamInner<'a, R>,
 }
 
@@ -1108,6 +1560,10 @@ impl<R: Read> ZipEntryStream<'_, R> {
             crc_expected: 0,
             crc_raw: 0xFFFF_FFFF,
             done: false,
+            limit: None,
+            produced: 0,
+            budget: None,
+            policy: None,
             inner: ZipEntryStreamInner::Buffered { data, pos: 0 },
         }
     }
@@ -1117,6 +1573,36 @@ impl<R: Read> ZipEntryStream<'_, R> {
     pub fn entry(&self) -> &ArchiveEntry {
         &self.entry
     }
+}
+
+/// Account `bytes` of uncompressed output produced by a streaming read:
+/// enforce the per-entry / remaining-budget limit and charge the shared
+/// cumulative budget. Errors surface as `io::ErrorKind::InvalidData`
+/// with the policy message so `Read` callers see a clear limit error.
+fn account_stream_output(
+    limit: Option<u64>,
+    produced: &mut u64,
+    budget: Option<&ExtractionBudget>,
+    policy: Option<&SecurityPolicy>,
+    name: &str,
+    bytes: usize,
+) -> io::Result<()> {
+    let next = produced.saturating_add(bytes as u64);
+    if let Some(cap) = limit {
+        if next > cap {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("entry '{name}' decompresses past the {cap}-byte read limit"),
+            ));
+        }
+    }
+    *produced = next;
+    if let (Some(budget), Some(policy)) = (budget, policy) {
+        budget
+            .charge_bytes(policy, name, bytes as u64)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn verify_entry_crc(expected: u32, raw: u32, name: &str) -> io::Result<()> {
@@ -1170,6 +1656,14 @@ impl<R: Read> Read for ZipEntryStream<'_, R> {
                         ));
                     }
                     *remaining -= n as u64;
+                    account_stream_output(
+                        self.limit,
+                        &mut self.produced,
+                        self.budget,
+                        self.policy,
+                        &self.entry.name,
+                        n,
+                    )?;
                     self.crc_raw = crate::checksum::crc32_update_raw(self.crc_raw, &buf[..n]);
                     return Ok(n);
                 }
@@ -1223,6 +1717,14 @@ impl<R: Read> Read for ZipEntryStream<'_, R> {
                         .write(&in_buf[..n])
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                     if !plain.is_empty() {
+                        account_stream_output(
+                            self.limit,
+                            &mut self.produced,
+                            self.budget,
+                            self.policy,
+                            &self.entry.name,
+                            plain.len(),
+                        )?;
                         self.crc_raw = crate::checksum::crc32_update_raw(self.crc_raw, &plain);
                     }
                     *out = plain;

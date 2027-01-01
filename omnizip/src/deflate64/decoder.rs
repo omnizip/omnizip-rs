@@ -37,8 +37,26 @@ impl Decoder {
         bitstream: &[u8],
         expected_len: usize,
     ) -> Result<Vec<u8>, DecodeError> {
+        Self::decode_with_limit(lit_table, dist_table, bitstream, expected_len, usize::MAX)
+    }
+
+    /// Like [`Decoder::decode`], but refuses to reconstruct more than
+    /// `max_output` bytes (the legacy container path bounded for
+    /// archive readers).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Decoder::decode`], plus [`DecodeError::Corrupt`] when
+    /// the reconstructed output would exceed `max_output`.
+    pub fn decode_with_limit(
+        lit_table: &HuffTable,
+        dist_table: &HuffTable,
+        bitstream: &[u8],
+        expected_len: usize,
+        max_output: usize,
+    ) -> Result<Vec<u8>, DecodeError> {
         let tokens = decode_tokens(lit_table, dist_table, bitstream)?;
-        let out = reconstruct_from_tokens(&tokens);
+        let out = reconstruct_from_tokens(&tokens, max_output)?;
         if out.len() != expected_len {
             return Err(DecodeError::LengthMismatch {
                 expected: expected_len,
@@ -151,23 +169,32 @@ fn read_extra(bits: &[u8], pos: &mut usize, count: u8) -> Result<u32, DecodeErro
 /// Port of `Decoder#reconstruct_from_tokens` + `#copy_from_window`. The
 /// window is bounded to the Deflate64 dictionary size; entries beyond it
 /// are dropped from the front.
-fn reconstruct_from_tokens(tokens: &[Token]) -> Vec<u8> {
+fn reconstruct_from_tokens(tokens: &[Token], max_output: usize) -> Result<Vec<u8>, DecodeError> {
     let window_size = crate::deflate64::constants::DICTIONARY_SIZE;
     let mut out: Vec<u8> = Vec::new();
     let mut window: Vec<u8> = Vec::with_capacity(window_size);
+    let limit_err = || DecodeError::Corrupt {
+        reason: format!("Deflate64: output exceeds the {max_output}-byte limit"),
+    };
 
     for token in tokens {
         match *token {
             Token::Literal { value } => {
+                if out.len() >= max_output {
+                    return Err(limit_err());
+                }
                 out.push(value);
                 push_window(&mut window, value, window_size);
             }
             Token::Match { distance, length } => {
+                if out.len().saturating_add(length) > max_output {
+                    return Err(limit_err());
+                }
                 copy_from_window(&mut out, &mut window, distance, length, window_size);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Push a byte onto the window, evicting the oldest if over capacity.

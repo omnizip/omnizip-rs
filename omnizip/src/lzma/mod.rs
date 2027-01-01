@@ -84,7 +84,7 @@ pub use r#match::Match;
 pub use range_coder::{RangeDecoder, RangeEncoder};
 pub use state::{LzmaState, LIT_STATES, MATCH_STATES, NUM_STATES, REP_STATES, SHORT_REP_STATES};
 pub use streaming::{LzmaStreamingDecoder, LzmaStreamingEncoder};
-pub use xz_container::{xz_decompress, xz_decompress_with_prefix};
+pub use xz_container::{xz_decompress, xz_decompress_with_limit, xz_decompress_with_prefix};
 
 /// LZMA compression level 0–9, matching `xz` presets.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]

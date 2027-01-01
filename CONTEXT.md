@@ -121,6 +121,33 @@ pins codec output hashes; drift fails CI. Determinism is a hard
 requirement because LimniFS's `DropId = BLAKE3(plaintext)` breaks
 dedup otherwise (ADR-0004).
 
+**Deterministic package writer** — `zip::ZipWriter::package()`, the
+OCF package mode for IDML / EPUB: fixed DOS timestamp 1980-01-01
+00:00:00 (`dos_time = 0`, `dos_date = 0x21`) and fixed unix attrs
+(`0644` files, `0755` dirs) regardless of caller metadata, strict
+insertion order, per-entry compression methods, and an enforced
+stored-first uncompressed unencrypted `mimetype` entry
+(`add_mimetype` / `add_epub_mimetype` / `add_idml_mimetype`,
+`add_package_file` / `add_package_file_with_method`). Same calls →
+byte-identical bytes; independent of `SOURCE_DATE_EPOCH`, clock and
+locale. See [`docs/zip-packages.md`](docs/zip-packages.md).
+
+**Bounded package read** — the ZIP reader contract with a
+`SecurityPolicy` (`ZipReader::from_bytes_with_policy`,
+`ZipStreamReader::new_with_policy`, `set_policy`): parse-time entry
+count / name / duplicate / declared-size / ratio checks, read-time
+remaining-budget caps charged through `ExtractionBudget`, compressed
+allocation caps, bounded decoders (output capped inside every codec),
+and bounded-memory streaming `ZipEntryStream`. Breaches are
+`ArchiveError::Security` naming the limit. Legacy `from_bytes` / `new`
+stay permissive. See [`docs/zip-packages.md`](docs/zip-packages.md).
+
+**Arrolio** — downstream consumer migrating ZIP I/O to
+`omnizip::zip::{ZipReader, ZipWriter, ZipStreamReader}` for IDML/EPUB
+packages (stored-first `mimetype`, ordered entries, per-entry methods,
+deterministic bytes, bounded reads). Uses the deterministic package
+writer and bounded-read policy directly, with no wrapper layer.
+
 **Differential harness** — the cross-language gate decoding Ruby +
 Rust on the same fixtures and asserting byte-identical output
 (ADR-0005; `tests/differential/`, Ruby ref pinned in

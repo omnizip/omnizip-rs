@@ -133,9 +133,23 @@ impl<'a> BitReader<'a> {
 ///
 /// Returns a descriptive string on any structural violation.
 pub fn inflate64(input: &[u8]) -> Result<Vec<u8>, String> {
+    inflate64_with_limit(input, usize::MAX)
+}
+
+/// Like [`inflate64`] but refuses to produce more than `max_output`
+/// bytes: stored blocks, literals and matches are checked before they
+/// grow the output, so a decompression bomb fails before allocating
+/// past the limit.
+///
+/// # Errors
+///
+/// Returns a descriptive string on any structural violation or when
+/// the output would exceed `max_output`.
+pub fn inflate64_with_limit(input: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
     if input.is_empty() {
         return Ok(Vec::new());
     }
+    let limit_err = || format!("Deflate64: output exceeds the {max_output}-byte limit");
     let mut br = BitReader {
         data: input,
         pos: 0,
@@ -163,6 +177,9 @@ pub fn inflate64(input: &[u8]) -> Result<Vec<u8>, String> {
                 if body + len > input.len() {
                     return Err("truncated Deflate64 stored block".into());
                 }
+                if out.len().saturating_add(len) > max_output {
+                    return Err(limit_err());
+                }
                 out.extend_from_slice(&input[body..body + len]);
                 br.pos = (body + len) * 8;
             }
@@ -189,7 +206,12 @@ pub fn inflate64(input: &[u8]) -> Result<Vec<u8>, String> {
                     }
                     let sym = lit_h.decode(&mut br)?;
                     match sym {
-                        0..=255 => out.push(sym as u8),
+                        0..=255 => {
+                            if out.len() >= max_output {
+                                return Err(limit_err());
+                            }
+                            out.push(sym as u8);
+                        }
                         256 => break,
                         257..=285 => {
                             let i = (sym - 257) as usize;
@@ -204,6 +226,9 @@ pub fn inflate64(input: &[u8]) -> Result<Vec<u8>, String> {
                                     "Deflate64 distance {dist} exceeds output so far ({} bytes)",
                                     out.len()
                                 ));
+                            }
+                            if out.len().saturating_add(length as usize) > max_output {
+                                return Err(limit_err());
                             }
                             copy_overlap(&mut out, dist as usize, length as usize);
                         }

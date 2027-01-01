@@ -75,37 +75,62 @@ impl Codec for Deflate64Codec {
         Ok(wire::deflate64_compress(plaintext, &tokens, &block_ends))
     }
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
-        let expected_us = usize::try_from(expected_len).map_err(|_| OmnizipError::Corrupt {
-            codec: CodecId::DEFLATE64,
-            reason: format!("expected_len {expected_len} exceeds usize"),
-        })?;
-        // Wire-first for foreign Deflate64 streams (ZIP method 9);
-        // the legacy Ruby-invented container parse is kept as a
-        // fallback for streams this codec itself produced before the
-        // wire layer existed. A real wire stream cannot parse as the
-        // container (its BE32 length fields never match), and a
-        // legacy stream fails wire decoding structurally.
-        // Wire-first: a real Deflate64 stream parses structurally,
-        // and the legacy container's BE32 length prefix fails wire
-        // decoding fast (stored-block LEN/NLEN mismatch). Legacy-first
-        // routing proved UNSAFE: a wire stream's leading bytes can
-        // satisfy the container's weak length checks and decode to
-        // plausible-length garbage.
-        match wire::inflate64(compressed) {
+        self.decompress_with_limit(compressed, expected_len, usize::MAX)
+    }
+}
+
+impl Deflate64Codec {
+    /// Decode a Deflate64 stream, refusing to produce more than
+    /// `max_output` bytes. The wire-format path checks the cap on
+    /// every stored block, literal and match; the legacy container
+    /// fallback bounds reconstruction to the same cap.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Codec::decompress`], plus an error naming the
+    /// `max_output` limit when the stream would exceed it.
+    pub fn decompress_with_limit(
+        &self,
+        compressed: &[u8],
+        expected_len: u32,
+        max_output: usize,
+    ) -> Result<Vec<u8>, OmnizipError> {
+        match wire::inflate64_with_limit(compressed, max_output) {
             Ok(out) => Ok(out),
             Err(reason) => {
-                let _ = &reason;
+                if reason.contains("output exceeds the") {
+                    return Err(OmnizipError::corrupt(CodecId::DEFLATE64, reason));
+                }
+                let expected_us = usize::try_from(expected_len).map_err(|_| {
+                    OmnizipError::corrupt(
+                        CodecId::DEFLATE64,
+                        format!("expected_len {expected_len} exceeds usize"),
+                    )
+                })?;
+                if expected_us > max_output {
+                    return Err(OmnizipError::corrupt(
+                        CodecId::DEFLATE64,
+                        format!("output exceeds the {max_output}-byte limit"),
+                    ));
+                }
+                // Legacy container fallback for streams produced before
+                // the wire layer existed.
                 let (lit_table, dist_table, bitstream) =
                     container::unpack(compressed).map_err(|_| OmnizipError::Corrupt {
                         codec: CodecId::DEFLATE64,
                         reason,
                     })?;
-                decoder::Decoder::decode(&lit_table, &dist_table, bitstream, expected_us).map_err(
-                    |e| OmnizipError::DecodeFailed {
-                        codec: CodecId::DEFLATE64,
-                        reason: format!("{e:?}"),
-                    },
+                decoder::Decoder::decode_with_limit(
+                    &lit_table,
+                    &dist_table,
+                    bitstream,
+                    expected_us,
+                    max_output,
                 )
+                .map_err(|e| OmnizipError::DecodeFailed {
+                    codec: CodecId::DEFLATE64,
+                    reason: format!("{e:?}"),
+                })
             }
         }
     }

@@ -82,7 +82,26 @@ impl ZstdDecoder {
         // still a supplied dictionary, so the distinction is a flag,
         // not the prefix length).
         self.dict_supplied = false;
-        self.decode_stream_frames(input, &[])
+        self.decode_stream_frames(input, &[], None)
+    }
+
+    /// Decode a complete ZSTD stream, refusing to produce more than
+    /// `max_output` bytes. Frames are checked block by block against
+    /// the remaining allowance, and the initial reserve is clamped to
+    /// it, so a decompression bomb fails without allocating past the
+    /// cap (at most one 128 KiB block of overshoot).
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::decode_stream`], plus [`ZstdError::Corrupt`] when
+    /// the output would exceed `max_output`.
+    pub fn decode_stream_with_limit(
+        &mut self,
+        input: &[u8],
+        max_output: usize,
+    ) -> Result<Vec<u8>, ZstdError> {
+        self.dict_supplied = false;
+        self.decode_stream_frames(input, &[], Some(max_output))
     }
 
     /// Decode a ZSTD stream with a dictionary prefix priming the
@@ -100,10 +119,15 @@ impl ZstdDecoder {
         prefix: &[u8],
     ) -> Result<Vec<u8>, ZstdError> {
         self.dict_supplied = true;
-        self.decode_stream_frames(input, prefix)
+        self.decode_stream_frames(input, prefix, None)
     }
 
-    fn decode_stream_frames(&mut self, input: &[u8], prefix: &[u8]) -> Result<Vec<u8>, ZstdError> {
+    fn decode_stream_frames(
+        &mut self,
+        input: &[u8],
+        prefix: &[u8],
+        max_output: Option<usize>,
+    ) -> Result<Vec<u8>, ZstdError> {
         let mut output = Vec::new();
         let mut remaining = input;
 
@@ -133,9 +157,11 @@ impl ZstdDecoder {
             }
             let after_magic = &remaining[4..];
 
+            let remaining_limit = max_output.map(|max| max.saturating_sub(output.len()));
             // Borrow `self` mutably for the duration of one frame, then
             // release before the next loop iteration rebinds `remaining`.
-            let (frame_output, rest) = self.decode_frame_with_prefix(after_magic, prefix)?;
+            let (frame_output, rest) =
+                self.decode_frame_with_prefix(after_magic, prefix, remaining_limit)?;
             if output.is_empty() {
                 output = frame_output;
             } else {
@@ -200,6 +226,7 @@ impl ZstdDecoder {
         &mut self,
         input: &'a [u8],
         prefix: &[u8],
+        max_output: Option<usize>,
     ) -> Result<(Vec<u8>, &'a [u8]), ZstdError> {
         let (header, after_header) = FrameHeader::parse(input)?;
         self.begin_frame(&header)?;
@@ -210,12 +237,16 @@ impl ZstdDecoder {
         let prefix_len = prefix.len();
         // Reserve the declared size, but never more than the blocks that
         // fit in the input can produce, nor more than MAX_RESERVE: the
-        // header is untrusted.
+        // header is untrusted. Under a read cap, also clamp the reserve
+        // to the cap (plus one block of overshoot) so a lying header
+        // cannot force a huge preallocation.
         let declared = usize::try_from(header.content_size.unwrap_or(0)).unwrap_or(usize::MAX);
         let reachable = (after_header.len() / 4 + 1).saturating_mul(self.block_max_size);
-        let reserve = prefix_len
-            .saturating_add(declared.min(reachable).min(MAX_RESERVE))
-            .saturating_add(COPY_SLACK);
+        let mut hint = declared.min(reachable).min(MAX_RESERVE);
+        if let Some(max) = max_output {
+            hint = hint.min(max.saturating_add(self.block_max_size));
+        }
+        let reserve = prefix_len.saturating_add(hint).saturating_add(COPY_SLACK);
         let mut output: Vec<u8> = Vec::with_capacity(reserve);
         output.extend_from_slice(prefix);
         let mut remaining = after_header;
@@ -229,6 +260,13 @@ impl ZstdDecoder {
             }
 
             let after_block_data = self.decode_block(block, after_block, &mut output)?;
+            if let Some(max) = max_output {
+                if output.len().saturating_sub(prefix_len) > max {
+                    return Err(ZstdError::Corrupt {
+                        reason: format!("zstd: output exceeds the {max}-byte limit"),
+                    });
+                }
+            }
             remaining = after_block_data;
             if block.last_block {
                 break;
