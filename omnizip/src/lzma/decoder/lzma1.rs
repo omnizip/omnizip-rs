@@ -491,22 +491,16 @@ impl Lzma1Decoder {
     }
 
     /// Decode a literal in unmatched mode (direct 8-bit tree walk).
-    /// Inline copy of the algorithm so we don't need a separate
-    /// `LiteralDecoder` indirection — saves a layer of `&mut` borrow
-    /// juggling with the model array.
+    /// Delegates to the range decoder's local-state bit loop so the
+    /// range/code/position values stay in registers for all eight bits.
     fn decode_unmatched_literal(
         &mut self,
         lit_state: u32,
         range_decoder: &mut RangeDecoder<'_>,
     ) -> Result<u8, LzmaError> {
-        let base_offset = 3 * (lit_state << self.lc);
-        let mut symbol = 1u32;
-        while symbol < 0x100 {
-            let idx = (base_offset + symbol) as usize;
-            let bit = range_decoder.decode_bit(&mut self.literal_models[idx])?;
-            symbol = (symbol << 1) | bit;
-        }
-        Ok((symbol - 0x100) as u8)
+        let base_offset = (3 * (lit_state << self.lc)) as usize;
+        range_decoder
+            .decode_unmatched_literal(&mut self.literal_models[base_offset..base_offset + 0x300])
     }
 
     /// Decode a literal in matched mode (uses `match_byte` for context).
@@ -516,42 +510,11 @@ impl Lzma1Decoder {
         match_byte: u8,
         range_decoder: &mut RangeDecoder<'_>,
     ) -> Result<u8, LzmaError> {
-        let base_offset = 3 * (lit_state << self.lc);
-        let mut symbol = 1u32;
-        let mut match_sym = u32::from(match_byte);
-        let mut offset = 0x100u32;
-
-        loop {
-            match_sym <<= 1;
-            let match_bit = match_sym & offset;
-            let model_idx = (base_offset + offset + match_bit + symbol) as usize;
-            let bit = range_decoder.decode_bit(&mut self.literal_models[model_idx])?;
-
-            if bit == 0 {
-                offset &= !match_bit;
-                symbol <<= 1;
-            } else {
-                offset &= match_bit;
-                symbol = (symbol << 1) | 1;
-            }
-
-            let match_bit_flag = u32::from(match_bit > 0);
-            if match_bit_flag != bit {
-                // Switch to unmatched for remaining bits.
-                while symbol < 0x100 {
-                    let idx = (base_offset + symbol) as usize;
-                    let b = range_decoder.decode_bit(&mut self.literal_models[idx])?;
-                    symbol = (symbol << 1) | b;
-                }
-                break;
-            }
-
-            if symbol >= 0x100 {
-                break;
-            }
-        }
-
-        Ok((symbol - 0x100) as u8)
+        let base_offset = (3 * (lit_state << self.lc)) as usize;
+        range_decoder.decode_matched_literal(
+            &mut self.literal_models[base_offset..base_offset + 0x300],
+            match_byte,
+        )
     }
 
     /// Decode a match packet. Returns `Ok(true)` if the EOS marker was
@@ -741,14 +704,30 @@ impl Lzma1Decoder {
 
     /// Copy `length` bytes from `distance+1` back in the output. Handles
     /// overlapping ranges (RLE-style).
+    ///
+    /// Bytes are appended in exponentially growing chunks: the first
+    /// chunk copies at most one period (`distance + 1` bytes) from the
+    /// existing dictionary, after which the already-appended pattern
+    /// itself is a valid source for the next chunk. This reproduces the
+    /// byte-at-a-time push loop exactly while letting
+    /// [`Vec::extend_from_within`] use a bulk copy for each chunk.
     fn copy_match(output: &mut Vec<u8>, distance: usize, length: u32) {
         let len = length as usize;
-        let src_start = output.len() - distance - 1;
-        // Reserve up-front so push doesn't reallocate mid-copy.
+        if len == 0 {
+            return;
+        }
+        let period = distance + 1;
+        let start = output.len() - period;
         output.reserve(len);
-        for i in 0..len {
-            let byte = output[src_start + i];
-            output.push(byte);
+
+        let mut copied = len.min(period);
+        output.extend_from_within(start..start + copied);
+        while copied < len {
+            // All bytes in `start..start + period + copied` form the
+            // repeating pattern, so up to that many can be appended.
+            let chunk = (len - copied).min(period + copied);
+            output.extend_from_within(start..start + chunk);
+            copied += chunk;
         }
     }
 }
@@ -776,5 +755,59 @@ mod tests {
         let mut d = Lzma1Decoder::new(3, 0, 2, 4096);
         let out = d.decode(&[0u8; 5], Some(0), true).expect("decode");
         assert!(out.is_empty());
+    }
+
+    /// Byte-at-a-time reference implementation of `copy_match`,
+    /// preserving the original push-loop semantics.
+    fn copy_match_reference(output: &mut Vec<u8>, distance: usize, length: u32) {
+        let len = length as usize;
+        let src_start = output.len() - distance - 1;
+        for i in 0..len {
+            let byte = output[src_start + i];
+            output.push(byte);
+        }
+    }
+
+    #[test]
+    fn copy_match_matches_reference_for_all_shapes() {
+        let seeds: &[&[u8]] = &[
+            b"a",
+            b"ab",
+            b"abc",
+            b"abcabcabc",
+            b"the quick brown fox jumps over the lazy dog",
+        ];
+        for seed in seeds {
+            for distance in 0..seed.len() {
+                for length in [0u32, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 64, 100, 273] {
+                    let mut expected = seed.to_vec();
+                    let mut actual = seed.to_vec();
+                    copy_match_reference(&mut expected, distance, length);
+                    Lzma1Decoder::copy_match(&mut actual, distance, length);
+                    assert_eq!(
+                        actual, expected,
+                        "seed={seed:?} distance={distance} length={length}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_match_rle_and_long_distance_runs() {
+        // Period 1 (distance 0) and period 2 (distance 1) RLE plus a
+        // distance longer than the match itself.
+        let mut out = vec![b'z'];
+        Lzma1Decoder::copy_match(&mut out, 0, 300);
+        assert_eq!(out.len(), 301);
+        assert!(out.iter().all(|&b| b == b'z'));
+
+        let mut out = b"ab".to_vec();
+        Lzma1Decoder::copy_match(&mut out, 1, 16);
+        assert_eq!(out, b"ababababababababab");
+
+        let mut out = b"0123456789".to_vec();
+        Lzma1Decoder::copy_match(&mut out, 9, 4);
+        assert_eq!(out, b"01234567890123");
     }
 }

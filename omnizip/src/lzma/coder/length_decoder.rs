@@ -110,11 +110,19 @@ impl LengthDecoder {
 
         if range_decoder.decode_bit(&mut self.choice)? == 0 {
             let base = pos_state * low_tree_size;
-            decode_tree(range_decoder, &mut self.low[base..], NUM_LEN_LOW_BITS)
+            decode_tree(
+                range_decoder,
+                &mut self.low[base..base + low_tree_size],
+                NUM_LEN_LOW_BITS,
+            )
         } else if range_decoder.decode_bit(&mut self.choice2)? == 0 {
             let base = pos_state * mid_tree_size;
             Ok(LEN_LOW_SYMBOLS
-                + decode_tree(range_decoder, &mut self.mid[base..], NUM_LEN_MID_BITS)?)
+                + decode_tree(
+                    range_decoder,
+                    &mut self.mid[base..base + mid_tree_size],
+                    NUM_LEN_MID_BITS,
+                )?)
         } else {
             Ok(LEN_LOW_SYMBOLS
                 + LEN_MID_SYMBOLS

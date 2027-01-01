@@ -35,15 +35,7 @@ pub fn decode_tree(
     models: &mut [BitModel],
     num_bits: u32,
 ) -> Result<u32, LzmaError> {
-    let mut node = 1i64;
-    let mut symbol = 0u32;
-    for i in (0..num_bits).rev() {
-        let idx = node as usize;
-        let bit = range_decoder.decode_bit(&mut models[idx])?;
-        node = (node << 1) | i64::from(bit);
-        symbol |= bit << i;
-    }
-    Ok(symbol)
+    range_decoder.decode_tree(models, num_bits)
 }
 
 /// Encode a `num_bits`-wide symbol by walking the bit-tree forwards
@@ -97,17 +89,5 @@ pub fn decode_reverse_tree(
     base_idx: i64,
     num_bits: u32,
 ) -> Result<u32, LzmaError> {
-    let mut node = 1i64;
-    let mut symbol = 0u32;
-    for i in 0..num_bits {
-        let idx = usize::try_from(base_idx + node).map_err(|_| LzmaError::Corrupt {
-            reason: format!(
-                "reverse-tree index {base_idx}+{node} underflows: slot-4 distance with wrong base"
-            ),
-        })?;
-        let bit = range_decoder.decode_bit(&mut models[idx])?;
-        node = (node << 1) | i64::from(bit);
-        symbol |= bit << i;
-    }
-    Ok(symbol)
+    range_decoder.decode_reverse_tree(models, base_idx, num_bits)
 }

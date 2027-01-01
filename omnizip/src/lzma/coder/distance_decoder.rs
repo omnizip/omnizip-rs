@@ -122,7 +122,7 @@ impl DistanceDecoder {
         let base = len_state * slot_tree_size;
         let slot = decode_tree(
             range_decoder,
-            &mut self.slot_encoders[base..],
+            &mut self.slot_encoders[base..base + slot_tree_size],
             NUM_DIST_SLOT_BITS,
         )?;
 
