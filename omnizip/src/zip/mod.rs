@@ -2,12 +2,15 @@
 //! the [`omnizip::archive_core`] traits: local headers, central
 //! directory, EOCD (+ ZIP64), methods store(0) / deflate(8) /
 //! deflate64(9) / bzip2(12) / lzma(14) / zstd(93; legacy method 20 read) /
-//! xz(95), deterministic normalization.
+//! xz(95) / ppmd(98), deterministic normalization. Methods 91 (ZEE) and
+//! 99-without-0x9901 (Apple IPA LZFSE) are detected with explicit
+//! `UnsupportedFeature` boundaries; method 99 with 0x9901 is WinZip AES.
 #![forbid(unsafe_code)]
 
 pub mod aes;
 mod reader;
 mod writer;
+pub mod zee;
 pub mod zipcrypto;
 
 pub use reader::{ZipEntryStream, ZipReader, ZipStreamReader};
@@ -30,6 +33,9 @@ pub(crate) const METHOD_ZSTD: u16 = 93;
 pub(crate) const METHOD_ZSTD_LEGACY: u16 = 20;
 /// XZ compressed data (APPNOTE 6.3.x method 95).
 pub(crate) const METHOD_XZ: u16 = 95;
+/// PPMd version I, rev 1 (APPNOTE 5.10 method 98): a 2-byte parameter
+/// word followed by a Ppmd8 (PPMdI rev. 1) stream.
+pub(crate) const METHOD_PPMD: u16 = 98;
 
 pub(crate) const FLAG_ENCRYPTED: u16 = 0x0001;
 pub(crate) const FLAG_LZMA_EOS: u16 = 0x0002;

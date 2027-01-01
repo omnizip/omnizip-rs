@@ -9,8 +9,8 @@ use crate::archive_core::{ArchiveError, ArchiveWriter, EntryKind, NewEntry, Writ
 use crate::codecs::{Codec, CompressionLevel};
 use crate::zip::{
     ATTR_DIRECTORY, CENTRAL_SIG, EOCD_SIG, FLAG_ENCRYPTED, FLAG_LZMA_EOS, FLAG_UTF8, LOCAL_SIG,
-    METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA, METHOD_STORE, METHOD_XZ,
-    METHOD_ZSTD, UNIX_DIR_MODE, UNIX_EXTRA_FIELD_TAG, UNIX_FILE_MODE, UNIX_SYMLINK_MODE,
+    METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA, METHOD_PPMD, METHOD_STORE,
+    METHOD_XZ, METHOD_ZSTD, UNIX_DIR_MODE, UNIX_EXTRA_FIELD_TAG, UNIX_FILE_MODE, UNIX_SYMLINK_MODE,
     VERSION_BZIP2, VERSION_DEFAULT, VERSION_DEFLATE64, VERSION_LZMA, VERSION_ZIP64, VERSION_ZSTD,
     ZIP64_EOCD_SIG, ZIP64_EXTRA_TAG, ZIP64_LOCATOR_SIG,
 };
@@ -26,6 +26,7 @@ pub enum ZipMethod {
     Lzma,
     Zstd,
     Xz,
+    Ppmd,
 }
 
 impl ZipMethod {
@@ -38,6 +39,7 @@ impl ZipMethod {
             Self::Lzma => METHOD_LZMA,
             Self::Zstd => METHOD_ZSTD,
             Self::Xz => METHOD_XZ,
+            Self::Ppmd => METHOD_PPMD,
         }
     }
 
@@ -46,7 +48,7 @@ impl ZipMethod {
             Self::Store | Self::Deflate => VERSION_DEFAULT,
             Self::Deflate64 => VERSION_DEFLATE64,
             Self::Bzip2 => VERSION_BZIP2,
-            Self::Lzma => VERSION_LZMA,
+            Self::Lzma | Self::Ppmd => VERSION_LZMA,
             Self::Zstd => VERSION_ZSTD,
             Self::Xz => VERSION_LZMA,
         }
@@ -388,7 +390,35 @@ fn compress_with(method: ZipMethod, data: &[u8]) -> Result<Vec<u8>, ArchiveError
             .map_err(|e| ArchiveError::InvalidArchive(format!("zstd: {e}"))),
         ZipMethod::Xz => crate::lzma::xz_compress(data)
             .map_err(|e| ArchiveError::InvalidArchive(format!("xz: {e}"))),
+        ZipMethod::Ppmd => compress_ppmd(data),
     }
+}
+
+/// ZIP method 98 payload: the 2-byte packed parameter word from
+/// APPNOTE 5.10 followed by a Ppmd8 (PPMdI rev. 1) stream.
+///
+/// Parameters mirror 7-Zip's default `-mm=PPMd` normalization: order 8,
+/// RESTART restoration, and an arena of 16 MiB (reduced to the smallest
+/// power-of-two MiB that keeps the 16x ratio for small inputs).
+fn compress_ppmd(data: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    use crate::ppmd::ppmd8_zip::{compress, RestoreMethod};
+
+    const ORDER: u32 = 8;
+    const RESTORE: u8 = 0; // RESTART
+    let mut mem_mb = 16u32;
+    for m in [1u32, 2, 4, 8] {
+        if data.len() as u64 <= (u64::from(m) << 20) / 16 {
+            mem_mb = m;
+            break;
+        }
+    }
+    let props = ((ORDER - 1) as u16) | (((mem_mb - 1) as u16) << 4) | (u16::from(RESTORE) << 12);
+    let stream = compress(data, ORDER, mem_mb << 20, RestoreMethod::from(RESTORE))
+        .map_err(|e| ArchiveError::InvalidArchive(format!("ppmd: {e}")))?;
+    let mut out = Vec::with_capacity(2 + stream.len());
+    out.extend_from_slice(&props.to_le_bytes());
+    out.extend_from_slice(&stream);
+    Ok(out)
 }
 
 /// An entry's compression, computed ahead of time (pure function
@@ -626,6 +656,7 @@ mod tests {
             ZipMethod::Lzma,
             ZipMethod::Zstd,
             ZipMethod::Xz,
+            ZipMethod::Ppmd,
         ] {
             let bytes = demo(m);
             let mut r = ZipReader::from_bytes(&bytes).unwrap();
@@ -658,6 +689,7 @@ mod tests {
             ZipMethod::Lzma,
             ZipMethod::Zstd,
             ZipMethod::Xz,
+            ZipMethod::Ppmd,
         ] {
             let mut w = ZipWriter::new()
                 .with_password("zipx-secret")

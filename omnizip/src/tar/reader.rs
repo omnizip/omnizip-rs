@@ -4,8 +4,10 @@
 
 use crate::archive_core::{ArchiveEntry, ArchiveError, ArchiveReader};
 use crate::tar::header::{padding_len, parse, to_entry};
+use crate::tar::sparse::{self, PaxSparse};
 use crate::tar::{
-    BLOCK_SIZE, HEADER_SIZE, TYPE_GNU_LONGLINK, TYPE_GNU_LONGNAME, TYPE_PAX_EXTENDED,
+    BLOCK_SIZE, HEADER_SIZE, TYPE_GNU_LONGLINK, TYPE_GNU_LONGNAME, TYPE_GNU_SPARSE,
+    TYPE_PAX_EXTENDED,
 };
 use std::io::{self, Read};
 use std::path::Path;
@@ -35,6 +37,7 @@ impl TarReader {
         let mut pending_long_name: Option<String> = None;
         let mut pending_long_link: Option<String> = None;
         let mut pending_pax_path: Option<String> = None;
+        let mut pending_pax_sparse: Option<PaxSparse> = None;
 
         loop {
             let header_data = match data.get(cursor..cursor + HEADER_SIZE) {
@@ -68,15 +71,39 @@ impl TarReader {
                 TYPE_PAX_EXTENDED => {
                     // pax records: "<len> <key>=<value>\n" repeated.
                     let text = String::from_utf8_lossy(&body[..data_len]).into_owned();
+                    let mut pax_sparse = pending_pax_sparse.take().unwrap_or_default();
                     for (key, value) in parse_pax_records(&text) {
+                        pax_sparse.record(&key, &value);
                         match key.as_str() {
                             "path" => pending_pax_path = Some(value),
                             "linkpath" => pending_long_link = Some(value),
                             _ => {}
                         }
                     }
+                    if pax_sparse.is_sparse() {
+                        pending_pax_sparse = Some(pax_sparse);
+                    }
                 }
                 flag => {
+                    if raw.typeflag == TYPE_GNU_SPARSE {
+                        if pending_pax_sparse.is_some() {
+                            return Err(ArchiveError::InvalidArchive(
+                                "GNU sparse: both typeflag 'S' and GNU.sparse pax metadata present"
+                                    .into(),
+                            ));
+                        }
+                        let header: &[u8; HEADER_SIZE] = header_data.try_into().map_err(|_| {
+                            ArchiveError::InvalidArchive("truncated TAR header".into())
+                        })?;
+                        let following = data.get(cursor..).unwrap_or(&[]);
+                        sparse::validate_old_gnu(header, following)?;
+                        return Err(sparse::old_gnu_unsupported(Some(&raw.name)));
+                    }
+                    if let Some(pax_sparse) = pending_pax_sparse.take() {
+                        let body = body.get(..data_len).unwrap_or(body);
+                        let format = pax_sparse.validate(raw.size, Some(body))?;
+                        return Err(sparse::pax_unsupported(&pax_sparse, &format));
+                    }
                     let mut entry = to_entry(&raw);
                     if let Some(name) = pending_long_name.take() {
                         entry.name = name;
@@ -107,6 +134,12 @@ impl TarReader {
             }
 
             cursor += padded;
+        }
+
+        if pending_pax_sparse.is_some() {
+            return Err(ArchiveError::InvalidArchive(
+                "GNU sparse: pax GNU.sparse metadata without a following entry".into(),
+            ));
         }
 
         Ok(Self {
@@ -214,12 +247,23 @@ impl<R: Read> TarStreamReader<R> {
             return Ok(None);
         }
         self.skip_remaining()?;
+        let mut pending_pax_sparse: Option<PaxSparse> = None;
         loop {
             let Some(header_data) = self.read_header_block()? else {
+                if pending_pax_sparse.is_some() {
+                    return Err(ArchiveError::InvalidArchive(
+                        "GNU sparse: pax GNU.sparse metadata without a following entry".into(),
+                    ));
+                }
                 self.ended = true;
                 return Ok(None);
             };
             let Some(raw) = parse(&header_data)? else {
+                if pending_pax_sparse.is_some() {
+                    return Err(ArchiveError::InvalidArchive(
+                        "GNU sparse: pax GNU.sparse metadata without a following entry".into(),
+                    ));
+                }
                 self.ended = true;
                 return Ok(None);
             };
@@ -243,15 +287,60 @@ impl<R: Read> TarStreamReader<R> {
                     let body = self.read_body(data_len)?;
                     self.skip_exact(padding)?;
                     let text = String::from_utf8_lossy(&body).into_owned();
+                    let mut pax_sparse = pending_pax_sparse.take().unwrap_or_default();
                     for (key, value) in parse_pax_records(&text) {
+                        pax_sparse.record(&key, &value);
                         match key.as_str() {
                             "path" => self.pending_pax_path = Some(value),
                             "linkpath" => self.pending_long_link = Some(value),
                             _ => {}
                         }
                     }
+                    if pax_sparse.is_sparse() {
+                        pending_pax_sparse = Some(pax_sparse);
+                    }
                 }
                 _ => {
+                    if raw.typeflag == TYPE_GNU_SPARSE {
+                        if pending_pax_sparse.is_some() {
+                            return Err(ArchiveError::InvalidArchive(
+                                "GNU sparse: both typeflag 'S' and GNU.sparse pax metadata present"
+                                    .into(),
+                            ));
+                        }
+                        let mut isextended = header_data[482];
+                        if isextended > 1 {
+                            return Err(ArchiveError::InvalidArchive(format!(
+                                "GNU sparse: isextended must be 0 or 1, got {isextended}"
+                            )));
+                        }
+                        let mut ext_bytes = Vec::new();
+                        while isextended == 1 {
+                            let Some(block) = self.read_header_block()? else {
+                                return Err(ArchiveError::InvalidArchive(
+                                    "GNU sparse: truncated extension header".into(),
+                                ));
+                            };
+                            ext_bytes.extend_from_slice(&block);
+                            isextended = block[504];
+                            if isextended > 1 {
+                                return Err(ArchiveError::InvalidArchive(format!(
+                                    "GNU sparse: extension isextended must be 0 or 1, got {isextended}"
+                                )));
+                            }
+                        }
+                        sparse::validate_old_gnu(&header_data, &ext_bytes)?;
+                        return Err(sparse::old_gnu_unsupported(Some(&raw.name)));
+                    }
+                    if let Some(pax_sparse) = pending_pax_sparse.take() {
+                        let body = if pax_sparse.map_in_body() && data_len <= 4 * 1024 * 1024 {
+                            Some(self.read_body(data_len)?)
+                        } else {
+                            None
+                        };
+                        let format = pax_sparse.validate(raw.size, body.as_deref())?;
+                        return Err(sparse::pax_unsupported(&pax_sparse, &format));
+                    }
                     let mut entry = to_entry(&raw);
                     if let Some(name) = self.pending_long_name.take() {
                         entry.name = name;

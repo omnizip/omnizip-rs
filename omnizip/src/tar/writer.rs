@@ -7,8 +7,8 @@
 use crate::archive_core::{ArchiveError, ArchiveWriter, EntryKind, NewEntry, WriteOptions};
 use crate::tar::header::{build, padding_len};
 use crate::tar::{
-    BLOCK_SIZE, TYPE_DIRECTORY, TYPE_GNU_LONGNAME, TYPE_HARD_LINK, TYPE_PAX_EXTENDED, TYPE_REGULAR,
-    TYPE_SYMLINK,
+    BLOCK_SIZE, TYPE_DIRECTORY, TYPE_GNU_LONGNAME, TYPE_GNU_SPARSE, TYPE_HARD_LINK,
+    TYPE_PAX_EXTENDED, TYPE_REGULAR, TYPE_SYMLINK,
 };
 
 /// Builds an in-memory TAR.
@@ -119,6 +119,13 @@ impl TarWriter {
         entry: &NewEntry,
         options: &WriteOptions,
     ) -> Result<(), ArchiveError> {
+        // Sparse entries have no writer representation: refuse instead of
+        // silently emitting the condensed body as an ordinary file.
+        if typeflag == TYPE_GNU_SPARSE || matches!(entry.kind, EntryKind::Other(TYPE_GNU_SPARSE)) {
+            return Err(ArchiveError::UnsupportedFeature {
+                reason: "GNU sparse TAR entries cannot be written: sparse reconstruction is not implemented".into(),
+            });
+        }
         let mtime = if options.mtime == 0 {
             entry.mtime
         } else {

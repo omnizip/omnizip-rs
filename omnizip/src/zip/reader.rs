@@ -9,8 +9,8 @@ use crate::codecs::StreamingDecoder;
 use crate::libdeflate::streaming::RawDeflateStreamingDecoder;
 use crate::zip::{
     CENTRAL_SIG, EOCD_SIG, LOCAL_SIG, METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA,
-    METHOD_STORE, METHOD_XZ, METHOD_ZSTD, METHOD_ZSTD_LEGACY, UNIX_EXTRA_FIELD_TAG, ZIP64_EOCD_SIG,
-    ZIP64_EXTRA_TAG, ZIP64_LOCATOR_SIG,
+    METHOD_PPMD, METHOD_STORE, METHOD_XZ, METHOD_ZSTD, METHOD_ZSTD_LEGACY, UNIX_EXTRA_FIELD_TAG,
+    ZIP64_EOCD_SIG, ZIP64_EXTRA_TAG, ZIP64_LOCATOR_SIG,
 };
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -20,6 +20,11 @@ struct StoredEntry {
     entry: ArchiveEntry,
     method: u16,
     aes: Option<crate::zip::aes::AesInfo>,
+    has_aes_extra: bool,
+    aes_error: Option<String>,
+    zee: Option<crate::zip::zee::ZeeInfo>,
+    zee_extra_present: bool,
+    zee_error: Option<String>,
     crc32: u32,
     compressed_size: u64,
     local_offset: u64,
@@ -59,17 +64,39 @@ fn parse_central_directory(cd: &[u8], n_entries: u64) -> Result<Vec<StoredEntry>
 
         // ZIP64 extra field overrides saturated values; the
         // WinZip AES extra carries strength + real method; the
-        // Info-ZIP unix extra carries a link target (including our
+        // ZEE 0x9101 extra identifies method 91 external encryption;
+        // the Info-ZIP unix extra carries a link target (including our
         // hardlink representation).
         let mut aes = None;
+        let mut has_aes_extra = false;
+        let mut aes_error = None;
+        let mut zee = None;
+        let mut zee_extra_present = false;
+        let mut zee_error = None;
         let mut unix_link = None;
         let mut off = name_len;
         while off + 4 <= name_len + extra_len {
             let tag = u16::from_le_bytes([rest[off], rest[off + 1]]);
             let sz = u16::from_le_bytes([rest[off + 2], rest[off + 3]]) as usize;
             if tag == crate::zip::aes::AES_EXTRA_TAG {
+                has_aes_extra = true;
                 if let Some(body) = rest.get(off + 4..off + 4 + sz) {
-                    aes = crate::zip::aes::parse_extra(body).ok();
+                    match crate::zip::aes::parse_extra(body) {
+                        Ok(info) => aes = Some(info),
+                        Err(err) => aes_error = Some(err.to_string()),
+                    }
+                } else {
+                    aes_error = Some("truncated WinZip AES 0x9901 extra field".into());
+                }
+            }
+            if tag == crate::zip::zee::ZEE_EXTRA_TAG {
+                zee_extra_present = true;
+                match rest.get(off + 4..off + 4 + sz) {
+                    Some(body) => match crate::zip::zee::parse_extra(body) {
+                        Ok(info) => zee = Some(info),
+                        Err(err) => zee_error = Some(err.to_string()),
+                    },
+                    None => zee_error = Some("truncated ZEE 0x9101 extra field".into()),
                 }
             }
             if tag == UNIX_EXTRA_FIELD_TAG {
@@ -140,6 +167,11 @@ fn parse_central_directory(cd: &[u8], n_entries: u64) -> Result<Vec<StoredEntry>
             },
             method,
             aes,
+            has_aes_extra,
+            aes_error,
+            zee,
+            zee_extra_present,
+            zee_error,
             crc32: crc,
             compressed_size: csize,
             local_offset: local_off,
@@ -617,10 +649,44 @@ impl StoredEntry {
         password: Option<&str>,
     ) -> Result<Vec<u8>, ArchiveError> {
         let method = self.method;
+        if method == crate::zip::zee::METHOD_ZEE {
+            return Err(self.zee_unsupported_error());
+        }
         let (method, buffer): (u16, Vec<u8>) = if method == crate::zip::aes::METHOD_AES {
-            let info = self.aes.ok_or_else(|| {
-                ArchiveError::InvalidArchive("AES entry missing the 0x9901 extra field".into())
-            })?;
+            let Some(info) = self.aes else {
+                if self.has_aes_extra {
+                    let detail = self
+                        .aes_error
+                        .as_deref()
+                        .map(|e| format!(": {e}"))
+                        .unwrap_or_default();
+                    return Err(ArchiveError::InvalidArchive(format!(
+                        "entry '{}': ZIP method 99 has a malformed WinZip AES 0x9901 extra field{detail}",
+                        self.entry.name
+                    )));
+                }
+                // APPNOTE APPENDIX E.7: Apple IPA packaging files reuse
+                // method 99 for LZFSE without the AES 0x9901 extra field.
+                // Do not attempt AES decryption (or generic "missing
+                // extra") — name the LZFSE codec boundary explicitly.
+                let lzfse_magic = raw.starts_with(b"bvx2")
+                    || raw.starts_with(b"bvx1")
+                    || raw.starts_with(b"bvx-");
+                return Err(ArchiveError::UnsupportedFeature {
+                    reason: format!(
+                        "entry '{}': ZIP method 99 without the WinZip AES 0x9901 extra field{}: \
+                         APPNOTE APPENDIX E.7 notes Apple IPA files use method 99 for LZFSE; \
+                         LZFSE decoding is not available at this boundary (LZFSE codec is tracked \
+                         separately in #1033). WinZip AES method 99 entries with 0x9901 remain supported",
+                        self.entry.name,
+                        if lzfse_magic {
+                            " (LZFSE block magic bvx2/bvx1/bvx- detected)"
+                        } else {
+                            ""
+                        }
+                    ),
+                });
+            };
             let password = password.ok_or_else(|| {
                 ArchiveError::Security(format!(
                     "entry '{}' is WinZip-AES encrypted; supply a password",
@@ -719,6 +785,7 @@ impl StoredEntry {
                 .map_err(|e| ArchiveError::InvalidArchive(format!("zstd: {e}")))?,
             METHOD_XZ => crate::lzma::xz_decompress(raw)
                 .map_err(|e| ArchiveError::InvalidArchive(format!("xz: {e}")))?,
+            METHOD_PPMD => decode_zip_ppmd(raw, self.entry.size.unwrap_or(0))?,
             other => {
                 return Err(ArchiveError::UnsupportedFeature {
                     reason: format!("compression method {other} not supported"),
@@ -737,6 +804,66 @@ impl StoredEntry {
         }
         Ok(out)
     }
+
+    /// The explicit method 91 / 0x9101 ZEE boundary error: malformed
+    /// 0x9101 extras are structural errors, a parsed (or absent) ZEE
+    /// container is an external-encryption unsupported feature.
+    fn zee_unsupported_error(&self) -> ArchiveError {
+        if let Some(err) = &self.zee_error {
+            return ArchiveError::InvalidArchive(format!(
+                "entry '{}': malformed ZEE 0x9101 extra field: {err}",
+                self.entry.name
+            ));
+        }
+        ArchiveError::UnsupportedFeature {
+            reason: format!(
+                "entry '{}': {}",
+                self.entry.name,
+                crate::zip::zee::unsupported_reason(self.zee.as_ref(), self.zee_extra_present)
+            ),
+        }
+    }
+}
+
+/// Decode a ZIP method 98 payload: 2-byte parameter word + Ppmd8 stream.
+fn decode_zip_ppmd(raw: &[u8], declared_size: u64) -> Result<Vec<u8>, ArchiveError> {
+    use crate::ppmd::ppmd8_zip::{decompress, RestoreMethod};
+
+    if raw.len() < 2 {
+        return Err(ArchiveError::InvalidArchive(
+            "zip ppmd: truncated 2-byte parameter word".into(),
+        ));
+    }
+    let params = u16::from_le_bytes([raw[0], raw[1]]);
+    let order = u32::from(params & 0x000F) + 1;
+    let mem_mb = u32::from((params >> 4) & 0x00FF) + 1;
+    let restore_bits = (params >> 12) as u8;
+    if !(2..=16).contains(&order) {
+        return Err(ArchiveError::InvalidArchive(format!(
+            "zip ppmd: invalid model order {order} (expected 2..=16)"
+        )));
+    }
+    if restore_bits > 2 {
+        return Err(ArchiveError::InvalidArchive(format!(
+            "zip ppmd: invalid model restoration method {restore_bits}"
+        )));
+    }
+    if restore_bits == 2 {
+        return Err(ArchiveError::UnsupportedFeature {
+            reason: "ZIP method 98 PPMd model restoration method 2 (freeze context tree) is not supported".into(),
+        });
+    }
+    let out_len = usize::try_from(declared_size).map_err(|_| {
+        ArchiveError::InvalidArchive("zip ppmd: uncompressed size out of range".into())
+    })?;
+    decompress(
+        &raw[2..],
+        order,
+        mem_mb << 20,
+        RestoreMethod::from(restore_bits),
+        out_len,
+    )
+    .map_err(|e| ArchiveError::InvalidArchive(format!("zip ppmd: {e}")))
 }
 
 fn zip_stream_io(context: &'static str, source: io::Error) -> ArchiveError {
