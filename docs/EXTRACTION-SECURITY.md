@@ -51,7 +51,10 @@ decoding them).
 ## Streaming extraction to a directory (`extraction::extract_to_dir`)
 
 `omnizip::extraction` exposes a file-path, bounded-memory streaming
-extractor for TAR, TAR.GZ (`.tgz`), single-file gzip, and ZIP archives:
+extractor for TAR, compressed TAR wrappers (`.tar.gz`/`.tgz`,
+`.tar.bz2`/`.tbz2`/`.tbz`, `.tar.zst`/`.tzst`, `.tar.xz`/`.txz`),
+single-file compressed streams (`.gz`, `.bz2`, `.zst`, `.xz`), and ZIP
+archives:
 
 - `extract_to_dir(archive, output_dir) -> Result<StreamExtractStats>`
 - `extract_to_dir_with_policy(archive, output_dir, &SecurityPolicy)`
@@ -67,8 +70,8 @@ and existing files are overwritten, matching
 
 ### Memory contract
 
-TAR, TAR.GZ and ZIP STORE/DEFLATE entries stream without materializing
-the archive or whole entries:
+TAR, TAR.GZ, TAR.BZ2, TAR.ZST and ZIP entries decoded by an incremental
+codec stream without materializing the archive or whole entries:
 
 - Entry bodies are copied with a single fixed `buffer_size` buffer
   (default 64 KiB) to the destination file.
@@ -77,22 +80,44 @@ the archive or whole entries:
   extension metadata bodies capped at `MAX_TAR_METADATA_BYTES` (1 MiB)
   before they are read. TAR.GZ wraps the file in `gzip_reader`;
   compressed reads are capped at 1 KiB per decoder call so one deflate
-  block's expansion cannot grow without bound.
+  block's expansion cannot grow without bound. TAR.BZ2 wraps the file
+  in `bzip2::Bz2Reader`, a pull-based block decoder (16 KiB input
+  buffer, one 900 KiB bzip2 block, multi-member streams decoded in
+  order). TAR.ZST wraps the file in
+  `zstd::streaming::zstd_reader` (block streaming: 32 KiB input chunk,
+  4 MiB output soft limit, retained back-reference window capped by the
+  frame's declared window and at most 8 MiB by default).
 - ZIP parses the central directory through `ZipStreamReader` (metadata
   in memory, bounded by the archive and `max_entry_count`) and copies
-  each entry through `ZipEntryStream` (fixed 16 KiB deflate input
-  chunk whose worst-case expansion is bounded by DEFLATE's ratio and
-  independent of entry size). STORE and DEFLATE entries stream
-  incrementally.
-- ZIP entries using other methods, or encrypted entries, fall back to
-  `ZipEntryStream`'s buffered decode: bounded by the policy's
-  `max_entry_size` but held wholly in memory. Set `max_entry_size` to
-  your memory budget when those entries are expected.
-- Gzip payloads are treated as TAR when the decompressed prefix carries
-  a TAR signature or the file name ends `.tar.gz`/`.tgz`; otherwise the
-  decoded member is written to a single file named after the archive
-  without its last extension. Extraction is single-level: nested
-  archives stay as leaf files.
+  each entry through `ZipEntryStream`. Incremental decoders cover
+  unencrypted STORE (direct), DEFLATE (fixed 16 KiB input chunk whose
+  worst-case expansion is bounded by DEFLATE's ratio), bzip2 method 12
+  (`Bz2Reader`), Zstandard methods 20/93 (block streaming decoder) and
+  Apple IPA LZFSE method 99 without a WinZip AES extra (block streaming
+  decoder, 256 KiB history window). Each streamed entry's compressed
+  bytes are read through a bounded source limited to the declared
+  compressed size, decoded output is charged chunk by chunk to the
+  policy budget, and CRC-32 plus full compressed-size consumption are
+  verified at end of stream.
+- ZIP entries without an incremental decoder (LZMA method 14, XZ method
+  95, Deflate64 method 9, PPMd method 98, ZEE) and encrypted entries
+  fall back to `ZipEntryStream`'s buffered decode: bounded by the
+  policy's `max_entry_size` but held wholly in memory. Set
+  `max_entry_size` to your memory budget when those entries are
+  expected.
+- TAR.XZ (`.tar.xz`/`.txz`) is a **bounded buffered fallback**: the
+  crate has no incremental XZ decoder, so the wrapper is decompressed
+  with `xz_decompress_with_limit` under the remaining policy budget
+  (min of `max_entry_size`, remaining `max_total_size`, ratio
+  allowance; 2 GiB default) and then streamed through `TarStreamReader`
+  from memory. Expect memory proportional to the decompressed TAR
+  (bounded by the policy cap, not a fixed constant).
+- Compressed payloads are treated as TAR when the decompressed prefix
+  carries a TAR signature or the file name ends `.tar.gz`/`.tgz`,
+  `.tar.bz2`/`.tbz2`/`.tbz`, `.tar.zst`/`.tzst` or `.tar.xz`/`.txz`;
+  otherwise the decoded member is written to a single file named after
+  the archive without its last extension. Extraction is single-level:
+  nested archives stay as leaf files.
 
 ### Enforcement parity with `extract_to`
 
@@ -107,9 +132,9 @@ the archive or whole entries:
   `ExtractionBudget` (remaining per-entry cap, cumulative total, and
   `max_ratio` with its grace floor). A ZIP header that lies about its
   declared size is still stopped by the bounded decoder/output limit.
-  For TAR, TAR.GZ and gzip the ratio denominator is the archive file
-  size on disk; ZIP reuses `ZipStreamReader`'s declared compressed-total
-  accounting.
+  For TAR and every compressed wrapper (gzip, bzip2, zstd, xz) the
+  ratio denominator is the archive file size on disk; ZIP reuses
+  `ZipStreamReader`'s declared compressed-total accounting.
 - Symlinks are validated with `validate_symlink_target`; writes through
   a previously extracted symlink ancestor are rejected
   (`ensure_no_symlink_ancestor`), and symlink creation requires unix.
@@ -130,6 +155,45 @@ errors are mapped back to `ArchiveError::Security` (policy) or
 The dirfd TOCTOU note below applies to the streaming writer as well;
 all lexical, collision, symlink-target/ancestor and budget guards are
 the same safe-Rust boundary.
+
+## Solid 7z / RAR folders (`SecurityPolicy::max_solid_folder_size`)
+
+7z decodes a folder as a unit — every stream in a solid folder is a
+slice of one decoded buffer — and RAR solid streams allocate their
+dictionary window; a hostile header could declare a multi-GiB folder or
+window. `SecurityPolicy::max_solid_folder_size` (default
+`DEFAULT_MAX_SOLID_FOLDER_SIZE` = 512 MiB) caps that in-memory unit:
+
+- **7z** (`SevenZipReader`, `omnizip::sevenzip::reader`): the declared
+  folder size is checked before decoding, the output limit is passed
+  into the coder chain (`decode_folder_with_limit`: LZMA2/BZip2/Deflate
+  stop at the cap; declared coder outputs over the cap are rejected
+  before decoding) and the decoded length is re-checked after each
+  stage. `SevenZipReader::extract_to` decodes one folder at a time in
+  archive order, writes each entry directly from the decoded buffer
+  (CRC verified per entry) and drops the folder before the next —
+  no solid-folder cache and no per-entry copy. Direct `read_entry`
+  calls use the reader-level cap from
+  `SevenZipReader::with_max_solid_folder_size` (same default 512 MiB)
+  and keep the bounded solid cache.
+- **RAR4 / RAR5** (`Rar4Reader`, `Rar5Reader`): the solid dictionary
+  window (`window_size` from the entry header) is checked against the
+  cap before the unpacker allocates it. `extract_to` decodes entries
+  sequentially in archive order through the shared solid state, writes
+  each decoded entry and drops it before the next (no cached-entry
+  clone); stored and directory entries are handled as in `read_entry`.
+  Direct `read_entry` uses the reader-level cap from
+  `with_max_solid_folder_size` (same default).
+- Setting `max_solid_folder_size: None` on the policy (or `None` via
+  the reader builder) disables the cap for that call; extraction uses
+  the policy's cap, direct reads use the reader's cap.
+
+Remaining boundary: neither 7z nor RAR has an incremental solid-stream
+decoder. A 7z solid folder is still decoded whole (bounded by the
+cap), and RAR reads still produce one whole entry `Vec` at a time
+(bounded by the policy's per-entry budget checked at write time).
+Sequential `extract_to` removes the extra folder cache/copies; random
+access to a later solid entry replays the prefix (CPU, not memory).
 
 ## dirfd-relative no-follow writes: accepted-risk decision
 

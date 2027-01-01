@@ -30,6 +30,49 @@ The memory and capability audit is in
 
 ## Decisions and explicit boundaries
 
+### Streaming coverage boundaries (`#1090`)
+
+Implemented:
+
+- ZIP `ZipStreamReader::open_entry` / `ZipEntryStream`: unencrypted
+  STORE (0), DEFLATE (8), bzip2 (12), Zstandard (93 and legacy 20) and
+  Apple IPA LZFSE (99, no WinZip AES extra) stream through bounded
+  incremental decoders with the existing policy / budget / CRC /
+  consumed-size accounting. bzip2 uses a new pull-based block reader
+  (`bzip2::Bz2Reader`, 16 KiB input buffer, one block at a time);
+  Zstandard uses the block-streaming decoder; LZFSE uses its block
+  streaming decoder.
+- Compressed TAR wrappers in `extraction::extract_to_dir*`: `.tar.gz`/
+  `.tgz`, `.tar.zst`/`.tzst` and `.tar.bz2`/`.tbz2`/`.tbz` stream
+  through the matching streaming decoder + `TarStreamReader`; single
+  file `.gz`/`.zst`/`.bz2`/`.xz` extract to one output file.
+- Solid 7z/RAR: `SecurityPolicy::max_solid_folder_size` (default
+  512 MiB; per-reader builder `with_max_solid_folder_size`) caps 7z
+  solid folder decode size and the RAR solid dictionary window, checked
+  before decoding. `SevenZipReader`, `Rar4Reader` and `Rar5Reader`
+  `extract_to` decode solid folders/streams sequentially in archive
+  order and write each entry without cache clones.
+
+Explicit boundaries (not claimed as streaming):
+
+- **TAR.XZ / `.txz` and ZIP method 95 (XZ)**: the crate has no
+  incremental XZ decoder. TAR.XZ is a bounded buffered fallback:
+  `xz_decompress_with_limit` under the remaining policy budget
+  (`max_entry_size` / remaining `max_total_size` / ratio allowance)
+  then `TarStreamReader` from memory. ZIP method 95, LZMA (14),
+  Deflate64 (9), PPMd (98), ZEE and encrypted entries stay on
+  `ZipEntryStream`'s bounded buffered fallback (`read_entry` under the
+  same policy caps). Memory is proportional to the decoded object but
+  capped by the policy (2 GiB default per entry), not a fixed constant.
+- **Brotli streaming**: no incremental Brotli encoder or decoder is
+  added; Brotli remains one-shot (`brotli::compress`/`decompress`).
+- **Zstd seekable `Read + Seek` adapter**: not added; the seekable
+  reader remains slice-based (`SeekableReader<'_>` over `&[u8]`).
+- **Solid 7z/RAR streaming decoder**: solid folders/streams are decoded
+  as units (bounded by `max_solid_folder_size`); RAR random access to a
+  later solid entry replays the prefix (CPU, not memory). 7z solid
+  random access keeps the bounded folder cache.
+
 ### Unsafe-free core vs SIMD speed ceiling (`#996`)
 
 Decision: keep `#![forbid(unsafe_code)]` workspace-wide. Architecture-specific

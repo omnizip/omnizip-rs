@@ -196,14 +196,27 @@ stay permissive. See [`docs/zip-packages.md`](docs/zip-packages.md).
 
 **Streaming extraction** — `omnizip::extraction::extract_to_dir` /
 `extract_to_dir_with_policy` / `extract_to_dir_with_options`: file-path
-extraction of TAR, TAR.GZ (`.tgz`), single-file gzip and ZIP archives
-straight to an output directory through fixed working buffers (no whole
-archive or whole-entry materialization for TAR/TAR.GZ and ZIP
-STORE/DEFLATE). Reuses `TarStreamReader`, `gzip_reader`,
-`ZipStreamReader` / `ZipEntryStream`, and the shared `SecurityPolicy` /
-`ExtractionBudget` / `PathCollisionTracker` boundary; returns
-`StreamExtractStats` and supports cooperative cancellation via
-`StreamExtractOptions`. See `docs/EXTRACTION-SECURITY.md`.
+extraction of TAR, compressed TAR wrappers (`.tar.gz`/`.tgz`,
+`.tar.bz2`/`.tbz2`/`.tbz`, `.tar.zst`/`.tzst`, `.tar.xz`/`.txz`),
+single-file compressed streams, and ZIP archives straight to an output
+directory through fixed working buffers (no whole archive or
+whole-entry materialization for TAR/TAR.GZ/TAR.BZ2/TAR.ZST and ZIP
+STORE/DEFLATE/bzip2/Zstd/IPA-LZFSE entries; TAR.XZ is a policy-bounded
+buffered fallback). Reuses `TarStreamReader`, `gzip_reader`,
+`bzip2::Bz2Reader`, `zstd::streaming::zstd_reader`, `ZipStreamReader` /
+`ZipEntryStream`, and the shared `SecurityPolicy` / `ExtractionBudget` /
+`PathCollisionTracker` boundary; returns `StreamExtractStats` and
+supports cooperative cancellation via `StreamExtractOptions`. See
+`docs/EXTRACTION-SECURITY.md`.
+
+**Solid-folder cap** — `SecurityPolicy::max_solid_folder_size`
+(default 512 MiB): caps the in-memory size of one solid folder / solid
+stream block — a 7z solid folder's decoded bytes, or a RAR solid
+stream's dictionary window. Enforced before decoding in 7z
+(`SevenZipReader`) and RAR4/RAR5 readers; `extract_to` on those readers
+decodes solid folders/streams sequentially in archive order (one folder
+or entry at a time, no cache clone). Caps can also be set per reader
+with `with_max_solid_folder_size`. See `docs/EXTRACTION-SECURITY.md`.
 
 **Arrolio** — downstream consumer migrating ZIP I/O to
 `omnizip::zip::{ZipReader, ZipWriter, ZipStreamReader}` for IDML/EPUB

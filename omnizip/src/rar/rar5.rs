@@ -6,9 +6,13 @@
 //! verification. The writer emits deterministic STORE archives.
 #![forbid(unsafe_code)]
 
+use crate::archive_core::security::{
+    enforce_solid_folder_size, SecurityPolicy, DEFAULT_MAX_SOLID_FOLDER_SIZE,
+};
 use crate::archive_core::write_options::WriteOptions;
 use crate::archive_core::{
-    ArchiveEntry, ArchiveError, ArchiveReader, ArchiveWriter, EntryKind, NewEntry,
+    prepare_extraction, write_entry_secured, ArchiveEntry, ArchiveError, ArchiveReader,
+    ArchiveWriter, EntryKind, NewEntry,
 };
 use crate::rar::{
     host_os, rar5_block, rar5_decode_comp_info, rar5_file_flags, rar5_header_flags, write_vint,
@@ -56,6 +60,9 @@ pub struct Rar5Reader {
     consumed: usize,
     cached: Option<(usize, Vec<u8>)>,
     password: Option<Vec<u8>>,
+    /// Solid dictionary-window cap used by `read_entry` (`extract_to`
+    /// uses the policy's `max_solid_folder_size` instead).
+    max_solid_folder_size: Option<u64>,
 }
 
 /// The RAR5 recovery record ("RR" service header), per the unrar
@@ -268,6 +275,7 @@ impl Rar5Reader {
             consumed: 0,
             cached: None,
             password: None,
+            max_solid_folder_size: Some(DEFAULT_MAX_SOLID_FOLDER_SIZE),
         })
     }
 
@@ -301,6 +309,15 @@ impl Rar5Reader {
     #[must_use]
     pub fn with_password(mut self, password: &str) -> Self {
         self.password = Some(password.as_bytes().to_vec());
+        self
+    }
+
+    /// Override the solid dictionary-window cap used by `read_entry`
+    /// (`None` disables the cap). `extract_to` uses the
+    /// [`SecurityPolicy`]'s `max_solid_folder_size` instead.
+    #[must_use]
+    pub fn with_max_solid_folder_size(mut self, cap: Option<u64>) -> Self {
+        self.max_solid_folder_size = cap;
         self
     }
 
@@ -755,10 +772,28 @@ impl Rar5Reader {
     /// Decode LZ entries in archive order up to `index`, maintaining
     /// the shared solid window; returns entry `index`'s bytes.
     fn decode_solid_prefix(&mut self, index: usize) -> Result<Vec<u8>, ArchiveError> {
+        self.decode_solid_prefix_with_cap(index, self.max_solid_folder_size)?;
+        Ok(self
+            .cached
+            .as_ref()
+            .filter(|(i, _)| *i == index)
+            .map(|(_, d)| d.clone())
+            .unwrap_or_default())
+    }
+
+    /// [`Self::decode_solid_prefix`] with an explicit dictionary-window
+    /// cap, returning `()` so callers can take the cached entry instead
+    /// of cloning it. The window is checked against `cap` BEFORE
+    /// `unpack_lz` allocates it.
+    fn decode_solid_prefix_with_cap(
+        &mut self,
+        index: usize,
+        cap: Option<u64>,
+    ) -> Result<(), ArchiveError> {
         if index < self.consumed {
             if let Some((i, ref data)) = self.cached {
                 if i == index {
-                    return Ok(data.clone());
+                    return Ok(());
                 }
             }
             // Backwards random access: rebuild the stream from the top.
@@ -772,6 +807,11 @@ impl Rar5Reader {
             let output = if e.is_dir || e.method == 0 || e.symlink_target.is_some() {
                 Vec::new()
             } else {
+                enforce_solid_folder_size(
+                    cap,
+                    e.window_size as u64,
+                    &format!("rar5: solid dictionary window for '{}'", e.name),
+                )?;
                 let packed = self.entry_packed(i)?;
                 // The bit reader legitimately looks ahead past the last
                 // block into whatever follows; keep those real bytes.
@@ -811,11 +851,23 @@ impl Rar5Reader {
             self.consumed = i + 1;
             self.cached = Some((i, output));
         }
+        Ok(())
+    }
+
+    /// Sequential decode used by `extract_to`: decode in archive order
+    /// through `index` and take entry `index`'s bytes without cloning
+    /// the cached entry.
+    fn take_solid_entry_with_cap(
+        &mut self,
+        index: usize,
+        cap: Option<u64>,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        self.decode_solid_prefix_with_cap(index, cap)?;
         Ok(self
             .cached
-            .as_ref()
+            .take()
             .filter(|(i, _)| *i == index)
-            .map(|(_, d)| d.clone())
+            .map(|(_, d)| d)
             .unwrap_or_default())
     }
 }
@@ -904,6 +956,82 @@ impl ArchiveReader for Rar5Reader {
             &out,
         )?;
         Ok(out)
+    }
+
+    /// Sequential bounded-memory extraction: entries decode in archive
+    /// order through the shared solid window (capped by
+    /// `policy.max_solid_folder_size`), each decoded entry is written
+    /// to disk and dropped before the next one is decoded, and the
+    /// cached-entry clone is skipped.
+    ///
+    /// # Errors
+    ///
+    /// As the default [`ArchiveReader::extract_to`], plus
+    /// [`ArchiveError::Security`] when the solid dictionary window
+    /// exceeds the policy cap.
+    fn extract_to(
+        &mut self,
+        output_dir: &Path,
+        policy: &SecurityPolicy,
+    ) -> Result<(), ArchiveError> {
+        let entries = self.entries()?;
+        let (sanitized, budget) = prepare_extraction(&entries, policy)?;
+        for (index, entry) in entries.iter().enumerate() {
+            let Some(safe) = sanitized[index].as_deref() else {
+                continue;
+            };
+            if matches!(
+                entry.kind,
+                EntryKind::Directory | EntryKind::Symlink(_) | EntryKind::HardLink(_)
+            ) {
+                write_entry_secured(output_dir, policy, &budget, safe, entry, None)?;
+                continue;
+            }
+            let e = self
+                .entries
+                .get(index)
+                .ok_or_else(|| ArchiveError::InvalidArchive(format!("rar5: no entry {index}")))?
+                .clone();
+            if e.is_dir {
+                write_entry_secured(output_dir, policy, &budget, safe, entry, Some(&[]))?;
+                continue;
+            }
+            if e.encrypted && (e.crypt.is_none() || self.password.is_none()) {
+                return Err(ArchiveError::Security(format!(
+                    "rar5: entry '{}' is encrypted; password required",
+                    e.name
+                )));
+            }
+            let data = if e.method == 0 {
+                self.consumed = self.consumed.max(index + 1);
+                let raw = self.entry_packed(index)?;
+                let keys = self.keys_for(index);
+                verify_hashes(
+                    &e.name,
+                    e.crc32,
+                    e.blake2sp.as_ref(),
+                    e.split,
+                    keys.as_ref(),
+                    &raw,
+                )?;
+                let end = raw.len().min(e.unpacked_size as usize);
+                raw[..end].to_vec()
+            } else {
+                let out = self.take_solid_entry_with_cap(index, policy.max_solid_folder_size)?;
+                let keys = self.keys_for(index);
+                verify_hashes(
+                    &e.name,
+                    e.crc32,
+                    e.blake2sp.as_ref(),
+                    e.split,
+                    keys.as_ref(),
+                    &out,
+                )?;
+                out
+            };
+            write_entry_secured(output_dir, policy, &budget, safe, entry, Some(&data))?;
+        }
+        Ok(())
     }
 }
 

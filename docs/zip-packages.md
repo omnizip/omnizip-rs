@@ -296,6 +296,7 @@ cumulative read budget.
 | `max_total_size` | 4 GiB (`1 << 32`) | declared total at parse; cumulative actual output per reader |
 | `max_ratio` | 1000:1 | declared ratio at parse; cumulative ratio against compressed input at read |
 | `ratio_grace_bytes` | 1 MiB (`1 << 20`) | ratio is not enforced below this floor |
+| `max_solid_folder_size` | 512 MiB (`512 << 20`) | 7z solid folder decode size and RAR solid dictionary-window size (checked before decoding; see `docs/EXTRACTION-SECURITY.md`) |
 | `allow_traversal` | `false` | parse-time name sanitization |
 | `allow_absolute_paths` | `false` | parse-time name sanitization (also rejects drive letters and UNC roots) |
 | `allow_duplicate_paths` | `false` | parse-time path collision tracker |
@@ -394,9 +395,22 @@ For every entry read (`read_entry`, `open_entry`, streaming `Read`):
   bounded by both the archive length and the policy's compressed cap.
 - `open_entry` streams STORE entries directly and DEFLATE entries in
   16 KiB compressed chunks through the 32 KiB-window raw DEFLATE
-  streaming decoder; it never preallocates the declared uncompressed
-  size. Other methods (and encrypted entries) decode through
-  `read_entry` under the same bounded decoder.
+  streaming decoder. Unencrypted bzip2 (method 12), Zstandard (methods
+  93 and legacy 20) and Apple IPA LZFSE (method 99 without a WinZip AES
+  0x9901 extra) entries stream through bounded incremental decoders:
+  bzip2 pulls from a 16 KiB input buffer and decodes one 900 KiB block
+  at a time (`bzip2::Bz2Reader`); Zstandard uses the block-streaming
+  decoder (32 KiB input chunk, 4 MiB output soft limit, back-reference
+  window capped by the frame's declared window and at most 8 MiB by
+  default); LZFSE uses its block streaming decoder (256 KiB history
+  window). Each streamed decoder reads its compressed bytes through a
+  source bounded to the entry's declared compressed size; at end of
+  stream the remaining compressed bytes must be zero and CRC-32 is
+  verified. `open_entry` never preallocates the declared uncompressed
+  size. Other methods (LZMA method 14, XZ method 95, Deflate64 method
+  9, PPMd method 98, ZEE) and encrypted entries decode through
+  `read_entry` under the same bounded decoder into a policy-bounded
+  memory buffer.
 - No decoder allocates proportional to the declared uncompressed size
   before the output cap is applied (DEFLATE's hint is clamped, ZSTD's
   reserve is clamped, PPMd's arena is capped, LZMA verifies against the

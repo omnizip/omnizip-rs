@@ -24,9 +24,9 @@ use crate::bzip2::bwt::bwt_encode;
 use crate::bzip2::rle::rle_encode;
 
 /// Block header magic: BCD of π (first 6 digits each side).
-const BLOCK_MAGIC: u64 = 0x3141_5926_5359;
+pub(crate) const BLOCK_MAGIC: u64 = 0x3141_5926_5359;
 /// End-of-stream magic: BCD of √π.
-const EOS_MAGIC: u64 = 0x1772_4538_5090;
+pub(crate) const EOS_MAGIC: u64 = 0x1772_4538_5090;
 /// Always 0 — modern bzip2 doesn't randomise blocks.
 const RANDOMISED_FLAG: bool = false;
 /// Initial per-table cost symbols (upstream's `BZ_LESSER/GREATER_ICOST`).

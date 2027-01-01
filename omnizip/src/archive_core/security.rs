@@ -16,6 +16,31 @@ pub const DEFAULT_MAX_ENTRY_COUNT: u64 = 100_000;
 /// enforced — tiny archives legitimately expand (headers, CRCs,
 /// small stored blocks) at high ratios.
 pub const DEFAULT_RATIO_GRACE_BYTES: u64 = 1 << 20; // 1 MiB
+/// Default cap on the in-memory size of one solid folder/block:
+/// 512 MiB. 7z solid folders decode whole; a RAR solid stream allocates
+/// its dictionary window. Large enough for real archives, far below the
+/// multi-GiB allocations a hostile header can request.
+pub const DEFAULT_MAX_SOLID_FOLDER_SIZE: u64 = 512 << 20;
+
+/// Enforce a solid-folder / solid-window cap (`None` disables the cap).
+///
+/// # Errors
+///
+/// [`ArchiveError::Security`] when `size` exceeds `cap`.
+pub fn enforce_solid_folder_size(
+    cap: Option<u64>,
+    size: u64,
+    what: &str,
+) -> Result<(), ArchiveError> {
+    if let Some(cap) = cap {
+        if size > cap {
+            return Err(ArchiveError::Security(format!(
+                "{what} is {size} bytes, over the {cap}-byte solid-folder limit"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Extraction policy. All guards are ON by default; each can be
 /// relaxed explicitly by the caller that wants the footgun.
@@ -37,6 +62,13 @@ pub struct SecurityPolicy {
     /// Cap on the number of entries across one extraction operation
     /// (including nested archives when the [`ExtractionBudget`] is shared).
     pub max_entry_count: Option<u64>,
+    /// Cap on the in-memory size of one solid folder / solid stream
+    /// block: a 7z solid folder's decoded bytes, or a RAR solid stream's
+    /// dictionary window. Solid formats decode a folder/stream as a
+    /// unit; this keeps a hostile header from requesting a multi-GiB
+    /// allocation before the per-entry budget is consulted. `None`
+    /// disables the cap (not recommended for untrusted archives).
+    pub max_solid_folder_size: Option<u64>,
     /// Permit absolute entry names (leading `/`).
     pub allow_absolute_paths: bool,
     /// Permit symlink targets pointing outside the output tree, and
@@ -59,6 +91,7 @@ impl Default for SecurityPolicy {
             max_ratio: Some(1000),
             ratio_grace_bytes: DEFAULT_RATIO_GRACE_BYTES,
             max_entry_count: Some(DEFAULT_MAX_ENTRY_COUNT),
+            max_solid_folder_size: Some(DEFAULT_MAX_SOLID_FOLDER_SIZE),
             allow_absolute_paths: false,
             allow_symlink_escape: false,
             allow_duplicate_paths: false,
@@ -263,6 +296,16 @@ impl SecurityPolicy {
             }
         }
         Ok(())
+    }
+
+    /// Enforce [`Self::max_solid_folder_size`] against a solid folder /
+    /// solid stream block size.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::Security`] when the size exceeds the cap.
+    pub fn check_solid_folder_size(&self, size: u64, what: &str) -> Result<(), ArchiveError> {
+        enforce_solid_folder_size(self.max_solid_folder_size, size, what)
     }
 
     /// Enforce [`Self::max_ratio`] with the [`Self::ratio_grace_bytes`]

@@ -1,11 +1,13 @@
 //! Bounded-memory streaming extraction from an archive file to a
 //! directory.
 //!
-//! Supported inputs are TAR, TAR.GZ (and `.tgz`), single-file gzip, and
-//! ZIP archives read from a file path. TAR and TAR.GZ stream through
-//! [`TarStreamReader`](crate::tar::TarStreamReader) (wrapped in
-//! [`gzip_reader`](crate::archive_core::formats::gzip::gzip_reader) for
-//! the gzip layer); ZIP streams entry bodies through
+//! Supported inputs are TAR, compressed TAR wrappers (`.tar.gz`/`.tgz`,
+//! `.tar.bz2`/`.tbz2`/`.tbz`, `.tar.zst`/`.tzst`, `.tar.xz`/`.txz`),
+//! single-file compressed streams (`.gz`, `.bz2`, `.zst`, `.xz`), and
+//! ZIP archives read from a file path. TAR and the gzip/bzip2/zstd
+//! wrappers stream through
+//! [`TarStreamReader`](crate::tar::TarStreamReader) over the matching
+//! streaming decoder; ZIP streams entry bodies through
 //! [`ZipStreamReader`](crate::zip::ZipStreamReader) and
 //! [`ZipEntryStream`](crate::zip::ZipEntryStream). Entry bodies are
 //! copied through a fixed-size buffer to files under the output
@@ -14,7 +16,9 @@
 //!
 //! # Memory contract
 //!
-//! For TAR, TAR.GZ and ZIP STORE/DEFLATE entries the working set is
+//! For TAR, TAR.GZ, TAR.BZ2, TAR.ZST and ZIP entries decoded by an
+//! incremental codec (STORE, DEFLATE, bzip2 method 12, Zstandard
+//! methods 20/93, Apple IPA LZFSE method 99) the working set is
 //! independent of archive and entry size:
 //!
 //! - one entry copy buffer of `buffer_size` bytes (default 64 KiB),
@@ -25,16 +29,29 @@
 //! - for gzip, the decoder's 32 KiB input chunk, bounded further by a
 //!   1 KiB cap on compressed reads so a single deflate block's
 //!   expansion cannot grow without bound,
+//! - for bzip2, the streaming block decoder's 16 KiB input buffer and
+//!   one 900 KiB bzip2 block,
+//! - for zstd, the block-streaming decoder's 32 KiB input chunk, 4 MiB
+//!   output soft limit and retained back-reference window (capped at
+//!   the frame's declared window, at most 8 MiB by default),
 //! - for ZIP, the parsed central-directory metadata (bounded by the
-//!   archive and `max_entry_count`) plus the streaming deflate
-//!   decoder's fixed 16 KiB input chunk (its worst-case expansion is
-//!   bounded by DEFLATE's ratio and independent of entry size).
+//!   archive and `max_entry_count`) plus the per-codec state above.
 //!
-//! ZIP entries using methods other than STORE/DEFLATE (and encrypted
-//! entries) are decoded by [`ZipEntryStream`](crate::zip::ZipEntryStream)'s
-//! buffered fallback, which is bounded by the policy's per-entry cap
-//! but does hold the whole decoded entry in memory; choose
-//! `max_entry_size` accordingly when those methods are expected.
+//! TAR.XZ is currently a **bounded buffered fallback**: XZ has no
+//! incremental decoder in the crate, so the wrapper is decompressed
+//! with [`xz_decompress_with_limit`](crate::lzma::xz_decompress_with_limit)
+//! under the remaining policy budget and then streamed through
+//! [`TarStreamReader`] from memory. The buffered decoded TAR is bounded
+//! by the policy's per-entry / total / ratio limits (2 GiB default),
+//! not by a fixed constant.
+//!
+//! ZIP entries using methods without an incremental decoder (LZMA
+//! method 14, XZ method 95, Deflate64 method 9, PPMd method 98, ZEE)
+//! and encrypted entries are decoded by
+//! [`ZipEntryStream`](crate::zip::ZipEntryStream)'s buffered fallback,
+//! which is bounded by the policy's per-entry cap but does hold the
+//! whole decoded entry in memory; choose `max_entry_size` accordingly
+//! when those methods are expected.
 //!
 //! # Security boundary
 //!
@@ -58,7 +75,7 @@ use crate::archive_core::{ArchiveEntry, ArchiveError, EntryKind};
 use crate::extraction::detect_bytes;
 use crate::extraction::error::{Error, Result};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -88,8 +105,22 @@ pub enum StreamFormat {
     Tar,
     /// Gzip-compressed TAR archive (also `.tgz`).
     TarGz,
+    /// Bzip2-compressed TAR archive (`.tar.bz2`, `.tbz2`, `.tbz`).
+    TarBz2,
+    /// Zstandard-compressed TAR archive (`.tar.zst`, `.tzst`).
+    TarZst,
+    /// XZ-compressed TAR archive (`.tar.xz`, `.txz`) — bounded
+    /// buffered fallback (XZ has no incremental decoder).
+    TarXz,
     /// Single-file gzip member (no inner TAR).
     Gzip,
+    /// Single-file bzip2 stream (no inner TAR).
+    Bzip2,
+    /// Single-file Zstandard stream (no inner TAR).
+    Zstd,
+    /// Single-file XZ stream (no inner TAR) — bounded buffered
+    /// fallback.
+    Xz,
     /// ZIP archive.
     Zip,
 }
@@ -186,8 +217,10 @@ impl StreamExtractStats {
 }
 
 /// Extract `archive` into `output_dir` with the default policy,
-/// streaming TAR, TAR.GZ, single-file gzip, and ZIP archives from the
-/// file path without loading the archive or its entries into memory.
+/// streaming TAR, compressed TAR wrappers (`.tar.gz`/`.tgz`,
+/// `.tar.bz2`/`.tbz2`/`.tbz`, `.tar.zst`/`.tzst`, `.tar.xz`/`.txz`),
+/// single-file compressed streams, and ZIP archives from the file path
+/// without loading the archive or its entries into memory.
 ///
 /// `output_dir` is created when missing and existing files are
 /// overwritten, matching `ArchiveReader::extract_to`.
@@ -244,6 +277,7 @@ pub fn extract_to_dir_with_options(
         .map_err(|e| ArchiveError::io("metadata", archive, e))?
         .len();
     let buffer_size = options.buffer_size.max(1);
+    let source_name = source_basename(archive);
     match detected {
         Detected::Tar => {
             let file = File::open(archive).map_err(|e| ArchiveError::io("open", archive, e))?;
@@ -260,7 +294,31 @@ pub fn extract_to_dir_with_options(
         Detected::Gzip => extract_gzip(
             archive,
             output_dir,
-            &source_basename(archive),
+            &source_name,
+            input_len,
+            buffer_size,
+            options,
+        ),
+        Detected::Bzip2 => extract_bzip2(
+            archive,
+            output_dir,
+            &source_name,
+            input_len,
+            buffer_size,
+            options,
+        ),
+        Detected::Zstd => extract_zstd(
+            archive,
+            output_dir,
+            &source_name,
+            input_len,
+            buffer_size,
+            options,
+        ),
+        Detected::Xz => extract_xz(
+            archive,
+            output_dir,
+            &source_name,
             input_len,
             buffer_size,
             options,
@@ -271,6 +329,9 @@ pub fn extract_to_dir_with_options(
 enum Detected {
     Tar,
     Gzip,
+    Bzip2,
+    Zstd,
+    Xz,
     Zip,
 }
 
@@ -308,6 +369,18 @@ fn is_zip_magic(bytes: &[u8]) -> bool {
         && matches!(&bytes[2..4], [0x03, 0x04] | [0x05, 0x06] | [0x07, 0x08])
 }
 
+fn is_xz_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 6 && bytes[..6] == [0xFD, b'7', b'z', b'X', b'Z', 0x00]
+}
+
+fn is_zstd_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[..4] == [0x28, 0xB5, 0x2F, 0xFD]
+}
+
+fn is_bzip2_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && &bytes[..3] == b"BZh" && (b'1'..=b'9').contains(&bytes[3])
+}
+
 fn detect_input(path: &Path) -> Result<Detected> {
     let mut file = File::open(path).map_err(|e| ArchiveError::io("open", path, e))?;
     let mut probe = [0u8; 512];
@@ -318,6 +391,15 @@ fn detect_input(path: &Path) -> Result<Detected> {
     }
     if is_zip_magic(head) {
         return Ok(Detected::Zip);
+    }
+    if is_xz_magic(head) {
+        return Ok(Detected::Xz);
+    }
+    if is_zstd_magic(head) {
+        return Ok(Detected::Zstd);
+    }
+    if is_bzip2_magic(head) {
+        return Ok(Detected::Bzip2);
     }
     if detect_bytes(head) == Some("tar") {
         return Ok(Detected::Tar);
@@ -409,17 +491,27 @@ impl<R: Read> Read for PrefixReader<R> {
     }
 }
 
-fn gzip_name_is_tar(name: &str) -> bool {
+/// Compressed TAR wrapper format implied by a file name, if any.
+fn compressed_tar_format(name: &str) -> Option<StreamFormat> {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".tar.gz") {
-        return true;
-    }
-    Path::new(&lower)
+    let ext = Path::new(&lower)
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("tgz"))
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    if lower.ends_with(".tar.gz") || ext == "tgz" {
+        Some(StreamFormat::TarGz)
+    } else if lower.ends_with(".tar.bz2") || matches!(ext, "tbz2" | "tbz") {
+        Some(StreamFormat::TarBz2)
+    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tar.zstd") || ext == "tzst" {
+        Some(StreamFormat::TarZst)
+    } else if lower.ends_with(".tar.xz") || ext == "txz" {
+        Some(StreamFormat::TarXz)
+    } else {
+        None
+    }
 }
 
-fn gzip_output_name(name: &str) -> String {
+fn strip_last_extension(name: &str) -> String {
     match name.rsplit_once('.') {
         Some((base, _)) if !base.is_empty() => base.to_string(),
         _ => name.to_string(),
@@ -439,7 +531,8 @@ fn extract_gzip(
     let decoder = gzip_reader(capped);
     let mut chain = PrefixReader::new(decoder);
     chain.fill_prefix(512)?;
-    let tar_payload = detect_bytes(chain.prefix()) == Some("tar") || gzip_name_is_tar(source_name);
+    let tar_payload = detect_bytes(chain.prefix()) == Some("tar")
+        || compressed_tar_format(source_name) == Some(StreamFormat::TarGz);
     if tar_payload {
         return extract_tar_reader(
             chain,
@@ -450,29 +543,156 @@ fn extract_gzip(
             options,
         );
     }
-    extract_gzip_single(
+    extract_single_stream(
         chain,
         output_dir,
         source_name,
+        StreamFormat::Gzip,
         input_len,
         buffer_size,
         options,
     )
 }
 
-fn extract_gzip_single<R: Read>(
-    mut reader: R,
+fn extract_bzip2(
+    archive: &Path,
     output_dir: &Path,
     source_name: &str,
     input_len: u64,
     buffer_size: usize,
     options: &StreamExtractOptions,
 ) -> Result<StreamExtractStats> {
+    let file = File::open(archive).map_err(|e| ArchiveError::io("open", archive, e))?;
+    let decoder = crate::bzip2::Bz2Reader::new(file);
+    let mut chain = PrefixReader::new(decoder);
+    chain.fill_prefix(512)?;
+    let tar_payload = detect_bytes(chain.prefix()) == Some("tar")
+        || compressed_tar_format(source_name) == Some(StreamFormat::TarBz2);
+    if tar_payload {
+        return extract_tar_reader(
+            chain,
+            output_dir,
+            StreamFormat::TarBz2,
+            input_len,
+            buffer_size,
+            options,
+        );
+    }
+    extract_single_stream(
+        chain,
+        output_dir,
+        source_name,
+        StreamFormat::Bzip2,
+        input_len,
+        buffer_size,
+        options,
+    )
+}
+
+fn extract_zstd(
+    archive: &Path,
+    output_dir: &Path,
+    source_name: &str,
+    input_len: u64,
+    buffer_size: usize,
+    options: &StreamExtractOptions,
+) -> Result<StreamExtractStats> {
+    let file = File::open(archive).map_err(|e| ArchiveError::io("open", archive, e))?;
+    let decoder = crate::zstd::streaming::zstd_reader(file);
+    let mut chain = PrefixReader::new(decoder);
+    chain.fill_prefix(512)?;
+    let tar_payload = detect_bytes(chain.prefix()) == Some("tar")
+        || compressed_tar_format(source_name) == Some(StreamFormat::TarZst);
+    if tar_payload {
+        return extract_tar_reader(
+            chain,
+            output_dir,
+            StreamFormat::TarZst,
+            input_len,
+            buffer_size,
+            options,
+        );
+    }
+    extract_single_stream(
+        chain,
+        output_dir,
+        source_name,
+        StreamFormat::Zstd,
+        input_len,
+        buffer_size,
+        options,
+    )
+}
+
+fn extract_xz(
+    archive: &Path,
+    output_dir: &Path,
+    source_name: &str,
+    input_len: u64,
+    buffer_size: usize,
+    options: &StreamExtractOptions,
+) -> Result<StreamExtractStats> {
+    // Bounded buffered fallback: the crate has no incremental XZ
+    // decoder, so the whole wrapper is decoded under the same
+    // remaining per-entry / total / ratio allowance extraction uses,
+    // then the inner TAR (or single file) is streamed from memory.
+    let policy = &options.policy;
+    let data = std::fs::read(archive).map_err(|e| ArchiveError::io("read", archive, e))?;
+    let budget = ExtractionBudget::new();
+    budget.set_input_bytes(input_len);
+    let cap = budget
+        .remaining_stream_limit(policy)
+        .map_or(usize::MAX, |l| usize::try_from(l).unwrap_or(usize::MAX));
+    let decoded = match crate::lzma::xz_decompress_with_limit(&data, cap) {
+        Ok(decoded) => decoded,
+        Err(e) if e.to_string().to_ascii_lowercase().contains("limit") => {
+            return Err(Error::Archive(ArchiveError::Security(format!(
+                "xz payload exceeds the {cap}-byte read limit: {e}"
+            ))));
+        }
+        Err(e) => {
+            return Err(Error::Archive(ArchiveError::InvalidArchive(format!(
+                "xz: {e}"
+            ))));
+        }
+    };
+    let tar_payload = detect_bytes(decoded.get(..512).unwrap_or(&decoded)) == Some("tar")
+        || compressed_tar_format(source_name) == Some(StreamFormat::TarXz);
+    if tar_payload {
+        return extract_tar_reader(
+            Cursor::new(decoded),
+            output_dir,
+            StreamFormat::TarXz,
+            input_len,
+            buffer_size,
+            options,
+        );
+    }
+    extract_single_stream(
+        Cursor::new(decoded),
+        output_dir,
+        source_name,
+        StreamFormat::Xz,
+        input_len,
+        buffer_size,
+        options,
+    )
+}
+
+fn extract_single_stream<R: Read>(
+    mut reader: R,
+    output_dir: &Path,
+    source_name: &str,
+    format: StreamFormat,
+    input_len: u64,
+    buffer_size: usize,
+    options: &StreamExtractOptions,
+) -> Result<StreamExtractStats> {
     let policy = &options.policy;
     let cancel = options.cancel.as_deref();
-    let out_name = gzip_output_name(source_name);
+    let out_name = strip_last_extension(source_name);
     let safe = policy.validate_entry(&out_name)?;
-    let mut stats = StreamExtractStats::new(StreamFormat::Gzip);
+    let mut stats = StreamExtractStats::new(format);
     stats.entries = 1;
     let budget = ExtractionBudget::new();
     budget.set_input_bytes(input_len);
