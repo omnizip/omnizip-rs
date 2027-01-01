@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add bounded-output decode APIs (#1116 part 1) by @[object]
+
+### Fixed
+
+- Bound decoded output for zpaq, glza, flac and ricepp ([#1116](https://github.com/omnizip/omnizip-rs/pull/1116)) by @[object]
+
+### Other
+
+- Preserve LengthMismatch for Brotli expected_len ceiling by @[object]
+- Import xz_decompress in lzma codec tests by @[object]
+
 ### Other
 
 - Keep range-decoder state local and bulk-copy matches by @[object]
