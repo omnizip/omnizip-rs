@@ -158,14 +158,22 @@ section-level optimization target.
 
 ## Immediate action list
 
-- [in progress] Public streaming extraction-to-directory API for TAR/TAR.GZ/
-  ZIP with shared `SecurityPolicy`, replacing the benchmark-only worker path.
+- [done] Public streaming extraction-to-directory API for TAR, TAR.GZ,
+  single-file gzip and ZIP (STORE/DEFLATE) in `omnizip::extraction`
+  (`extract_to_dir`, `extract_to_dir_with_policy`,
+  `extract_to_dir_with_options`) with shared `SecurityPolicy`, budgets,
+  symlink checks and cancellation (PR #1095). Boundary: non-STORE/DEFLATE or
+  encrypted ZIP entries use the bounded buffered fallback; extraction is
+  single-level.
 - Tracking issues: #1088 (pre-allocation bounds), #1089 (capability metadata),
   #1090 (streaming coverage), #1091 (StreamParser/chunked APIs), #1092
   (memory proof/CI), omnizip-py#43, omnizip-ts#46, omnizip#299 (bindings).
-- [in progress] Public streaming TAR and ZIP writers (`Write`/`Write + Seek`)
-  with deterministic metadata and package mode, eliminating whole-archive
-  creation buffers.
+- [done] Public streaming TAR and ZIP writers: `TarStreamWriter<W: Write>`
+  and `ZipStreamWriter<W: Write + Seek>` emit each entry as added, support
+  deterministic metadata and ZIP package mode, and are byte-identical to the
+  in-memory writers for equivalent options (PR #1096). Boundary: ZIP streaming
+  supports STORE/DEFLATE without encryption; other containers still build in
+  memory.
 - [next] Add bounded streaming file APIs to Python and true chunked streaming
   to TypeScript (`compressTransform`/`decompressTransform` currently buffer).
 - [next] Pre-validate declared sizes/ratios and pass decoder limits in
