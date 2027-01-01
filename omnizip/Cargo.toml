@@ -70,6 +70,11 @@ fft-acf = ["flac"]
 simd-delta = ["dep:wide", "ricepp"]
 simd-huffman = ["dep:wide", "zstd"]
 
+# Opt-in Tokio async I/O adapters (off by default and NOT part of `all`).
+# Enabling it pulls the optional `tokio` dependency and the streaming
+# modules the adapters wrap (TAR, ZIP, gzip, raw DEFLATE, Zstandard).
+tokio = ["dep:tokio", "archive_core", "codecs", "libdeflate", "tar", "zip", "zstd"]
+
 [dependencies]
 thiserror = "2"
 # Only recursive archive extraction (extraction/walker.rs, gzip members) needs a
@@ -96,10 +101,19 @@ ctr = { version = "0.10", optional = true }
 
 wide = { version = "1.5", optional = true }
 
+# Opt-in async I/O adapters (`tokio` feature, off by default). Only the
+# runtime/blocking-pool and channel primitives are used: `default-features =
+# false` keeps the closure to tokio + pin-project-lite (no mio, no bytes,
+# no proc-macro). The core crate remains runtime-agnostic.
+tokio = { version = "1", default-features = false, features = ["rt", "sync"], optional = true }
+
 [dev-dependencies]
 base64 = "0.22"
 serde_yaml = "0.9"
 snap = "1.1"
+# Test-only: `macros` for #[tokio::test], `io-util` for AsyncReadExt /
+# AsyncWriteExt. Library code never enables these features.
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "=0.3.81"

@@ -34,16 +34,26 @@ repository invariant and trades peak SIMD speed against memory safety and
 auditability. The benchmark page will report the gap honestly; revisit only
 with an explicit owner decision and a separate safety review.
 
-### Async I/O adapters (`#984`)
+### Async I/O adapters (`#984`, implemented under `#1034`)
 
 The core remains runtime-agnostic and exposes `std::io` streaming readers and
 writers (`TarStreamReader`, `ZipStreamReader`, `GzipStreamingEncoder`,
-`GzipWriter`, raw DEFLATE streaming and the Zstd block decoder). Adding a
-Tokio dependency to the library would change its dependency contract; async
-callers can drive the synchronous APIs via `spawn_blocking`/dedicated threads.
-The TypeScript package documents `initSync`/`init` bootstrap and Web Streams
-wrappers are provided at the JavaScript boundary where practical. A first-class
-Tokio feature is deferred to an owner dependency decision.
+`GzipWriter`, raw DEFLATE streaming and the Zstd block decoder). The owner
+dependency decision landed in `#1034`: an opt-in `tokio` Cargo feature (not in
+`all` or the default feature set; adds optional `tokio` with
+`default-features = false`, features `rt` and `sync`) provides
+`omnizip::async_io` — Tokio `AsyncRead`/`AsyncWrite` adapters for gzip, raw
+DEFLATE, Zstandard and the TAR/ZIP streaming readers, async streaming encoder
+writers byte-identical to the synchronous encoders, and blocking-pool
+`BlockingReader` / `BlockingWriter` / `spawn_blocking_io` helpers. Boundaries:
+the inline adapters run synchronous CPU-bound work on the polling task (not
+non-blocking file I/O), TAR/ZIP streaming readers still require synchronous
+`Read`/`Read + Seek` sources (no async-native parser, no `AsyncSeek`), and
+`TarWriter`/`ZipWriter` are in-memory builders with no async writer adapter.
+The TypeScript package keeps its buffering Web Streams wrappers
+(`npm/index.js`), while Python and Ruby stay synchronous (callers offload with
+`asyncio.to_thread` / `run_in_executor` or Ruby threads); no runtime
+dependency is added to those bindings.
 
 ### In-process C library benchmarks (`#989`)
 
