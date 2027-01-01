@@ -120,8 +120,24 @@ impl<'a> BitReader<'a> {
 /// Returns [`ZstdError::Corrupt`] on truncation, invalid tableLog,
 /// or `remaining != 1` at the end (the distribution doesn't sum to
 /// `1 << tableLog`).
-pub fn read_fse_table(src: &[u8]) -> Result<(Table, usize), ZstdError> {
+/// Parsed FSE `NCount` header: alphabet length, accuracy log and the
+/// number of bytes it occupied. The counts themselves are written into
+/// the caller's fixed buffer.
+pub(crate) struct NCountHeader {
+    pub len: usize,
+    pub table_log: u8,
+    pub consumed: usize,
+}
+
+/// Parse the normalized-count header from `src` into `counts` (cleared
+/// first). Shared by [`read_fse_table`] and the sequence-table builder,
+/// which fills its entries directly without a heap-allocated [`Table`].
+pub(crate) fn read_ncount(
+    src: &[u8],
+    counts: &mut [i16; MAX_SYMBOL_VALUE + 1],
+) -> Result<NCountHeader, ZstdError> {
     let mut br = BitReader::new(src)?;
+    counts.fill(0);
 
     // tableLog: 4-bit field, biased by FSE_MIN_ACCURACY_LOG.
     let table_log_raw = (br.peek() & 0xF) as u8;
@@ -141,7 +157,6 @@ pub fn read_fse_table(src: &[u8]) -> Result<(Table, usize), ZstdError> {
     let mut threshold: i32 = 1 << table_log;
     let mut nb_bits: u32 = u32::from(table_log) + 1;
 
-    let mut counts = vec![0i16; MAX_SYMBOL_VALUE + 1];
     let mut charnum: usize = 0;
     let mut previous0 = false;
 
@@ -236,16 +251,34 @@ pub fn read_fse_table(src: &[u8]) -> Result<(Table, usize), ZstdError> {
         });
     }
 
-    counts.truncate(charnum);
-    if counts.is_empty() {
+    let len = charnum.min(MAX_SYMBOL_VALUE + 1);
+    if len == 0 {
         return Err(ZstdError::Corrupt {
             reason: "FSE table: empty alphabet".into(),
         });
     }
 
-    let table = Table::build(&counts, table_log)?;
     let consumed = br.bytes_consumed().min(src.len());
-    Ok((table, consumed))
+    Ok(NCountHeader {
+        len,
+        table_log,
+        consumed,
+    })
+}
+
+/// Read a normalized probability distribution from `src` and return
+/// the FSE decode [`Table`] plus the number of bytes consumed.
+///
+/// # Errors
+///
+/// Returns [`ZstdError::Corrupt`] on truncation, invalid tableLog,
+/// or `remaining != 1` at the end (the distribution doesn't sum to
+/// `1 << tableLog`).
+pub fn read_fse_table(src: &[u8]) -> Result<(Table, usize), ZstdError> {
+    let mut counts = [0i16; MAX_SYMBOL_VALUE + 1];
+    let header = read_ncount(src, &mut counts)?;
+    let table = Table::build(&counts[..header.len], header.table_log)?;
+    Ok((table, header.consumed))
 }
 
 #[cfg(test)]
@@ -343,6 +376,59 @@ mod tests {
             decoded, weights,
             "FSE round-trip mismatch:\n  encoded weights: {weights:?}\n  decoded weights: {decoded:?}"
         );
+    }
+
+    #[test]
+    fn read_ncount_matches_read_fse_table() {
+        // The split NCount parser (feeding the allocation-free sequence
+        // table builder) must agree with `read_fse_table` on the counts,
+        // table log, consumed bytes and resulting states.
+        let weights: Vec<u8> = (0..120)
+            .map(|i| match i % 6 {
+                0 => 4,
+                1 => 3,
+                2 => 2,
+                3 => 1,
+                4 => 1,
+                _ => 2,
+            })
+            .collect();
+        let mut counts = [0u32; 12];
+        for &w in &weights {
+            counts[usize::from(w)] += 1;
+        }
+        let table_log = optimal_table_log(6, weights.len(), 11);
+        let norm =
+            normalize_count(table_log, &counts, weights.len() as u64, 11, true).expect("normalize");
+        assert!(!norm.is_empty(), "RLE case — not FSE-compressible");
+        let mut payload = Vec::new();
+        write_ncount(&mut payload, &norm, 11, table_log).expect("writeNCount");
+        let ncount_len = payload.len();
+
+        let (table, consumed) = read_fse_table(&payload).expect("read_fse_table");
+        let mut parsed = [0i16; MAX_SYMBOL_VALUE + 1];
+        let header = read_ncount(&payload, &mut parsed).expect("read_ncount");
+        assert_eq!(header.consumed, consumed);
+        assert_eq!(header.consumed, ncount_len);
+        assert_eq!(header.table_log, table_log);
+        // The header stops at the last non-zero symbol; the remaining
+        // normalized counts are zero (absent symbols).
+        assert_eq!(&parsed[..header.len], &norm[..header.len]);
+        assert!(norm[header.len..].iter().all(|&c| c == 0));
+        assert!(parsed[header.len..].iter().all(|&c| c == 0));
+
+        let mut states = [crate::zstd::fse::FseState {
+            symbol: 0,
+            num_bits: 0,
+            baseline: 0,
+        }; crate::zstd::fse::MAX_TABLE_ENTRIES];
+        let size =
+            crate::zstd::fse::build_states(&parsed[..header.len], header.table_log, &mut states)
+                .expect("build_states");
+        assert_eq!(size, table.size());
+        for (i, slot) in states[..size].iter().enumerate() {
+            assert_eq!(*slot, table.state(i), "state {i}");
+        }
     }
 
     #[test]

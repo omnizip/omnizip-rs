@@ -357,30 +357,42 @@ fn get_table<'t>(
             table.log = 0;
         }
         MODE_FSE => {
-            // Read the custom FSE table from the bitstream.
-            let (dtable, consumed) = crate::zstd::fse::read_fse_table(cursor)?;
+            // Read the custom FSE table header into stack storage and
+            // fill the sequence entries directly — no intermediate
+            // heap-allocated `fse::Table` (each compressed block builds
+            // up to three of these).
+            let mut counts = [0i16; 256];
+            let header = crate::zstd::fse::read_ncount(cursor, &mut counts)?;
+            let mut states = [crate::zstd::fse::FseState {
+                symbol: 0,
+                num_bits: 0,
+                baseline: 0,
+            }; crate::zstd::fse::MAX_TABLE_ENTRIES];
+            let size = crate::zstd::fse::build_states(
+                &counts[..header.len],
+                header.table_log,
+                &mut states,
+            )?;
             if crate::zstd::debug_flag!("ZSTD_FSE_DUMP") {
                 let mut sym_cells = vec![0u32; 256];
-                for i in 0..dtable.size() {
-                    sym_cells[usize::from(dtable.state(i).symbol)] += 1;
+                for i in 0..size {
+                    sym_cells[usize::from(states[i].symbol)] += 1;
                 }
                 let nz: Vec<u32> = sym_cells.iter().filter(|&&c| c > 0).copied().collect();
                 eprintln!(
                     "FSETBL log={} size={} hdr_bytes={} nonzero={:?}",
-                    dtable.accuracy_log(),
-                    dtable.size(),
-                    consumed,
+                    header.table_log,
+                    size,
+                    header.consumed,
                     &nz[..nz.len().min(40)]
                 );
             }
-            *cursor = &cursor[consumed..];
+            *cursor = &cursor[header.consumed..];
 
-            // Convert the generic FSE DTable entries into ZSTD
-            // sequence symbol entries. For each state, the FSE
-            // `symbol` maps to a code whose base/bits come from
-            // the code tables.
-            for (i, slot) in table.entries.iter_mut().enumerate().take(dtable.size()) {
-                let fs = dtable.state(i);
+            // Convert the generic FSE states into ZSTD sequence symbol
+            // entries. For each state, the FSE `symbol` maps to a code
+            // whose base/bits come from the code tables.
+            for (slot, fs) in table.entries.iter_mut().take(size).zip(&states) {
                 let sym = usize::from(fs.symbol);
                 let base_val = if sym < base_table.len() {
                     base_table[sym]
@@ -399,7 +411,7 @@ fn get_table<'t>(
                     base_val,
                 };
             }
-            table.log = dtable.accuracy_log();
+            table.log = header.table_log;
         }
         _ => {
             return Err(ZstdError::Corrupt {
@@ -915,6 +927,13 @@ mod tests {
         let mut tables = None;
         let initial = [1u32, 4, 8];
         encode_section(&mut out, &seqs, initial, &mut tables).expect("encode");
+        // 1400 sequences use the 2-byte count, so the modes byte follows.
+        let modes = out[2];
+        let modes_used = [(modes >> 6) & 3, (modes >> 4) & 3, (modes >> 2) & 3];
+        assert!(
+            modes_used.contains(&crate::zstd::constants::MODE_FSE),
+            "expected a custom FSE table in modes {modes:#04x}"
+        );
         let mut state = SeqTableState::default();
         let mut ex = SequenceExecutor::new();
         ex.repeat_offsets = initial;

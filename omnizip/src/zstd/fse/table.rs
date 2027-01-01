@@ -41,6 +41,153 @@ pub struct Table {
     accuracy_log: u8,
 }
 
+/// Largest FSE decode table (`1 << FSE_MAX_ACCURACY_LOG`).
+pub(crate) const MAX_TABLE_ENTRIES: usize = 1 << FSE_MAX_ACCURACY_LOG;
+
+/// Largest FSE alphabet.
+const MAX_SYMBOLS: usize = 256;
+
+/// Build the FSE decode states for `distribution` into `states`,
+/// returning the table size (`1 << accuracy_log`). Performs the same
+/// validation and spread as [`Table::build`] without allocating.
+pub(crate) fn build_states(
+    distribution: &[i16],
+    accuracy_log: u8,
+    states: &mut [FseState; MAX_TABLE_ENTRIES],
+) -> Result<usize, ZstdError> {
+    if !(FSE_MIN_ACCURACY_LOG..=FSE_MAX_ACCURACY_LOG).contains(&accuracy_log) {
+        return Err(ZstdError::Corrupt {
+            reason: format!(
+                "FSE accuracy log {accuracy_log} outside {}..={}",
+                FSE_MIN_ACCURACY_LOG, FSE_MAX_ACCURACY_LOG
+            ),
+        });
+    }
+    if distribution.len() > MAX_SYMBOLS {
+        return Err(ZstdError::Corrupt {
+            reason: format!("FSE alphabet has {} symbols (max 256)", distribution.len()),
+        });
+    }
+    let table_size = 1usize << accuracy_log;
+    // The distribution must fill the table exactly: positive counts
+    // contribute that many cells, `-1` sentinels one cell each.
+    // Without this check a malformed distribution could leave
+    // holes (uninitialized symbol 0xFFFF) or make the spread loop
+    // spin forever.
+    let mut cells = 0usize;
+    for &freq in distribution {
+        let contribution = match freq {
+            -1 => 1usize,
+            f if f >= 0 => usize::try_from(f).map_err(|_| ZstdError::Corrupt {
+                reason: format!("FSE count {f} out of range"),
+            })?,
+            other => {
+                return Err(ZstdError::Corrupt {
+                    reason: format!("FSE count {other} below -1"),
+                });
+            }
+        };
+        cells = cells.saturating_add(contribution);
+        if cells > table_size {
+            return Err(ZstdError::Corrupt {
+                reason: format!("FSE distribution fills more than the {table_size}-entry table"),
+            });
+        }
+    }
+    if cells != table_size {
+        return Err(ZstdError::Corrupt {
+            reason: format!("FSE distribution fills {cells} of {table_size} table entries"),
+        });
+    }
+    let step = (table_size >> 1) + (table_size >> 3) + 3;
+    let mask = table_size - 1;
+
+    // Phase 1a: Place low-probability (-1) symbols FIRST at the
+    // top of the table. The C reference does this before spreading
+    // positive-count symbols so the spread can skip the reserved area.
+    let mut table_symbol = [0xFFFFu16; MAX_TABLE_ENTRIES];
+    let mut high_threshold = table_size - 1;
+    for (symbol, &freq) in distribution.iter().enumerate() {
+        if freq == -1 {
+            let symbol_u16 = u16::try_from(symbol).map_err(|_| ZstdError::Corrupt {
+                reason: format!("FSE symbol {symbol} exceeds u16"),
+            })?;
+            table_symbol[high_threshold] = symbol_u16;
+            if high_threshold == 0 {
+                return Err(ZstdError::Corrupt {
+                    reason: "FSE high_threshold underflow".into(),
+                });
+            }
+            high_threshold -= 1;
+        }
+    }
+
+    // Phase 1b: Spread positive-count symbols. Matches C reference
+    // FSE_buildDTable_internal slow path exactly: place at position,
+    // then advance by step, skipping positions above high_threshold
+    // (reserved for low-probability symbols).
+    let mut position = 0usize;
+    for (symbol, &freq) in distribution.iter().enumerate() {
+        if freq <= 0 {
+            continue;
+        }
+        let symbol_u16 = u16::try_from(symbol).map_err(|_| ZstdError::Corrupt {
+            reason: format!("FSE symbol {symbol} exceeds u16"),
+        })?;
+        for _ in 0..freq {
+            table_symbol[position] = symbol_u16;
+            position = (position + step) & mask;
+            while position > high_threshold {
+                position = (position + step) & mask;
+            }
+        }
+    }
+
+    // Phase 2: Initialize symbolNext.
+    // For freq -1 or 1: start at 1. For freq >= 2: start at freq.
+    let mut symbol_next = [0u32; MAX_SYMBOLS];
+    for (symbol, &freq) in distribution.iter().enumerate() {
+        if freq == 0 {
+            continue;
+        }
+        symbol_next[symbol] = if freq == -1 || freq == 1 {
+            1
+        } else {
+            u32::try_from(freq).unwrap_or(0)
+        };
+    }
+
+    // Phase 3: Build decode table.
+    for (slot, &symbol_u16) in states.iter_mut().zip(&table_symbol[..table_size]) {
+        let symbol = u8::try_from(symbol_u16).map_err(|_| ZstdError::Corrupt {
+            reason: "FSE table: symbol slot left unfilled".into(),
+        })?;
+        let next_state = symbol_next[usize::from(symbol)];
+        symbol_next[usize::from(symbol)] += 1;
+
+        let nb_bits = u32::from(accuracy_log)
+            .checked_sub(highbit(next_state))
+            .ok_or_else(|| ZstdError::Corrupt {
+                reason: format!(
+                    "FSE table: next_state {next_state} exceeds accuracy log {accuracy_log}"
+                ),
+            })?;
+        let baseline = (next_state << nb_bits)
+            .checked_sub(table_size as u32)
+            .ok_or_else(|| ZstdError::Corrupt {
+                reason: format!("FSE table: baseline underflow for state {next_state}"),
+            })?;
+
+        *slot = FseState {
+            symbol,
+            num_bits: nb_bits as u8,
+            baseline,
+        };
+    }
+
+    Ok(table_size)
+}
+
 impl Table {
     /// Build a table from a distribution. Positive entries give the
     /// cell count for each symbol. `-1` entries mark low-probability
@@ -54,141 +201,14 @@ impl Table {
     /// Returns [`ZstdError::Corrupt`] if the distribution doesn't fill
     /// the table exactly.
     pub fn build(distribution: &[i16], accuracy_log: u8) -> Result<Self, ZstdError> {
-        if !(FSE_MIN_ACCURACY_LOG..=FSE_MAX_ACCURACY_LOG).contains(&accuracy_log) {
-            return Err(ZstdError::Corrupt {
-                reason: format!(
-                    "FSE accuracy log {accuracy_log} outside {}..={}",
-                    FSE_MIN_ACCURACY_LOG, FSE_MAX_ACCURACY_LOG
-                ),
-            });
-        }
-        if distribution.len() > 256 {
-            return Err(ZstdError::Corrupt {
-                reason: format!("FSE alphabet has {} symbols (max 256)", distribution.len()),
-            });
-        }
-        let table_size = 1usize << accuracy_log;
-        // The distribution must fill the table exactly: positive counts
-        // contribute that many cells, `-1` sentinels one cell each.
-        // Without this check a malformed distribution could leave
-        // holes (uninitialized symbol 0xFFFF) or make the spread loop
-        // spin forever.
-        let mut cells = 0usize;
-        for &freq in distribution {
-            let contribution = match freq {
-                -1 => 1usize,
-                f if f >= 0 => usize::try_from(f).map_err(|_| ZstdError::Corrupt {
-                    reason: format!("FSE count {f} out of range"),
-                })?,
-                other => {
-                    return Err(ZstdError::Corrupt {
-                        reason: format!("FSE count {other} below -1"),
-                    });
-                }
-            };
-            cells = cells.saturating_add(contribution);
-            if cells > table_size {
-                return Err(ZstdError::Corrupt {
-                    reason: format!(
-                        "FSE distribution fills more than the {table_size}-entry table"
-                    ),
-                });
-            }
-        }
-        if cells != table_size {
-            return Err(ZstdError::Corrupt {
-                reason: format!("FSE distribution fills {cells} of {table_size} table entries"),
-            });
-        }
-        let step = (table_size >> 1) + (table_size >> 3) + 3;
-        let mask = table_size - 1;
-
-        // Phase 1a: Place low-probability (-1) symbols FIRST at the
-        // top of the table. The C reference does this before spreading
-        // positive-count symbols so the spread can skip the reserved area.
-        let mut table_symbol: Vec<u16> = vec![0xFFFF; table_size];
-        let mut high_threshold = table_size - 1;
-        for (symbol, &freq) in distribution.iter().enumerate() {
-            if freq == -1 {
-                let symbol_u16 = u16::try_from(symbol).map_err(|_| ZstdError::Corrupt {
-                    reason: format!("FSE symbol {symbol} exceeds u16"),
-                })?;
-                table_symbol[high_threshold] = symbol_u16;
-                if high_threshold == 0 {
-                    return Err(ZstdError::Corrupt {
-                        reason: "FSE high_threshold underflow".into(),
-                    });
-                }
-                high_threshold -= 1;
-            }
-        }
-
-        // Phase 1b: Spread positive-count symbols. Matches C reference
-        // FSE_buildDTable_internal slow path exactly: place at position,
-        // then advance by step, skipping positions above high_threshold
-        // (reserved for low-probability symbols).
-        let mut position = 0usize;
-        for (symbol, &freq) in distribution.iter().enumerate() {
-            if freq <= 0 {
-                continue;
-            }
-            let symbol_u16 = u16::try_from(symbol).map_err(|_| ZstdError::Corrupt {
-                reason: format!("FSE symbol {symbol} exceeds u16"),
-            })?;
-            for _ in 0..freq {
-                table_symbol[position] = symbol_u16;
-                position = (position + step) & mask;
-                while position > high_threshold {
-                    position = (position + step) & mask;
-                }
-            }
-        }
-
-        // Phase 2: Initialize symbolNext.
-        // For freq -1 or 1: start at 1. For freq >= 2: start at freq.
-        let mut symbol_next: Vec<u32> = vec![0; distribution.len()];
-        for (symbol, &freq) in distribution.iter().enumerate() {
-            if freq == 0 {
-                continue;
-            }
-            symbol_next[symbol] = if freq == -1 || freq == 1 {
-                1
-            } else {
-                u32::try_from(freq).unwrap_or(0)
-            };
-        }
-
-        // Phase 3: Build decode table.
-        let mut states = Vec::with_capacity(table_size);
-        for &symbol_u16 in &table_symbol {
-            let symbol = u8::try_from(symbol_u16).map_err(|_| ZstdError::Corrupt {
-                reason: "FSE table: symbol slot left unfilled".into(),
-            })?;
-            let next_state = symbol_next[usize::from(symbol)];
-            symbol_next[usize::from(symbol)] += 1;
-
-            let nb_bits = u32::from(accuracy_log)
-                .checked_sub(highbit(next_state))
-                .ok_or_else(|| ZstdError::Corrupt {
-                    reason: format!(
-                        "FSE table: next_state {next_state} exceeds accuracy log {accuracy_log}"
-                    ),
-                })?;
-            let baseline = (next_state << nb_bits)
-                .checked_sub(table_size as u32)
-                .ok_or_else(|| ZstdError::Corrupt {
-                    reason: format!("FSE table: baseline underflow for state {next_state}"),
-                })?;
-
-            states.push(FseState {
-                symbol,
-                num_bits: nb_bits as u8,
-                baseline,
-            });
-        }
-
+        let mut states = [FseState {
+            symbol: 0,
+            num_bits: 0,
+            baseline: 0,
+        }; MAX_TABLE_ENTRIES];
+        let size = build_states(distribution, accuracy_log, &mut states)?;
         Ok(Self {
-            states,
+            states: states[..size].to_vec(),
             accuracy_log,
         })
     }
@@ -409,6 +429,36 @@ mod tests {
         assert!(Table::build(&[-2, 34], 5).is_err());
         // More than 256 symbols in the alphabet.
         assert!(Table::build(&[1; 257], 9).is_err());
+    }
+
+    #[test]
+    fn build_states_matches_table_build() {
+        // The allocation-free builder used by the sequence-table path
+        // must produce exactly the states `Table::build` does.
+        let distributions: [(&[i16], u8); 3] = [
+            (&[8, 8, 8, 8], 5),
+            (&[10, 10, 9, -1, -1, -1], 5),
+            (
+                &[
+                    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1,
+                    -1, -1, -1, 0, 0, 0,
+                ],
+                5,
+            ),
+        ];
+        for (dist, log) in distributions {
+            let table = Table::build(dist, log).expect("table");
+            let mut states = [FseState {
+                symbol: 0,
+                num_bits: 0,
+                baseline: 0,
+            }; MAX_TABLE_ENTRIES];
+            let size = build_states(dist, log, &mut states).expect("build_states");
+            assert_eq!(size, table.size());
+            for (i, slot) in states[..size].iter().enumerate() {
+                assert_eq!(*slot, table.state(i), "state {i}");
+            }
+        }
     }
 
     #[test]
