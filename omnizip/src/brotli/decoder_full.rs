@@ -539,16 +539,21 @@ pub(crate) fn read_tree_group(
 // ---------------------------------------------------------------------------
 
 /// Look up a dictionary reference and copy the transformed bytes into
-/// Resolve a static dictionary reference (RFC 7932 §10.4) via the
-/// shared `dictionary` module. Returns `Some(())` if the reference is
-/// valid; `None` if the word length or transform index is out of range.
-fn dictionary_lookup(
+/// `output` without exceeding `max_output`.
+fn dictionary_lookup_with_limit(
     output: &mut Vec<u8>,
     copy_len: u32,
     distance_code: i32,
     max_distance: u32,
-) -> Option<()> {
-    crate::brotli::dictionary::dictionary_lookup(output, copy_len, distance_code, max_distance)
+    max_output: usize,
+) -> Result<Option<()>, &'static str> {
+    crate::brotli::dictionary::dictionary_lookup_with_limit(
+        output,
+        copy_len,
+        distance_code,
+        max_distance,
+        max_output,
+    )
 }
 
 /// Decode a Huffman-coded metablock using the full RFC 7932 grammar
@@ -596,6 +601,7 @@ pub(crate) fn decode_compressed_metablock_full(
     ctx_in: (u8, u8),
     dist_rb: &mut [u32; 4],
     dist_rb_idx: &mut i32,
+    output_limit: Option<usize>,
 ) -> Result<(usize, Vec<u8>, (u8, u8)), &'static str> {
     let mut br = BitReader::new(data);
     br.set_bit_pos(bit_pos);
@@ -674,6 +680,7 @@ pub(crate) fn decode_compressed_metablock_full(
         ctx_in,
         dist_rb,
         dist_rb_idx,
+        output_limit,
     )
 }
 
@@ -699,6 +706,7 @@ pub(crate) fn decode_compressed_metablock_full_with_trees(
     ctx_in: (u8, u8),
     dist_rb: &mut [u32; 4],
     dist_rb_idx: &mut i32,
+    output_limit: Option<usize>,
 ) -> Result<(usize, Vec<u8>, (u8, u8)), &'static str> {
     let mut br = BitReader::new(data);
     br.set_bit_pos(bit_pos);
@@ -737,6 +745,7 @@ pub(crate) fn decode_compressed_metablock_full_with_trees(
         ctx_in,
         dist_rb,
         dist_rb_idx,
+        output_limit,
     )
 }
 
@@ -762,6 +771,7 @@ fn finish_metablock_decode(
     ctx_in: (u8, u8),
     dist_rb: &mut [u32; 4],
     dist_rb_idx: &mut i32,
+    output_limit: Option<usize>,
 ) -> Result<(usize, Vec<u8>, (u8, u8)), &'static str> {
     if let Ok(v) = std::env::var("BROTLI_DEC_AT") {
         let mut st = dec_stats();
@@ -1092,16 +1102,24 @@ fn finish_metablock_decode(
                 DICT_HITS.with(|c| c.borrow_mut().0 += 1);
                 DICT_HITS.with(|c| c.borrow_mut().1 += copy_len as u64);
             }
-            if dictionary_lookup(&mut output, copy_len as u32, distance as i32, max_distance)
-                .is_none()
-            {
-                if dict_debug {
-                    eprintln!(
-                        "DICT-FAIL copy_len={copy_len} distance={distance} max_distance={max_distance} pos={} wbits_max={max_backward_distance}",
-                        output_base + output.len()
-                    );
+            match dictionary_lookup_with_limit(
+                &mut output,
+                copy_len as u32,
+                distance as i32,
+                max_distance,
+                output_limit.unwrap_or(usize::MAX),
+            ) {
+                Ok(Some(())) => {}
+                Ok(None) => {
+                    if dict_debug {
+                        eprintln!(
+                            "DICT-FAIL copy_len={copy_len} distance={distance} max_distance={max_distance} pos={} wbits_max={max_backward_distance}",
+                            output_base + output.len()
+                        );
+                    }
+                    return Err("static dictionary not supported");
                 }
-                return Err("static dictionary not supported");
+                Err(e) => return Err(e),
             }
             // Compensate dist_rb_idx for implicit distance path (which
             // decremented idx; the dictionary path doesn't write back).
@@ -1111,6 +1129,11 @@ fn finish_metablock_decode(
         } else {
             if distance == 0 || distance as usize > prior_output.len() + output.len() {
                 return Err("invalid back-reference distance");
+            }
+            if let Some(limit) = output_limit {
+                if output.len().saturating_add(copy_len) > limit {
+                    return Err(crate::brotli::OUTPUT_LIMIT_ERROR);
+                }
             }
             if distance as usize <= output.len() {
                 let src = output.len() - distance as usize;

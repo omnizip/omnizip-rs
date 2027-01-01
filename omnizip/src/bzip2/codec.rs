@@ -30,7 +30,7 @@ use crate::bzip2::huffman::{
     build_code_lengths, huffman_decode, huffman_encode, CodeLengths, FreqTable,
 };
 use crate::bzip2::mtf::{mtf_decode, mtf_encode};
-use crate::bzip2::rle::{rle_decode, rle_encode};
+use crate::bzip2::rle::{rle_decode_with_limit, rle_encode};
 
 /// Minimum supported block size — Ruby `MIN_BLOCK_SIZE`.
 pub const MIN_BLOCK_SIZE: usize = 100_000;
@@ -142,7 +142,13 @@ impl Codec for Bzip2Codec {
             });
         }
 
-        let out = crate::bzip2::bz2::decompress::decompress_framed(compressed)?;
+        // Decode every concatenated member under the expected-length
+        // ceiling: the ceiling is enforced while each block decodes, not
+        // only after the whole stream has been materialized.
+        let out = crate::bzip2::bz2::decompress::decompress_multi_stream_with_limit(
+            compressed,
+            expected_us,
+        )?;
         if out.len() != expected_us {
             return Err(OmnizipError::LengthMismatch {
                 codec: CodecId::BZIP2,
@@ -212,10 +218,33 @@ impl crate::codecs::MemoryBudget for Bzip2Codec {
 /// file-level decoding goes through here instead of the exact-length
 /// [`Codec::decompress`].
 pub(crate) fn decompress_all_blocks(compressed: &[u8]) -> Result<Vec<u8>, OmnizipError> {
-    let mut out = Vec::with_capacity(compressed.len().saturating_mul(2));
+    decompress_all_blocks_with_limit(compressed, usize::MAX)
+}
+
+/// Like [`decompress_all_blocks`] but refuses to produce more than
+/// `max_output` bytes across all blocks. Each block's header is checked
+/// before allocation and the RLE1 expansion is capped during decode.
+pub(crate) fn decompress_all_blocks_with_limit(
+    compressed: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, OmnizipError> {
+    let mut out = Vec::with_capacity(compressed.len().saturating_mul(2).min(max_output));
     let mut cursor = 0usize;
     while cursor < compressed.len() {
-        let (block, consumed) = decode_block(&compressed[cursor..])?;
+        let remaining = max_output.saturating_sub(out.len());
+        let (block, consumed) = decode_block(&compressed[cursor..], remaining)?;
+        if consumed == 0 || consumed > compressed.len() - cursor {
+            return Err(OmnizipError::DecodeFailed {
+                codec: CodecId::BZIP2,
+                reason: "bzip2: block decoder made no progress".into(),
+            });
+        }
+        if out.len().saturating_add(block.len()) > max_output {
+            return Err(OmnizipError::DecodeFailed {
+                codec: CodecId::BZIP2,
+                reason: format!("bzip2: output exceeds the {max_output}-byte limit"),
+            });
+        }
         out.extend_from_slice(&block);
         cursor += consumed;
     }
@@ -328,10 +357,11 @@ fn encode_block(block: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&bitstream);
 }
 
-/// Decode a single block starting at the beginning of `buf`.
+/// Decode a single legacy-container block starting at the beginning of
+/// `buf`, refusing to produce more than `max_output` bytes.
 ///
 /// Returns `(decoded_bytes, bytes_consumed)`.
-fn decode_block(buf: &[u8]) -> Result<(Vec<u8>, usize), OmnizipError> {
+fn decode_block(buf: &[u8], max_output: usize) -> Result<(Vec<u8>, usize), OmnizipError> {
     let mut pos = 0usize;
 
     let crc = read_u32(buf, &mut pos)?;
@@ -351,6 +381,42 @@ fn decode_block(buf: &[u8]) -> Result<(Vec<u8>, usize), OmnizipError> {
     let bitstream_len = read_u32(buf, &mut pos)? as usize;
     let bitstream = read_bytes(buf, &mut pos, bitstream_len)?;
 
+    if original_len > max_output {
+        return Err(OmnizipError::DecodeFailed {
+            codec: CodecId::BZIP2,
+            reason: format!("bzip2: output exceeds the {max_output}-byte limit"),
+        });
+    }
+    // Bound the Huffman allocation by what the bitstream can actually
+    // encode (every symbol consumes at least one bit) and by the
+    // RLE1-encoded block size (at most 5/4 of the original block).
+    if rle_len > bitstream.len().saturating_mul(8) {
+        return Err(OmnizipError::DecodeFailed {
+            codec: CodecId::BZIP2,
+            reason: format!(
+                "rle length {rle_len} exceeds bitstream capacity {}",
+                bitstream.len().saturating_mul(8)
+            ),
+        });
+    }
+    let rle_max = original_len
+        .saturating_mul(5)
+        .div_ceil(4)
+        .saturating_add(16);
+    if rle_len > rle_max {
+        return Err(OmnizipError::DecodeFailed {
+            codec: CodecId::BZIP2,
+            reason: format!("rle length {rle_len} exceeds block bound {rle_max}"),
+        });
+    }
+    let original_max = rle_len.saturating_mul(52).saturating_add(16);
+    if original_len > original_max {
+        return Err(OmnizipError::DecodeFailed {
+            codec: CodecId::BZIP2,
+            reason: format!("original length {original_len} exceeds block bound {original_max}"),
+        });
+    }
+
     // Reverse pipeline.
     let rle_data = huffman_decode(bitstream, &lengths, rle_len, padding).map_err(|e| {
         OmnizipError::DecodeFailed {
@@ -359,10 +425,11 @@ fn decode_block(buf: &[u8]) -> Result<(Vec<u8>, usize), OmnizipError> {
         }
     })?;
 
-    let mtf_data = rle_decode(&rle_data).map_err(|e| OmnizipError::DecodeFailed {
-        codec: CodecId::BZIP2,
-        reason: format!("rle decode failed: {e}"),
-    })?;
+    let mtf_data =
+        rle_decode_with_limit(&rle_data, original_len).map_err(|e| OmnizipError::DecodeFailed {
+            codec: CodecId::BZIP2,
+            reason: format!("rle decode failed: {e}"),
+        })?;
 
     let bwt_data = mtf_decode(&mtf_data);
 

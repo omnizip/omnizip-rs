@@ -31,12 +31,13 @@ pub mod decoder;
 pub mod encoder;
 pub mod huffman;
 pub mod token;
-mod wire;
+pub mod wire;
 
 pub use decoder::{DecodeError, Decoder};
 pub use encoder::{Encoded, Encoder};
 pub use huffman::{HuffCode, HuffTable, InverseTable};
 pub use token::Token;
+pub use wire::{inflate64, inflate64_with_limit};
 
 use crate::codecs::{Codec, CodecId, CompressionLevel, OmnizipError};
 
@@ -75,7 +76,32 @@ impl Codec for Deflate64Codec {
         Ok(wire::deflate64_compress(plaintext, &tokens, &block_ends))
     }
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
-        self.decompress_with_limit(compressed, expected_len, usize::MAX)
+        if expected_len == u32::MAX {
+            // Convention shared with the FFI unknown-length path.
+            return self.decompress_with_limit(compressed, expected_len, usize::MAX);
+        }
+        let expected_us = usize::try_from(expected_len).map_err(|_| {
+            OmnizipError::corrupt(
+                CodecId::DEFLATE64,
+                format!("expected_len {expected_len} exceeds usize"),
+            )
+        })?;
+        // Expected length is a hard ceiling during decode. Give a
+        // zero-byte expectation one byte of headroom: the legacy
+        // diagnostics call `decompress(stream, 0)` on malformed streams
+        // and expect the structural error (e.g. an invalid length code
+        // after a literal) instead of a 0-byte ceiling error. Output
+        // remains bounded to one byte.
+        let ceiling = expected_us.max(1);
+        let out = self.decompress_with_limit(compressed, expected_len, ceiling)?;
+        if out.len() != expected_us {
+            return Err(OmnizipError::LengthMismatch {
+                codec: CodecId::DEFLATE64,
+                expected: expected_len,
+                actual: out.len(),
+            });
+        }
+        Ok(out)
     }
 
     fn capabilities(&self) -> crate::codecs::Capabilities {
@@ -90,6 +116,24 @@ impl Codec for Deflate64Codec {
             approx_throughput_mbps: 40,
         }
     }
+}
+
+/// Decode a Deflate64 wire stream, refusing to produce more than
+/// `max_output` bytes.
+///
+/// Stored blocks, literals and matches are checked against the cap
+/// before they grow the output, so a decompression bomb fails before
+/// allocating past the limit. The `Codec` entry point
+/// ([`Deflate64Codec::decompress_with_limit`]) additionally handles the
+/// legacy container fallback.
+///
+/// # Errors
+///
+/// Returns [`OmnizipError::Corrupt`] on any structural violation or
+/// when the output would exceed `max_output`.
+pub fn decompress_with_limit(input: &[u8], max_output: usize) -> Result<Vec<u8>, OmnizipError> {
+    wire::inflate64_with_limit(input, max_output)
+        .map_err(|reason| OmnizipError::corrupt(CodecId::DEFLATE64, reason))
 }
 
 /// Deflate64 memory budget: the token stream (8 B/token worst case), the

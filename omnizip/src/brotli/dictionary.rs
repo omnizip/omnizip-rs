@@ -274,39 +274,64 @@ fn to_upper_case(p: &mut [u8]) -> usize {
 /// dictionary (they require `transforms->params`, which is NULL for the
 /// default dictionary), so we skip them.
 pub fn transform_dictionary_word(dst: &mut Vec<u8>, word: &[u8], transform_idx: usize) -> usize {
+    transform_dictionary_word_capped(dst, word, transform_idx, usize::MAX)
+        .expect("unbounded dictionary transform cannot exceed the limit")
+}
+
+/// Capped [`transform_dictionary_word`]: computes the transformed length
+/// before appending, so a bounded decode rejects an over-cap result
+/// without ever growing `dst` past `max_output`.
+fn transform_dictionary_word_capped(
+    dst: &mut Vec<u8>,
+    word: &[u8],
+    transform_idx: usize,
+    max_output: usize,
+) -> Result<usize, &'static str> {
     let start = dst.len();
     let (prefix_idx, transform_type, suffix_idx) = TRANSFORM_DATA[transform_idx];
 
-    // Append prefix.
-    if prefix_idx != 49 {
+    let prefix: &[u8] = if prefix_idx != 49 {
         let p_start = PREFIX_SUFFIX_MAP[prefix_idx as usize] as usize;
         let p_len = PREFIX_SUFFIX[p_start] as usize;
-        dst.extend_from_slice(&PREFIX_SUFFIX[p_start + 1..p_start + 1 + p_len]);
-    }
-
-    // Apply transform to the word body.
-    let body_start = dst.len();
-    let t = transform_type;
+        &PREFIX_SUFFIX[p_start + 1..p_start + 1 + p_len]
+    } else {
+        &[]
+    };
 
     // Determine effective word slice (omit-first/last transforms trim it).
-    let (word_slice, body_offset): (&[u8], usize) = if t <= TRANSFORM_OMIT_LAST_9 {
+    let t = transform_type;
+    let word_slice: &[u8] = if t <= TRANSFORM_OMIT_LAST_9 {
         // OmitLastN: drop last t bytes (t in 1..=9; t == 0 means Identity).
         let drop = t as usize;
         let end = word.len().saturating_sub(drop);
-        (word[..end.min(word.len())].as_ref(), 0)
+        &word[..end.min(word.len())]
     } else if (TRANSFORM_OMIT_FIRST_1..=TRANSFORM_OMIT_FIRST_9).contains(&t) {
         // OmitFirstN: drop first (t - 11) bytes.
         let skip = (t - (TRANSFORM_OMIT_FIRST_1 - 1)) as usize;
         if word.len() <= skip {
-            (&[][..], 0)
+            &[]
         } else {
-            (word[skip..].as_ref(), 0)
+            &word[skip..]
         }
     } else {
-        (word, 0)
+        word
     };
-    let _ = body_offset;
 
+    let suffix: &[u8] = if suffix_idx != 49 {
+        let s_start = PREFIX_SUFFIX_MAP[suffix_idx as usize] as usize;
+        let s_len = PREFIX_SUFFIX[s_start] as usize;
+        &PREFIX_SUFFIX[s_start + 1..s_start + 1 + s_len]
+    } else {
+        &[]
+    };
+
+    let total = prefix.len() + word_slice.len() + suffix.len();
+    if start.checked_add(total).is_none_or(|end| end > max_output) {
+        return Err(crate::brotli::OUTPUT_LIMIT_ERROR);
+    }
+
+    dst.extend_from_slice(prefix);
+    let body_start = dst.len();
     dst.extend_from_slice(word_slice);
     let body_len = word_slice.len();
 
@@ -329,14 +354,8 @@ pub fn transform_dictionary_word(dst: &mut Vec<u8>, word: &[u8], transform_idx: 
         _ => {}
     }
 
-    // Append suffix.
-    if suffix_idx != 49 {
-        let s_start = PREFIX_SUFFIX_MAP[suffix_idx as usize] as usize;
-        let s_len = PREFIX_SUFFIX[s_start] as usize;
-        dst.extend_from_slice(&PREFIX_SUFFIX[s_start + 1..s_start + 1 + s_len]);
-    }
-
-    dst.len() - start
+    dst.extend_from_slice(suffix);
+    Ok(dst.len() - start)
 }
 
 /// Resolve a static dictionary reference and append the resulting bytes
@@ -364,6 +383,24 @@ pub fn dictionary_lookup(
     distance_code: i32,
     max_distance: u32,
 ) -> Option<()> {
+    dictionary_lookup_with_limit(output, copy_len, distance_code, max_distance, usize::MAX)
+        .ok()
+        .flatten()
+}
+
+/// Like [`dictionary_lookup`] but refuses to append past `max_output`
+/// bytes of `output`.
+///
+/// Returns `Ok(None)` for an invalid dictionary reference and
+/// `Err(OUTPUT_LIMIT_ERROR)` when the transformed word would exceed
+/// `max_output` (checked before any bytes are appended).
+pub(crate) fn dictionary_lookup_with_limit(
+    output: &mut Vec<u8>,
+    copy_len: u32,
+    distance_code: i32,
+    max_distance: u32,
+    max_output: usize,
+) -> Result<Option<()>, &'static str> {
     // Cached: `dictionary_lookup` runs per dictionary match and the
     // bare `std::env::var` takes the global environ lock every call.
     static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -373,7 +410,7 @@ pub fn dictionary_lookup(
         if dbg {
             eprintln!("DICT-REJ copy_len={copy_len}");
         }
-        return None;
+        return Ok(None);
     }
     let len = copy_len as usize;
     let shift = SIZE_BITS_BY_LENGTH[len];
@@ -381,7 +418,7 @@ pub fn dictionary_lookup(
         if dbg {
             eprintln!("DICT-REJ shift0 len={len}");
         }
-        return None;
+        return Ok(None);
     }
 
     let address = i64::from(distance_code) - i64::from(max_distance) - 1;
@@ -389,7 +426,7 @@ pub fn dictionary_lookup(
         if dbg {
             eprintln!("DICT-REJ addr<0 dc={distance_code} maxd={max_distance}");
         }
-        return None;
+        return Ok(None);
     }
     let address = address as usize;
 
@@ -401,7 +438,7 @@ pub fn dictionary_lookup(
         if dbg {
             eprintln!("DICT-REJ transform_idx={transform_idx} >= {NUM_TRANSFORMS} (dc={distance_code} maxd={max_distance} len={len})");
         }
-        return None;
+        return Ok(None);
     }
 
     let offset = OFFSETS_BY_LENGTH[len] as usize + word_idx * len;
@@ -409,12 +446,12 @@ pub fn dictionary_lookup(
         if dbg {
             eprintln!("DICT-REJ offset oob");
         }
-        return None;
+        return Ok(None);
     }
 
     let word = &DICTIONARY_DATA[offset..offset + len];
     let before = output.len();
-    transform_dictionary_word(output, word, transform_idx);
+    transform_dictionary_word_capped(output, word, transform_idx, max_output)?;
     if std::env::var_os("BROTLI_DICT_WORD").is_some() {
         eprintln!(
             "DICTWORD word={:?} wl={len} transform={transform_idx} produced={:?}",
@@ -427,10 +464,10 @@ pub fn dictionary_lookup(
         // "if (len == 0 && s->distance_code <= 120) { return FAILURE; }"
         // The decoder rejects length-0 dictionary results.
         if distance_code <= 120 {
-            return None;
+            return Ok(None);
         }
     }
-    Some(())
+    Ok(Some(()))
 }
 
 /// First-4-bytes bucket index over the identity-transform words of

@@ -32,6 +32,49 @@ pub(crate) mod window;
 
 use crate::codecs::{Capabilities, Codec, CodecId, CompressionLevel, OmnizipError};
 
+/// Error returned when a bounded Brotli decode would exceed `max_output`.
+pub(crate) const OUTPUT_LIMIT_ERROR: &str = "brotli: output exceeds the max_output limit";
+
+/// Decode a Brotli stream (RFC 7932) without an output ceiling.
+pub use decoder::{decode, decode_with_limit};
+
+/// Decode a Brotli stream, mapping malformed-input failures to
+/// [`OmnizipError`].
+///
+/// # Errors
+///
+/// Returns [`OmnizipError::DecodeFailed`] on malformed or truncated input.
+pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, OmnizipError> {
+    decompress_inner(compressed, None)
+}
+
+/// Decode a Brotli stream, refusing to produce more than `max_output`
+/// bytes. Decoding aborts as soon as the next metablock or copy would
+/// exceed the cap, before it allocates or appends past the limit.
+///
+/// # Errors
+///
+/// Returns [`OmnizipError::DecodeFailed`] on malformed or truncated
+/// input, or when the output would exceed `max_output`.
+pub fn decompress_with_limit(
+    compressed: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, OmnizipError> {
+    decompress_inner(compressed, Some(max_output))
+}
+
+fn decompress_inner(compressed: &[u8], max_output: Option<usize>) -> Result<Vec<u8>, OmnizipError> {
+    let decoded = match max_output {
+        Some(cap) => decoder::decode_with_limit(compressed, cap),
+        None => decoder::decode(compressed),
+    }
+    .map_err(|e| OmnizipError::DecodeFailed {
+        codec: CodecId::BROTLI,
+        reason: format!("brotli decode failed: {e}"),
+    })?;
+    Ok(decoded)
+}
+
 /// Brotli quality 11 (the reference encoder's maximum).
 const DEFAULT_QUALITY: i32 = 11;
 
@@ -229,9 +272,11 @@ impl Codec for BrotliCodec {
             codec: CodecId::BROTLI,
             reason: format!("expected_len {expected_len} exceeds usize"),
         })?;
-        let decoded = decoder::decode(compressed).map_err(|e| OmnizipError::DecodeFailed {
-            codec: CodecId::BROTLI,
-            reason: format!("brotli decode failed: {e}"),
+        let decoded = decoder::decode_with_limit(compressed, expected_us).map_err(|e| {
+            OmnizipError::DecodeFailed {
+                codec: CodecId::BROTLI,
+                reason: format!("brotli decode failed: {e}"),
+            }
         })?;
         if decoded.len() != expected_us {
             return Err(OmnizipError::LengthMismatch {

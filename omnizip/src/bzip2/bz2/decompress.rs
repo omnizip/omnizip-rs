@@ -11,7 +11,7 @@ use super::crc32::crc32;
 use super::BLOCK_MAGIC;
 use super::EOS_MAGIC;
 use crate::bzip2::bwt::bwt_decode;
-use crate::bzip2::rle::rle_decode;
+use crate::bzip2::rle::rle_decode_with_limit;
 use crate::codecs::{CodecId, OmnizipError};
 
 const GROUP_SIZE: usize = 50;
@@ -354,7 +354,8 @@ pub fn decompress_one_stream_with_limit(
             return Err(err(format!("bad block magic {magic:012X}")));
         }
 
-        let (data, block_crc) = decode_block_after_magic(&mut r)?;
+        let (data, block_crc) =
+            decode_block_after_magic_with_limit(&mut r, max_output.saturating_sub(out.len()))?;
         combined = combined.rotate_left(1) ^ block_crc;
         if out.len().saturating_add(data.len()) > max_output {
             return Err(err(format!(
@@ -374,6 +375,16 @@ pub fn decompress_one_stream_with_limit(
 /// [`Bz2Reader`](crate::bzip2::streaming::Bz2Reader).
 pub(crate) fn decode_block_after_magic<B: BitInput>(
     r: &mut B,
+) -> Result<(Vec<u8>, u32), OmnizipError> {
+    decode_block_after_magic_with_limit(r, usize::MAX)
+}
+
+/// Like [`decode_block_after_magic`] but bounds the RLE1 output to
+/// `max_output` bytes (checked before each expansion), so a
+/// decompression bomb stops at the caller's ceiling.
+pub(crate) fn decode_block_after_magic_with_limit<B: BitInput>(
+    r: &mut B,
+    max_output: usize,
 ) -> Result<(Vec<u8>, u32), OmnizipError> {
     let block_crc = r.read_bits(32)?;
     let randomised = r.read_bit()?;
@@ -487,7 +498,7 @@ pub(crate) fn decode_block_after_magic<B: BitInput>(
     let mtf = symbols_to_mtf_with_limit(&symbols, n_in_use, MAX_BLOCK_BYTES)?;
     let bwt = mtf_decode_seeded(&mtf, &sequence);
     let block = bwt_decode(&bwt, orig_ptr as u32).map_err(|e| err(format!("bwt: {e}")))?;
-    let data = rle_decode(&block).map_err(|e| err(format!("rle1: {e}")))?;
+    let data = rle_decode_with_limit(&block, max_output).map_err(|e| err(format!("rle1: {e}")))?;
     if crc32(&data) != block_crc {
         return Err(err(format!(
             "block CRC mismatch: stored {block_crc:08X}, computed {:08X}",
@@ -507,10 +518,34 @@ pub(crate) fn decode_block_after_magic<B: BitInput>(
 /// [`OmnizipError::DecodeFailed`] on any malformed structure or CRC
 /// mismatch, or on trailing garbage.
 pub fn decompress_multi_stream(input: &[u8]) -> Result<Vec<u8>, OmnizipError> {
+    decompress_multi_stream_with_limit(input, usize::MAX)
+}
+
+/// Like [`decompress_multi_stream`] but refuses to produce more than
+/// `max_output` bytes across all members.
+///
+/// # Errors
+///
+/// [`OmnizipError::DecodeFailed`] on any malformed structure, CRC
+/// mismatch, trailing garbage, or when the combined output would exceed
+/// `max_output`.
+pub fn decompress_multi_stream_with_limit(
+    input: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, OmnizipError> {
     let mut out = Vec::new();
     let mut rest = input;
     while !rest.is_empty() {
-        let (part, consumed) = decompress_one_stream(rest)?;
+        let remaining = max_output.saturating_sub(out.len());
+        let (part, consumed) = decompress_one_stream_with_limit(rest, remaining)?;
+        if consumed == 0 || consumed > rest.len() {
+            return Err(err("bzip2: multi-stream decoder made no progress"));
+        }
+        if out.len().saturating_add(part.len()) > max_output {
+            return Err(err(format!(
+                "bzip2: output exceeds the {max_output}-byte limit"
+            )));
+        }
         out.extend_from_slice(&part);
         rest = &rest[consumed..];
     }
@@ -718,7 +753,7 @@ mod stage_tests {
             assert_eq!(back_bwt, bwt, "bwt mismatch");
             let back_rle1 = bwt_decode(&back_bwt, pi).unwrap();
             assert_eq!(&back_rle1, &rle1, "bwt inverse mismatch");
-            let back = rle_decode(&back_rle1).unwrap();
+            let back = rle_decode_with_limit(&back_rle1, usize::MAX).unwrap();
             assert_eq!(&back, input, "rle1 inverse mismatch");
         }
     }

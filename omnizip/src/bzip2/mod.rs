@@ -39,14 +39,19 @@ pub mod streaming;
 pub use codec::{Bzip2Codec, Bzip2Compressor};
 pub use streaming::{Bz2Reader, Bzip2StreamingDecoder};
 
-/// Decompress a `.bz2` stream whose output length is not known a
-/// priori (file-level decoding; multi-block concatenation included).
-///
-/// # Errors
-///
-/// Returns [`OmnizipError`] on malformed blocks or CRC mismatch.
+/// Re-exported wire-format member decoders: single-member, multi-stream
+/// (concatenated `.bz2` members), and their bounded variants. All
+/// report how many input bytes the decoded member consumed.
+pub use bz2::decompress::{
+    decompress_multi_stream, decompress_multi_stream_with_limit, decompress_one_stream,
+    decompress_one_stream_with_limit,
+};
+
 /// Decompress a `.bz2` wire-format stream (single member) produced by
 /// [`compress_framed`] or any bzip2 tool.
+///
+/// Multi-member (concatenated) files are decoded by
+/// [`decompress_multi_stream`].
 ///
 /// # Errors
 ///
@@ -57,7 +62,9 @@ pub fn decompress_framed(input: &[u8]) -> Result<Vec<u8>, crate::codecs::Omnizip
 }
 
 /// Like [`decompress_framed`] but refuses to produce more than
-/// `max_output` bytes (bounded archive reads; see [`zip`](crate::zip)).
+/// `max_output` bytes. The cap is enforced while each block decodes
+/// (RLE1 expansion is checked before it grows), so a bomb fails without
+/// materializing past the limit.
 ///
 /// # Errors
 ///
@@ -70,8 +77,34 @@ pub fn decompress_framed_with_limit(
     bz2::decompress::decompress_one_stream_with_limit(input, max_output).map(|(out, _)| out)
 }
 
+/// Decompress a legacy (pre-wire-format, Ruby-compatible) bzip2
+/// container with no caller-side length ceiling.
+///
+/// Standard `.bz2` streams are decoded by [`decompress_framed`] /
+/// [`decompress_multi_stream`]; this entry point exists for the legacy
+/// block container emitted by [`Bzip2Codec::compress_with_block_size`].
+///
+/// # Errors
+///
+/// Returns [`omnizip::codecs::OmnizipError`] on malformed blocks or CRC
+/// mismatch.
 pub fn decompress_unknown_len(compressed: &[u8]) -> Result<Vec<u8>, crate::codecs::OmnizipError> {
     codec::decompress_all_blocks(compressed)
+}
+
+/// Like [`decompress_unknown_len`] but refuses to produce more than
+/// `max_output` bytes across all blocks. Each block header is checked
+/// before allocation and RLE1 expansion is capped during decode.
+///
+/// # Errors
+///
+/// Returns [`omnizip::codecs::OmnizipError`] on malformed blocks, CRC
+/// mismatch, or when the output would exceed `max_output`.
+pub fn decompress_unknown_len_with_limit(
+    compressed: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, crate::codecs::OmnizipError> {
+    codec::decompress_all_blocks_with_limit(compressed, max_output)
 }
 
 // Re-export the pipeline stages so downstream crates/tests can exercise them
