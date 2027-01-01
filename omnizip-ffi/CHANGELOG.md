@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Expose LZ4 and LZ4HC through the omnizip-ffi codec dispatch by @[object]
+
+### Other
+
 - Harden extraction policy: entry count, ratio grace, collisions, shared budget by @[object]
 
 ### Fixed
