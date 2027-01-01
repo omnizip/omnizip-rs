@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(&MAGIC_BYTES[4..8], &32u32.to_le_bytes());
         assert_eq!(DczHeader::parse(&bytes).unwrap(), header);
         assert!(header.matches_dictionary(b"abc"));
-        assert!(!header.matches_dictionary(b"abd"));
+        assert!(!header.matches_dictionary(b"abc"));
     }
 
     #[test]
