@@ -32,7 +32,7 @@ pub enum ZipMethod {
 }
 
 impl ZipMethod {
-    const fn code(self) -> u16 {
+    pub(crate) const fn code(self) -> u16 {
         match self {
             Self::Store => METHOD_STORE,
             Self::Deflate => METHOD_DEFLATE,
@@ -46,7 +46,7 @@ impl ZipMethod {
         }
     }
 
-    fn version_needed(self) -> u16 {
+    pub(crate) fn version_needed(self) -> u16 {
         match self {
             Self::Store | Self::Deflate => VERSION_DEFAULT,
             Self::Deflate64 => VERSION_DEFLATE64,
@@ -95,8 +95,8 @@ pub struct ZipWriter {
 
 /// Fixed DOS timestamp for deterministic packages: 1980-01-01 00:00:00
 /// (`dos_time = 0`, `dos_date = 0x21`), the DOS epoch.
-const PACKAGE_DOS_TIME: u16 = 0;
-const PACKAGE_DOS_DATE: u16 = 0x21;
+pub(crate) const PACKAGE_DOS_TIME: u16 = 0;
+pub(crate) const PACKAGE_DOS_DATE: u16 = 0x21;
 
 impl ZipWriter {
     #[must_use]
@@ -374,7 +374,7 @@ impl Default for ZipWriter {
 
 /// DOS date/time from a unix timestamp (local-independent: the Ruby
 /// used local Time; determinism requires the UTC calendar).
-fn dos_datetime(unix: u64) -> (u16, u16) {
+pub(crate) fn dos_datetime(unix: u64) -> (u16, u16) {
     let days = unix / 86_400;
     let secs = unix % 86_400;
     let (year, month, day) = civil_from_days(days as i64);
@@ -403,7 +403,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// OCF / IDML require the `mimetype` body to be the exact media-type
 /// bytes: non-empty, visible ASCII, no whitespace or trailing newline.
-fn validate_mimetype_bytes(data: &[u8]) -> Result<(), ArchiveError> {
+pub(crate) fn validate_mimetype_bytes(data: &[u8]) -> Result<(), ArchiveError> {
     if data.is_empty() {
         return Err(ArchiveError::InvalidArchive(
             "package mimetype must not be empty".into(),

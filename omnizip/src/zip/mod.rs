@@ -22,6 +22,16 @@
 //! package API — see `docs/zip-packages.md` for the full contract and
 //! the Arrolio / IDML / EPUB examples.
 //!
+//! # Bounded writes
+//!
+//! [`ZipStreamWriter`] is the bounded-memory streaming counterpart of
+//! [`ZipWriter`]: it writes local headers and streams Store/Deflate
+//! payloads directly to any `Write + Seek` sink, patches CRC-32 and sizes
+//! in place (no data descriptors), retains only per-entry central-
+//! directory metadata, and writes the central directory at `finish`.
+//! Deterministic normalization and package mode (stored-first
+//! `mimetype`) match [`ZipWriter`]. See `docs/zip-packages.md`.
+//!
 //! # Bounded reads
 //!
 //! [`ZipReader::from_bytes_with_policy`] /
@@ -37,12 +47,14 @@
 
 pub mod aes;
 mod reader;
-mod writer;
+mod stream_writer;
+pub(crate) mod writer;
 pub mod zee;
 pub mod zipcrypto;
 
 pub(crate) use reader::EntryStreamError;
 pub use reader::{ZipEntryStream, ZipReader, ZipStreamReader};
+pub use stream_writer::ZipStreamWriter;
 pub use writer::{parallel_create, ZipMethod, ZipWriter};
 
 /// Media type stored in the first, uncompressed `mimetype` entry of an

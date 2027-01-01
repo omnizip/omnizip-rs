@@ -140,6 +140,77 @@ checks) and violations return `Error::Archive(ArchiveError::Security)`.
 contract and boundaries (non-STORE/DEFLATE ZIP methods use the buffered
 decoder; no recursive nesting) are in
 [`docs/EXTRACTION-SECURITY.md`](docs/EXTRACTION-SECURITY.md).
+### Streaming TAR / ZIP writers (bounded memory)
+
+`TarWriter` / `ZipWriter` build archives in memory (`finish_bytes`). For
+large or unbounded inputs, the synchronous streaming writers emit each
+entry as it is added and never retain the archive image:
+
+```rust
+use omnizip::archive_core::{ArchiveWriter, NewEntry, WriteOptions};
+use omnizip::tar::TarStreamWriter;
+use omnizip::zip::{ZipMethod, ZipStreamWriter};
+use std::fs::File;
+
+let opts = WriteOptions::deterministic();
+
+// TAR: header, body and padding go straight to the sink; finish writes
+// the two zero blocks and flushes.
+let mut tar = TarStreamWriter::new(File::create("out.tar")?);
+tar.add_file(&NewEntry::file("hello.txt", &opts), b"hello", &opts)?;
+let mut reader = File::open("big.bin")?;
+let size = reader.metadata()?.len();
+tar.add_file_stream(&NewEntry::file("big.bin", &opts), size, &mut reader, &opts)?;
+tar.finish()?;
+
+// ZIP: local header + streamed Store/Deflate payload; CRC/sizes are
+// patched in place via Seek (no data descriptors). finish writes the
+// central directory and EOCD.
+let mut zip = ZipStreamWriter::create(std::path::Path::new("out.zip"))?;
+zip.add_file(&NewEntry::file("hello.txt", &opts), b"hello", &opts)?;
+let mut reader = File::open("big.bin")?;
+zip.add_file_stream(&NewEntry::file("big.bin", &opts), size, &mut reader, &opts)?;
+zip.finish()?;
+
+// Deterministic OCF/IDML package in streaming mode (stored-first mimetype).
+let mut epub = ZipStreamWriter::create_package(std::path::Path::new("book.epub"))?;
+epub.add_epub_mimetype()?;
+epub.add_package_file("META-INF/container.xml", b"<container/>")?;
+epub.add_package_file_with_method("OEBPS/cover.png", b"png", ZipMethod::Store)?;
+epub.finish()?;
+```
+
+Memory contract:
+
+- `TarStreamWriter<W: Write>` holds no archive state: each add writes
+  the ustar/GNU-long-name header, body and 512-byte padding immediately;
+  `add_file_stream` reads exactly the declared size through a fixed
+  64 KiB copy buffer; `finish` writes the two zero blocks and flushes.
+  Output is byte-identical to `TarWriter` for the same calls and
+  `WriteOptions`. Sparse entries and sizes beyond the ustar octal field
+  are rejected.
+- `ZipStreamWriter<W: Write + Seek>` holds `O(entries)` central-
+  directory metadata plus a 64 KiB copy buffer and the Deflate encoder's
+  bounded window/pending-block state; no entry payload or archive image
+  is retained. Local headers are patched in place (CRC-32, sizes), so
+  no data descriptors are emitted. Output is byte-identical to
+  `ZipWriter` for Store/Deflate payloads, per-entry methods, metadata
+  normalization, directories/symlinks/hard links and deterministic
+  package mode (stored-first `mimetype`). Supported payload methods are
+  `ZipMethod::Store` and `ZipMethod::Deflate`; encryption is not offered.
+  A Deflate entry declared below 4 GiB whose compressed size crosses the
+  ZIP64 threshold is rejected; declared sizes >= 4 GiB reserve local
+  ZIP64 extras up front.
+- Failure semantics: any IO, stream, encoder or streaming validation
+  error poisons the writer; later adds and `finish` return an error, and
+  `finish` never emits a trailer/central directory over partial data.
+  `add_file_stream` reads exactly `size` bytes and leaves any following
+  reader bytes untouched; a short reader is an error. `open` /
+  `open_package` truncate an existing file; `create` / `create_package`
+  create or truncate. Partial files are left for the caller to discard.
+
+The full package/streaming contract and limitations are in
+[`docs/zip-packages.md`](docs/zip-packages.md).
 
 ### Zstandard seekable, patch-from and `dcz`
 
@@ -200,9 +271,11 @@ omnizip = { version = "0.21", features = ["tokio"] }
   / `AsyncWriteAdapter` wrap, for example, `TarStreamReader` over
   in-memory bytes, `ZipEntryStream` from a `ZipStreamReader`, or the
   synchronous `GzipWriter`. These are in-memory / CPU-bound adapters;
-  TAR and ZIP streaming readers take synchronous sources, and TAR/ZIP
-  writers are in-memory builders (`finish_bytes`) with no async writer
-  adapter.
+  TAR and ZIP provide synchronous streaming readers and writers
+  (`TarStreamReader`, `ZipStreamReader`, `TarStreamWriter`,
+  `ZipStreamWriter`) over `std::io::{Read, Write, Seek}`, and there is
+  no async archive-writer adapter (ZIP's in-place header patch requires
+  `Seek`).
 - **Blocking-pool helpers** — `BlockingReader` / `BlockingWriter` move a
   blocking `std::io::Read` / `Write` handle (e.g. `std::fs::File`) to one
   `tokio::task::spawn_blocking` worker; `spawn_blocking_io` runs a
