@@ -178,7 +178,7 @@ fn check_zip(path: &Path) {
     let mut file = File::open(path).expect("open zip");
     file.seek(SeekFrom::Start(0)).expect("seek");
     let mut reader = ZipStreamReader::new(file).expect("zip reader");
-    let entries = reader.entries().expect("zip entries");
+    let entries = reader.entries();
     assert_eq!(entries[0].name, "big.bin");
     assert_eq!(entries[0].size, Some(SIZE));
     let mut stream = reader.open_entry(0).expect("open zip entry");
