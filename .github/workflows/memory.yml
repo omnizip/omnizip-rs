@@ -1,0 +1,43 @@
+name: Memory Regression
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  memory-gates:
+    name: Memory gates (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: memory-${{ matrix.os }}
+
+      - name: Bounded streaming extraction RSS gate
+        run: cargo test -p omnizip --no-default-features --features extraction --test extraction_streaming_memory -- --nocapture
+
+      - name: Bounded streaming writer RSS gate
+        run: cargo test -p omnizip --no-default-features --features tar,zip --test streaming_writers_memory -- --nocapture
+
+      - name: Codec capability and memory-budget coverage gate
+        run: cargo test -p omnizip --test codec_capabilities
