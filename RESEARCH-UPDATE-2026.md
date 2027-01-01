@@ -7,7 +7,7 @@
 
 ## Part 1: Latest Research (2022–2026)
 
-### 1.1 Hutter Prize — Current SOTA
+### 1.1 Hutter Prize — Current Leader
 
 **fx2-cmix** (October 2024, Kaido Orav & Byron Knoll) remains the leader
 on the 1GB enwik8 benchmark at ~111 MB compressed. Key innovations:

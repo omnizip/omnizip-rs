@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Use a library-matched Rust helper for determinism matrix vectors by @[object]
 - Fix zero-run regression test inputs to match the clamped-refill hang by @[object]
 - Use explicit format arguments in zstd table error messages by @[object]
-- Harden Zstd 1.6 decoder paths and document SOTA 2027 review by @[object]
+- Harden Zstd 1.6 decoder paths and document the Zstd 1.6 / 2027 decoder-hardening review by @[object]
 - Harden header arithmetic and OLE directory walk against crafted archives by @[object]
 - Fuzz archive parsers and extraction walker; add hostile-corpus regressions by @[object]
 - Import ArchiveWriter trait in extraction policy tests by @[object]
