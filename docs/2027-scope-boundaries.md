@@ -154,7 +154,7 @@ FLAC and Zstd; learned codecs and new large parsers need benchmarks showing a
 deployment-relevant advantage and a maintenance owner. The ratio-frontier
 research is tracked as a follow-up rather than merged without evidence.
 
-### Codec tranche `#1033` (Zstandard items implemented; bzip3 and LZFSE evaluated/deferred)
+### Codec tranche `#1033` (Zstandard items and bzip3 implemented; LZFSE deferred)
 
 The Zstandard items from `#993` were adopted and implemented in pure safe
 Rust (no external tool at runtime, deterministic output); the full design,
@@ -188,18 +188,21 @@ boundaries and evaluation evidence live in
   so `zstd`-only builds keep their minimal dependency set. Boundary: wire
   framing only — HTTP negotiation headers (`Accept-Encoding`,
   `Available-Dictionary`, `Dictionary-ID`) and `dcb` are out of scope.
-- **LZFSE and bzip3**: evaluated and explicitly deferred for this pass. No
-  module, Cargo feature, `CodecId`, stub or placeholder was added (no fake
-  support). Evidence: LZFSE's reference is ~5,000 lines of C code with no
-  standalone prose format spec (BSD-3-Clause; estimated 3,000–4,300 Rust
-  lines across decoder/encoder/LZVN/FSE/fixtures). bzip3's container is
-  documented (`BZ3v1`, blocks, LZP/RLE flags) but its BWT/LZP/RLE and
-  context-mixing arithmetic coder are specified only by the LGPL-3.0
-  reference (~1,100 core lines plus a 14,400-line bundled libsais; estimated
-  1,600–2,500 Rust lines). Both require new bit-exact implementations,
-  reference fixtures and a normative spec first; see
-  [`codec-tranche-1033.md`](codec-tranche-1033.md) for the full breakdown
-  and required next steps.
+- **bzip3** (`omnizip::bzip3`, feature `bzip3`, `CodecId::BZIP3`):
+  implemented subsequently in pure safe Rust — RLE, LZP, SA-IS-based BWT
+  and the context-mixing arithmetic coder, both the CLI-compatible file
+  container and the API frame container, one-shot/streaming APIs, and a
+  bounded decoder. Interop is verified against frozen reference 1.5.5
+  fixtures and (when available) the reference CLI, including byte-identical
+  encoder output. Spec: [`specs/19-bzip3.md`](specs/19-bzip3.md).
+- **LZFSE**: evaluated and explicitly deferred. No module, Cargo feature,
+  `CodecId`, stub or placeholder was added (no fake support). Evidence:
+  LZFSE's reference is ~5,000 lines of C code with no standalone prose
+  format spec (BSD-3-Clause; estimated 3,000–4,300 Rust lines across
+  decoder/encoder/LZVN/FSE/fixtures). It requires a bit-exact
+  implementation, reference fixtures and a normative spec first; see
+  [`codec-tranche-1033.md`](codec-tranche-1033.md) for the original
+  evaluation and required next steps.
 
 ### Community and developer experience (`#995`)
 

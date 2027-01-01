@@ -685,3 +685,35 @@ fn selective_extraction_include_glob() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// bzip3 single-file codec mode: compress with the explicit codec name,
+/// decompress `.bz3` by suffix/magic, and round-trip unchanged.
+#[test]
+fn bzip3_single_file_codec_mode() {
+    fn os(s: &str) -> &std::ffi::OsStr {
+        s.as_ref()
+    }
+    let dir = std::env::temp_dir().join(format!("ozip-bzip3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("payload.txt");
+    let body = b"bzip3 through the ozip single-file codec mode\n".repeat(200);
+    std::fs::write(&src, &body).unwrap();
+
+    let (ok, _, err) = run(&[os("bzip3"), src.as_os_str()]);
+    assert!(ok, "ozip bzip3 failed: {err}");
+    let compressed = dir.join("payload.txt.bz3");
+    let raw = std::fs::read(&compressed).expect("compressed output");
+    assert!(raw.starts_with(b"BZ3v1"), "missing BZ3v1 signature");
+
+    // Decompress to stdout by suffix/magic.
+    let (ok, stdout, err) = run(&[os("-d"), os("-c"), compressed.as_os_str()]);
+    assert!(ok, "ozip -d bz3 failed: {err}");
+    assert_eq!(stdout.as_bytes(), body.as_slice());
+
+    let (ok, _, err) = run(&[os("-d"), compressed.as_os_str()]);
+    assert!(ok, "ozip -d .bz3 failed: {err}");
+    let restored = std::fs::read(dir.join("payload.txt")).expect("restored");
+    assert_eq!(restored, body);
+    let _ = std::fs::remove_dir_all(&dir);
+}

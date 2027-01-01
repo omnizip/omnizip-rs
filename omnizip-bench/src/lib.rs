@@ -45,6 +45,7 @@ pub use runner::run_suite;
 use omnizip::blosc::BloscCodec;
 use omnizip::brotli::BrotliCodec;
 use omnizip::bzip2::Bzip2Codec;
+use omnizip::bzip3::Bzip3Codec;
 use omnizip::deflate::DeflateCodec;
 use omnizip::deflate64::Deflate64Codec;
 use omnizip::fsst::FsstCodec;
@@ -80,6 +81,7 @@ pub fn default_codecs() -> Vec<BenchCodec> {
         BenchCodec::new("deflate64", Box::new(Deflate64Codec), vec![1, 6, 9]),
         BenchCodec::new("brotli", Box::new(BrotliCodec), vec![1, 6, 9, 11]),
         BenchCodec::new("bzip2", Box::new(Bzip2Codec), vec![1, 6, 9]),
+        BenchCodec::new("bzip3", Box::new(Bzip3Codec), vec![1, 6]),
         BenchCodec::new("glza", Box::new(GlzaCodec), vec![1]),
         BenchCodec::new("lz4", Box::new(Lz4FastCodec), vec![1]),
         BenchCodec::new("lz4hc", Box::new(Lz4HcCodec), vec![9]),

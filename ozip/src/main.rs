@@ -1,4 +1,4 @@
-//! `ozip` — the unified codec + container CLI: xz / zstd / gzip / bzip2 / lzip / lzma-alone single-file
+//! `ozip` — the unified codec + container CLI: xz / zstd / gzip / bzip2 / bzip3 / lzip / lzma-alone single-file
 //! codecs with gzip(1)-style handling, plus `c/x/t/l` archive commands
 //! over tar/zip/cpio (and compressed tar) with deterministic creation
 //! by default.
@@ -70,6 +70,9 @@ fn read_stdin() -> Vec<u8> {
 }
 
 fn detect(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"BZ3v1") {
+        return Some("bzip3");
+    }
     use omnizip::archive_core::detect::{detect_format, FormatKind};
     match detect_format(data) {
         FormatKind::Xz => Some("xz"),

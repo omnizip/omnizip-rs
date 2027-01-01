@@ -149,7 +149,7 @@ jobs:
           set -euo pipefail
           for f in codecs checksum crypto crypto-sha1 crypto-aes crypto-md5 filters lzma \
                    par2 xar zip rar sevenzip rpm extraction cab chm hlp lit kwaj oab szdd \
-                   installshield ar lha mtree warc zstd-dcz; do
+                   installshield ar lha mtree warc zstd-dcz bzip3; do
             echo "::group::$f"
             cargo check -q -p omnizip --no-default-features --features "$f"
             echo "::endgroup::"
@@ -266,7 +266,7 @@ jobs:
           - name: codecs-parity-c
             unit: "--lib -- flac:: libdeflate:: deflate:: deflate64::"
           - name: codecs-rest
-            unit: "--lib -- bzip2:: lz4:: snappy:: ppmd:: glza:: zpaq:: fsst:: ricepp:: blosc:: checksum:: filters:: crypto::"
+            unit: "--lib -- bzip2:: bzip3:: lz4:: snappy:: ppmd:: glza:: zpaq:: fsst:: ricepp:: blosc:: checksum:: filters:: crypto::"
           - name: containers-a
             unit: "--lib -- archive_core:: tar:: zip:: cpio:: ar:: lha:: warc:: mtree:: sevenzip:: rpm::"
           - name: containers-b
@@ -283,7 +283,7 @@ jobs:
               general_formats
               extraction_archive extraction_recursive extraction_testsuite
               extraction_policy
-              bzip2_round_trip codecs_tree_mf zstd_seq_exec_match_copy
+              bzip2_round_trip bzip3_interop codecs_tree_mf zstd_seq_exec_match_copy
               zstd_seq_split_env zstd_warm zstd_z315_regression
               zstd_1_6_regressions zstd_seekable zstd_patch_from zstd_dcz
           - name: integration-containers

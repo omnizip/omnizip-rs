@@ -44,7 +44,7 @@ import os, re, sys
 
 clone, workspace = sys.argv[1], sys.argv[2]
 modules = {
-    "archive_core", "blosc", "brotli", "bzip2", "checksum", "codecs",
+    "archive_core", "blosc", "brotli", "bzip2", "bzip3", "checksum", "codecs",
     "cpio", "crypto", "deflate", "deflate64", "filters", "flac", "fsst",
     "glza", "iso", "libdeflate", "lz4", "lzma", "ole", "par2", "ppmd",
     "rar", "ricepp", "rpm", "sevenzip", "snappy", "tar", "xar", "zip",

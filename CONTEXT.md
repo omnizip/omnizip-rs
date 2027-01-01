@@ -34,6 +34,7 @@ Single-member file wrappers (`gzip`, `bzip2_file`, `lzip`,
 | Deflate | `omnizip::deflate`, `omnizip::deflate64`, `omnizip::libdeflate` | RFC 1951 stream; 64 KB window for deflate64 |
 | Brotli | `omnizip::brotli` | RFC 7932 stream (from-spec encoder, ADR-0007) |
 | BZip2 | `omnizip::bzip2` | `.bz2` (`BZh`): RLE1 → BWT → MTF → RLE2 → Huffman |
+| BZip3 | `omnizip::bzip3` | `.bz3` (`BZ3v1` file or frame): RLE → LZP → BWT → context-mixing arithmetic coder; 65 KiB–511 MiB blocks |
 | LZMA | `omnizip::lzma` | LZMA1 / LZMA2 in `.xz`, `.lzma`, `.lz` |
 | Zstandard | `omnizip::zstd` | Zstandard frame (block + FSE/Huffman); seekable stream (independent frames + seek-table skippable frame); patch-from (raw content dictionary prefix); RFC 9842 `dcz` framing (40-byte SHA-256 header + raw-dict frame) |
 | LZ4 | `omnizip::lz4` | LZ4 block format + frame format (`lz4 -d` compatible) |

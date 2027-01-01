@@ -86,6 +86,20 @@ pub(crate) fn specs() -> Vec<CodecSpec> {
             max_level: 9,
         },
         CodecSpec {
+            name: "bzip3",
+            suffix: ".bz3",
+            compress: |data, lvl| {
+                let level = omnizip::codecs::CompressionLevel::new(lvl.clamp(1, 9));
+                let block_size =
+                    omnizip::bzip3::block_size_for_level(level).map_err(|e| e.to_string())?;
+                omnizip::bzip3::compress_with_block_size(data, block_size)
+                    .map_err(|e| e.to_string())
+            },
+            decompress: |data| omnizip::bzip3::decompress_auto(data).map_err(|e| e.to_string()),
+            default_level: 6,
+            max_level: 9,
+        },
+        CodecSpec {
             name: "lzip",
             suffix: ".lz",
             compress: |data, _| {
@@ -156,7 +170,7 @@ pub(crate) fn strip_codec_suffix(name: &str) -> String {
     if lower.ends_with(".tar.zst") {
         return stem(name, ".tar.zst", ".tar.zst");
     }
-    for suffix in [".gz", ".bz2", ".xz", ".zst", ".lz", ".lzma"] {
+    for suffix in [".gz", ".bz2", ".bz3", ".xz", ".zst", ".lz", ".lzma"] {
         if lower.len() > suffix.len() && lower.ends_with(suffix) {
             return name[..name.len() - suffix.len()].to_string();
         }

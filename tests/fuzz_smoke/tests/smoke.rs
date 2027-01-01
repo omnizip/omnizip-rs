@@ -190,6 +190,7 @@ fn no_decoder_panics_on_malformed_input() {
         24,
     ));
     all.extend(gate("bzip2", &omnizip::bzip2::Bzip2Codec, &[1, 9], 16));
+    all.extend(gate("bzip3", &omnizip::bzip3::Bzip3Codec, &[1, 6], 4));
     all.extend(gate("lz4", &omnizip::lz4::Lz4FastCodec, &[1, 9], 16));
     all.extend(gate("snappy", &omnizip::snappy::SnappyCodec, &[1], 24));
     // Container-reachable and remaining decoders (task 22). The
