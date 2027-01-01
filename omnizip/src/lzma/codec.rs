@@ -424,6 +424,7 @@ impl LzmaCompressor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lzma::xz_decompress;
 
     #[test]
     fn codec_id_is_lzma() {
