@@ -117,6 +117,8 @@ A divergence between Rust and the Ruby reference — or between Rust and the
 
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
+- [Security advisories and CVD runbook](docs/security-advisories.md)
+- [Security assurance: SBOMs, provenance, Scorecard and OSS-Fuzz](docs/security-assurance.md)
 - [Code of conduct](CODE_OF_CONDUCT.md)
 - [2027 scope decisions and boundaries](docs/2027-scope-boundaries.md)
 

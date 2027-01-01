@@ -1,0 +1,132 @@
+name: Verify release provenance
+
+# Owner-dispatchable verification of published release provenance:
+#   * crates.io trusted-publishing record
+#   * PyPI PEP 740 provenance attestations for every wheel
+#   * npm SLSA v1 provenance attestation
+#   * RubyGems Sigstore attestations for every platform gem and the ruby gem
+#   * GitHub release tarballs: SHA256SUMS + build-provenance attestations
+#
+# The registry checker is scripts/verify_release_provenance.py.
+
+on:
+  workflow_dispatch:
+    inputs:
+      crates_version:
+        description: "crates.io omnizip version (default: latest published)"
+        required: false
+        default: ""
+      pypi_version:
+        description: "PyPI omnizip version (default: latest published)"
+        required: false
+        default: ""
+      npm_version:
+        description: "npm omnizip version (default: latest published)"
+        required: false
+        default: ""
+      gem_version:
+        description: "RubyGems omnizip version (default: latest published)"
+        required: false
+        default: ""
+      release_tag:
+        description: "GitHub release tag (default: latest omnizip-ffi-v*)"
+        required: false
+        default: ""
+      report_only:
+        description: "Report registry status without failing on missing provenance"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  registries:
+    name: Verify registry provenance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify crates.io, PyPI, npm and RubyGems provenance
+        env:
+          CRATES_VERSION: ${{ inputs.crates_version }}
+          PYPI_VERSION: ${{ inputs.pypi_version }}
+          NPM_VERSION: ${{ inputs.npm_version }}
+          GEM_VERSION: ${{ inputs.gem_version }}
+          REPORT_ONLY: ${{ inputs.report_only }}
+        run: |
+          set -euo pipefail
+          args=(--ecosystems "crates,pypi,npm,rubygems" --report provenance-report.json)
+          if [ -n "$CRATES_VERSION" ]; then args+=(--crates-version "$CRATES_VERSION"); fi
+          if [ -n "$PYPI_VERSION" ]; then args+=(--pypi-version "$PYPI_VERSION"); fi
+          if [ -n "$NPM_VERSION" ]; then args+=(--npm-version "$NPM_VERSION"); fi
+          if [ -n "$GEM_VERSION" ]; then args+=(--gem-version "$GEM_VERSION"); fi
+          if [ "$REPORT_ONLY" = "true" ]; then args+=(--report-only); fi
+          python3 scripts/verify_release_provenance.py "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: provenance-report
+          path: provenance-report.json
+          if-no-files-found: ignore
+
+  release-assets:
+    name: Verify release tarballs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag=$(gh release list -R omnizip/omnizip-rs --limit 50 \
+              | awk '{print $1}' | grep '^omnizip-ffi-v' | head -1)
+          fi
+          test -n "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          case "$TAG" in
+            ozip-v*) pattern='ozip-*.tar.gz' ;;
+            *) pattern='libomnizip_ffi-*.tar.gz' ;;
+          esac
+          gh release download "$TAG" -R omnizip/omnizip-rs --dir dist \
+            -p "$pattern" -p 'SHA256SUMS'
+          ls -l dist
+
+      - name: Verify SHA256SUMS
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS
+
+      - name: Verify GitHub build-provenance attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            ozip-v*) signer='ozip-binaries.yml' ;;
+            *) signer='release-binary.yml' ;;
+          esac
+          for archive in dist/*.tar.gz; do
+            gh attestation verify "$archive" \
+              -R omnizip/omnizip-rs \
+              --signer-workflow "omnizip/omnizip-rs/.github/workflows/$signer"
+          done
