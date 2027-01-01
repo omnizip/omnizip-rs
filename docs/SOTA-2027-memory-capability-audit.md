@@ -46,7 +46,7 @@ engine.
 | Capability | Current state | Audit result |
 |---|---|---|
 | Streaming encoders/decoders | Zstd, LZMA, LZ4, bzip2, bzip3 and LZFSE have streaming implementations; gzip/raw DEFLATE have streaming encoders/decoders; Brotli has no streaming path | Strong but uneven; Brotli is one-shot only |
-| Capability metadata | `Codec::capabilities()` is overridden by only Brotli, LZ4, Zstd, LZMA and bzip3; most codecs inherit conservative defaults (`min_level=1`, `max_level=9`, `streaming=false`, throughput 10 MB/s) | **Stale/incorrect metadata gap** for deflate64, deflate/libdeflate, bzip2, bzip3? (bzip3 overrides), LZFSE, Snappy, PPMd7/8, ZPAQ, GLZA, FSST, Rice++, FLAC, BLOSC2 |
+| Capability metadata | `Codec::capabilities()` is overridden by only Brotli, LZ4, Zstd, LZMA and bzip3; most codecs inherit conservative defaults (`min_level=1`, `max_level=9`, `streaming=false`, throughput 10 MB/s) | **Stale/incorrect metadata gap** for deflate64, deflate/libdeflate, bzip2, LZFSE, Snappy, PPMd7/8, ZPAQ, GLZA, FSST, Rice++, FLAC, BLOSC2 |
 | Memory planning | `MemoryBudget` estimates are implemented by only Brotli, LZ4, Zstd and LZMA | Callers cannot plan peak memory for most codecs |
 | One-shot vs streaming memory | Fresh Linux-X64 gzip memory run: 64 MiB one-shot peak RSS 332,956 KB vs streaming 5,876 KB (56.7× lower); 16 MiB: 86,392 KB vs 6,076 KB; 1 MiB: 9,192 KB vs 6,260 KB | Streaming paths deliver the needed flat-memory profile; one-shot APIs should be labelled as whole-buffer operations |
 | Encoder output | Deterministic; bzip3 and LZFSE are reference-byte-identical on fixtures, Zstd/LZMA/libdeflate/Brotli/LZ4 meet ratio targets | Capability strength; preserve these contracts |
@@ -160,6 +160,9 @@ section-level optimization target.
 
 - [in progress] Public streaming extraction-to-directory API for TAR/TAR.GZ/
   ZIP with shared `SecurityPolicy`, replacing the benchmark-only worker path.
+- Tracking issues: #1088 (pre-allocation bounds), #1089 (capability metadata),
+  #1090 (streaming coverage), #1091 (StreamParser/chunked APIs), #1092
+  (memory proof/CI), omnizip-py#43, omnizip-ts#46, omnizip#299 (bindings).
 - [in progress] Public streaming TAR and ZIP writers (`Write`/`Write + Seek`)
   with deterministic metadata and package mode, eliminating whole-archive
   creation buffers.
