@@ -304,7 +304,7 @@ impl SevenZipWriter {
             for (_, data) in &streamed {
                 let filtered = match self.filter {
                     Some(filter) => filter.encode(data),
-                    None => data.clone(),
+                    None => data.to_vec(),
                 };
                 let compressed = self.method.compress(&filtered)?;
                 let cipher = self.encrypt_stream(&compressed)?;
