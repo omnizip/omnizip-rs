@@ -282,7 +282,6 @@ fn codec_trait_contract() {
 
 #[cfg(feature = "zip")]
 mod zip_method_99 {
-    use super::*;
     use omnizip::archive_core::{
         ArchiveError, ArchiveReader, ArchiveWriter, NewEntry, WriteOptions,
     };
@@ -368,8 +367,10 @@ mod zip_method_99 {
         let name_len = usize::from(u16::from_le_bytes([bytes[26], bytes[27]]));
         let extra = &bytes[30 + name_len..30 + name_len + extra_len];
         assert_eq!(&extra[..2], &0x9901u16.to_le_bytes());
-        // The AES extra carries the real method (99 = LZFSE).
-        assert_eq!(&extra[8..10], &99u16.to_le_bytes());
+        // The AES extra carries the real method (99 = LZFSE):
+        // tag(2) size(2) version(2) "AE"(2) strength(1) real_method(2).
+        assert_eq!(extra[8], 3, "AES-256 strength");
+        assert_eq!(&extra[9..11], &99u16.to_le_bytes());
 
         let mut reader = ZipReader::from_bytes(&bytes).unwrap();
         assert!(matches!(
