@@ -53,6 +53,21 @@ BRANCH="pin/limnifs-${HEAD:0:10}"
 ORIGIN="$(git remote get-url origin | sed -E 's#^\s*git@github\.com:##; s#^\s*https://github\.com/##; s#\.git$##')"
 PR_URL="https://github.com/$ORIGIN/pull/new/$BRANCH"
 
+# Close superseded canary bump PRs before opening a new one. Each
+# canary run targets the exact limnifs commit, which changes the branch
+# name; leaving older pin PRs open causes conflicts and stale reviews.
+# Only PRs whose head starts with pin/limnifs- are touched.
+for old in $(gh pr list --state open --json number,headRefName \
+    --jq '.[] | select(.headRefName | startswith("pin/limnifs-")) | "\(.number):\(.headRefName)"'); do
+    old_num="${old%%:*}"
+    old_branch="${old#*:}"
+    if [ "$old_branch" != "$BRANCH" ]; then
+        echo "==> closing superseded pin PR #$old_num ($old_branch)"
+        gh pr close "$old_num" --delete-branch \
+            --comment "Superseded by canary pin ${HEAD:0:10}." >/dev/null || true
+    fi
+done
+
 # Only create + push the branch when it does not exist on the remote
 # yet. If it does (e.g. a previous canary pushed it but could not
 # open the PR), reuse it — re-pushing from a fresh checkout would be
