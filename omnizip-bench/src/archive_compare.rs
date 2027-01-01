@@ -209,7 +209,8 @@ fn extract_archive_streaming(format: &str, input: &Path, out_dir: &Path) -> Resu
     match format {
         "tar" => {
             let reader: omnizip::tar::TarStreamReader<std::fs::File> =
-                omnizip::tar::TarStreamReader::open(input).map_err(|e| format!("tar open: {e}"))?;
+                omnizip::tar::TarStreamReader::<std::fs::File>::open(input)
+                    .map_err(|e| format!("tar open: {e}"))?;
             extract_tar_stream(reader, out_dir)
         }
         "tar.gz" => {
