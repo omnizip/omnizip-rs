@@ -567,9 +567,13 @@ fn write_number(out: &mut Vec<u8>, value: u64) {
         out.push(value as u8);
         return;
     }
-    for k in 1..8u32 {
+    // 7z number encoding: k leading one bits followed by a zero
+    // terminator and (7 - k) data bits, then k low bytes little-endian.
+    // The high part must fit in those (7 - k) bits; checking 8 - k
+    // instead can set the terminator bit and make the header unparsable.
+    for k in 1..=7u32 {
         let data = value >> (8 * k);
-        if data != 0 && data < (1u64 << (8 - k)) {
+        if data < (1u64 << (7 - k)) {
             let mut first: u8 = 0;
             for i in 0..k {
                 first |= 1 << (7 - i);
@@ -713,6 +717,40 @@ mod tests {
                     "{m:?} solid={solid}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn number_encoding_boundary_values() {
+        // 16384 and 2 MiB previously set the terminator bit and produced
+        // headers that 7zz could not parse (issue: 7z writer invalid
+        // archives for 0x4000..0x7fff and 0x200000..0x3fffff sizes).
+        let mut out = Vec::new();
+        write_number(&mut out, 16_384);
+        assert_eq!(out, vec![0xC0, 0x00, 0x40]);
+        out.clear();
+        write_number(&mut out, 2_097_152);
+        assert_eq!(out, vec![0xE0, 0x00, 0x00, 0x20]);
+        out.clear();
+        write_number(&mut out, 16_383);
+        assert_eq!(out, vec![0xBF, 0xFF]);
+    }
+
+    #[test]
+    fn round_trips_boundary_sized_payloads() {
+        for size in [16_384usize, 2_097_152usize] {
+            let opts = opts();
+            let data = vec![b'x'; size];
+            let mut w = SevenZipWriter::new(SevenZipMethod::Deflate);
+            w.add_file(&NewEntry::file("x.bin", &opts), &data, &opts)
+                .unwrap();
+            let bytes = w.finish_bytes(&opts).unwrap();
+            let mut r = SevenZipReader::from_bytes(&bytes).unwrap();
+            let entries = r.entries().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].name, "x.bin");
+            assert_eq!(entries[0].kind, EntryKind::Regular);
+            assert_eq!(r.read_entry(0).unwrap(), data);
         }
     }
 
