@@ -222,8 +222,8 @@ fn extract_archive_streaming(format: &str, input: &Path, out_dir: &Path) -> Resu
             extract_tar_stream(reader, out_dir)
         }
         "zip" => {
-            let mut reader =
-                omnizip::zip::ZipStreamReader::open(input).map_err(|e| format!("zip open: {e}"))?;
+            let mut reader = omnizip::zip::ZipStreamReader::<std::fs::File>::open(input)
+                .map_err(|e| format!("zip open: {e}"))?;
             let entries = reader.entries();
             for (index, entry) in entries.iter().enumerate() {
                 if matches!(entry.kind, EntryKind::Directory) {
