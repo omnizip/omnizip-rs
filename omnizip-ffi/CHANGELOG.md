@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Add pure-Rust LZFSE codec with streaming and ZIP method 99 IPA support by @[object]
+- Add pure-Rust bzip3 codec (encode/decode, file+frame, streaming) by @[object]
+
+### Other
+
 - Expose LZ4 and LZ4HC through the omnizip-ffi codec dispatch by @[object]
 
 ### Other
