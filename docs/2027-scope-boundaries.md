@@ -4,6 +4,11 @@ This note records what the Omnizip 2027 program implemented and which
 proposals are explicitly bounded or deferred, with rationale. It is updated
 with the master tracker `omnizip-rs#1002`.
 
+## Deep audit (2027)
+
+The memory and capability audit is in
+[`SOTA-2027-memory-capability-audit.md`](SOTA-2027-memory-capability-audit.md).
+
 ## Implemented in the 2027 sweep
 
 - Archive-level benchmark comparison against `bsdtar` and `7zz`, memory
