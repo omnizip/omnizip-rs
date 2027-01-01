@@ -65,7 +65,7 @@ pub struct RecoverySet {
 /// padded).
 #[must_use]
 pub fn slice_blocks(data: &[u8], block_size: usize) -> Vec<Vec<u8>> {
-    if data.is_empty() {
+    if data.is_empty() || block_size == 0 {
         return Vec::new();
     }
     data.chunks(block_size)

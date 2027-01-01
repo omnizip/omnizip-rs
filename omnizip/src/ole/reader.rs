@@ -213,6 +213,17 @@ impl OleReader {
     ///
     /// [`ArchiveError`] when the stream does not exist.
     pub fn read_stream(&self, path: &str) -> Result<Vec<u8>, ArchiveError> {
+        self.read_stream_with_limit(path, None)
+    }
+
+    /// Read one stream rejecting a declared size over `max_output`
+    /// before reading any sector, and stopping sector reads once
+    /// `entry.size` bytes are produced.
+    pub(crate) fn read_stream_with_limit(
+        &self,
+        path: &str,
+        max_output: Option<u64>,
+    ) -> Result<Vec<u8>, ArchiveError> {
         let index = self
             .streams
             .iter()
@@ -220,24 +231,42 @@ impl OleReader {
             .map(|(_, i)| *i)
             .ok_or_else(|| ArchiveError::InvalidArchive(format!("ole: no stream '{path}'")))?;
         let entry = &self.dir[index];
+        if let Some(limit) = max_output {
+            if entry.size > limit {
+                return Err(ArchiveError::Security(format!(
+                    "ole: stream '{path}' declares {} bytes, over the {limit}-byte read limit",
+                    entry.size
+                )));
+            }
+        }
         if entry.size == 0 || entry.start_sector == fat::ENDOFCHAIN {
             return Ok(Vec::new());
         }
         if entry.size < u64::from(self.header.mini_stream_cutoff.max(MINI_CUTOFF)) {
             self.read_mini(entry)
         } else {
-            let mut out = read_chain(&self.data, &self.header, &self.fat, entry.start_sector)?;
-            out.truncate(entry.size as usize);
+            let mut out = read_chain_limited(
+                &self.data,
+                &self.header,
+                &self.fat,
+                entry.start_sector,
+                Some(entry.size),
+            )?;
+            out.truncate(usize::try_from(entry.size).unwrap_or(usize::MAX));
             Ok(out)
         }
     }
 
     fn read_mini(&self, entry: &DirEntry) -> Result<Vec<u8>, ArchiveError> {
         let msize = self.header.mini_sector_size();
-        let mut out = Vec::with_capacity(entry.size as usize);
+        // `entry.size` is an untrusted directory field: never reserve it
+        // up front. Start small (the stream grows as sectors are read and
+        // stops at `entry.size`).
+        let target = usize::try_from(entry.size).unwrap_or(usize::MAX);
+        let mut out = Vec::with_capacity(target.min(64 * 1024));
         let mut sect = entry.start_sector;
         let mut guard = 0usize;
-        while sect != fat::ENDOFCHAIN {
+        while sect != fat::ENDOFCHAIN && out.len() < target {
             let start = sect as usize * msize;
             let end = (start + msize).min(self.mini_stream.len());
             out.extend_from_slice(self.mini_stream.get(start..end).ok_or_else(|| {
@@ -252,7 +281,7 @@ impl OleReader {
                 return Err(ArchiveError::InvalidArchive("ole: minifat loop".into()));
             }
         }
-        out.truncate(entry.size as usize);
+        out.truncate(target);
         Ok(out)
     }
 
@@ -291,11 +320,29 @@ fn read_chain(
     fat: &[u32],
     start: u32,
 ) -> Result<Vec<u8>, ArchiveError> {
+    read_chain_limited(data, header, fat, start, None)
+}
+
+/// [`read_chain`] with an optional output cap: stops reading sectors
+/// once `max_bytes` have been collected (a declared stream size bounds
+/// the working buffer instead of the whole chain).
+fn read_chain_limited(
+    data: &[u8],
+    header: &CfbHeader,
+    fat: &[u32],
+    start: u32,
+    max_bytes: Option<u64>,
+) -> Result<Vec<u8>, ArchiveError> {
     let sector = header.sector_size();
     let mut out = Vec::new();
     let mut sect = start;
     let mut guard = 0usize;
     while sect != fat::ENDOFCHAIN {
+        if let Some(cap) = max_bytes {
+            if out.len() as u64 >= cap {
+                break;
+            }
+        }
         let off = header.sector_offset(sect);
         out.extend_from_slice(
             data.get(off..off.saturating_add(sector))
@@ -359,6 +406,25 @@ impl ArchiveReader for OleReader {
             return Ok(Vec::new());
         }
         self.read_stream(&name)
+    }
+
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &crate::archive_core::security::SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let limit = budget.remaining_stream_limit(policy);
+        let paths = self.stream_paths();
+        let (name, is_dir, declared) = paths
+            .get(index)
+            .cloned()
+            .ok_or_else(|| ArchiveError::InvalidArchive(format!("ole: no entry {index}")))?;
+        if is_dir {
+            return Ok(Vec::new());
+        }
+        crate::archive_core::ensure_within_limit(&name, declared, limit)?;
+        self.read_stream_with_limit(&name, limit)
     }
 }
 

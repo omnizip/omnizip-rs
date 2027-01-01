@@ -827,6 +827,15 @@ impl ArchiveReader for MsiReader {
     fn read_entry(&mut self, index: usize) -> Result<Vec<u8>, ArchiveError> {
         self.ole.read_entry(index)
     }
+
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &crate::archive_core::security::SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        <OleReader as ArchiveReader>::read_entry_bounded(&mut self.ole, index, policy, budget)
+    }
 }
 
 #[cfg(test)]

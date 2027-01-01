@@ -389,6 +389,10 @@ impl Chm {
     }
 
     fn decode_section1(&self) -> Result<Vec<u8>> {
+        self.decode_section1_limited(None)
+    }
+
+    fn decode_section1_limited(&self, max_output: Option<usize>) -> Result<Vec<u8>> {
         let content = self
             .system_file(CONTENT_NAME)
             .ok_or(invalid("CHM MSCompressed Content", 0))?;
@@ -486,12 +490,19 @@ impl Chm {
         if output_len == 0 {
             return Ok(Vec::new());
         }
+        if let Some(limit) = max_output {
+            if output_len > limit {
+                return Err(Error::Parse(format!(
+                    "CHM section 1 declares {output_len} bytes, over the {limit}-byte read limit"
+                )));
+            }
+        }
         let reset_frames = (reset_interval / LZX_FRAME_SIZE) as usize;
         match reset_offsets {
             Some(offsets) if offsets.len() > 1 => {
                 let step = reset_frames.max(1);
                 let chunk_limit = (reset_frames * LZX_FRAME_SIZE as usize).max(1);
-                let mut out = Vec::with_capacity(output_len.min(16 << 20));
+                let mut out = Vec::with_capacity(output_len.min(64 * 1024));
                 let mut remaining = output_len;
                 let mut index = 0usize;
                 while remaining > 0 {
@@ -535,15 +546,39 @@ impl Chm {
         }
     }
 
-    fn extract_entry(&self, file: &ChmFile, cache: &mut Option<Vec<u8>>) -> Result<Vec<u8>> {
+    fn extract_entry(
+        &self,
+        file: &ChmFile,
+        cache: &mut Option<Vec<u8>>,
+        max_output: Option<usize>,
+    ) -> Result<Vec<u8>> {
         if file.length == 0 {
             return Ok(Vec::new());
         }
+        if let Some(limit) = max_output {
+            if file.length > limit as u64 {
+                return Err(Error::Parse(format!(
+                    "CHM file '{}' declares {} bytes, over the {limit}-byte read limit",
+                    file.filename, file.length
+                )));
+            }
+        }
         match file.section {
-            0 => self.read_section0(file),
+            0 => {
+                let data = self.read_section0(file)?;
+                if let Some(limit) = max_output {
+                    if data.len() > limit {
+                        return Err(Error::Parse(format!(
+                            "CHM file '{}' exceeds the {limit}-byte read limit",
+                            file.filename
+                        )));
+                    }
+                }
+                Ok(data)
+            }
             1 => {
                 if cache.is_none() {
-                    *cache = Some(self.decode_section1()?);
+                    *cache = Some(self.decode_section1_limited(max_output)?);
                 }
                 let content = cache.as_ref().expect("cache populated");
                 let start = usize::try_from(file.offset).map_err(|_| Error::InvalidField {
@@ -575,13 +610,23 @@ impl Chm {
     ///
     /// Returns an out-of-range error or propagates decode errors.
     pub fn extract_file(&self, index: usize) -> Result<Vec<u8>> {
+        self.extract_file_with_limit(index, None)
+    }
+
+    /// [`Self::extract_file`] with a hard cap on the decoded section
+    /// stream and returned file (`None` keeps legacy unbounded reads).
+    pub fn extract_file_with_limit(
+        &self,
+        index: usize,
+        max_output: Option<usize>,
+    ) -> Result<Vec<u8>> {
         let file = self.files.get(index).ok_or(Error::OutOfRange {
             kind: "CHM file",
             index,
             count: self.files.len(),
         })?;
         let mut cache = None;
-        self.extract_entry(file, &mut cache)
+        self.extract_entry(file, &mut cache, max_output)
     }
 
     /// Visit every regular file in directory order, handing the callback
@@ -663,10 +708,19 @@ impl Chm {
     ///
     /// Propagates decode errors.
     pub fn extract_all(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        self.extract_all_with_limit(None)
+    }
+
+    /// [`Self::extract_all`] with a hard cap on the decoded section
+    /// stream (`None` keeps legacy unbounded reads).
+    pub fn extract_all_with_limit(
+        &self,
+        max_output: Option<usize>,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
         let mut cache = None;
         let mut out = Vec::with_capacity(self.files.len());
         for file in &self.files {
-            let data = self.extract_entry(file, &mut cache)?;
+            let data = self.extract_entry(file, &mut cache, max_output)?;
             out.push((file.filename.clone(), data));
         }
         Ok(out)

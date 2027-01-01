@@ -279,6 +279,9 @@ impl SplitPackets for Vec<u8> {
         let mut out: Vec<([u8; 16], &[u8])> = Vec::new();
         while pos + crate::par2::PACKET_HEADER_SIZE <= self.len() {
             let len = u64::from_le_bytes(self[pos + 8..pos + 16].try_into().expect("8")) as usize;
+            if len < crate::par2::PACKET_HEADER_SIZE || pos + len > self.len() {
+                break;
+            }
             let type_: [u8; 16] = self[pos + 48..pos + 64].try_into().expect("16");
             out.push((type_, &self[pos + 64..pos + len]));
             pos += len;
@@ -541,6 +544,11 @@ pub fn verify_file(f: &TrackedFile, data: Option<&[u8]>, block_size: usize) -> F
     if block_size == 0 {
         return FileStatus::Damaged(Vec::new());
     }
+    // `block_size` is untrusted; bound the zero-padding allocation of
+    // the final slice before calling `slice_blocks`.
+    if block_size > data.len().saturating_mul(64).saturating_add(1 << 20) {
+        return FileStatus::Damaged(Vec::new());
+    }
     let blocks = slice_blocks(data, block_size);
     let mut bad: Vec<usize> = (0..f.slices.len())
         .filter(|i| {
@@ -598,11 +606,30 @@ pub fn repair_file(
     data: &[u8],
     other_files: &[(usize, Vec<u8>)],
 ) -> Result<Vec<u8>, ArchiveError> {
-    let block_size = set.block_size as usize;
+    let block_size = usize::try_from(set.block_size)
+        .map_err(|_| ArchiveError::InvalidArchive("par2: block size out of range".into()))?;
     if block_size == 0 || block_size % 4 != 0 {
         return Err(ArchiveError::InvalidArchive(
             "par2: invalid block size".into(),
         ));
+    }
+    // `block_size` comes from the untrusted Main packet, and
+    // `slice_blocks` zero-pads the final block to it. Bound the
+    // padding allocation by the actual block data available (recovery
+    // blocks and file buffers); a parity set whose block size dwarfs
+    // every payload it carries is malformed.
+    let max_payload = set
+        .recovery
+        .iter()
+        .map(|(_, d)| d.len())
+        .chain(other_files.iter().map(|(_, d)| d.len()))
+        .chain(std::iter::once(data.len()))
+        .max()
+        .unwrap_or(0);
+    if block_size > max_payload.saturating_mul(64).saturating_add(1 << 20) {
+        return Err(ArchiveError::InvalidArchive(format!(
+            "par2: block size {block_size} exceeds available block data ({max_payload} bytes)"
+        )));
     }
     let recoverable = recoverable_count(set);
     let target_idx = set
@@ -679,7 +706,16 @@ pub fn repair_file(
     let restored_by_idx: std::collections::HashMap<usize, &Vec<u8>> =
         missing_idx.iter().copied().zip(restored.iter()).collect();
 
-    let mut out = Vec::with_capacity(f.length as usize);
+    let out_len = usize::try_from(f.length)
+        .map_err(|_| ArchiveError::InvalidArchive("par2: file length out of range".into()))?;
+    let geometry = f.slices.len().saturating_mul(block_size);
+    if out_len > geometry {
+        return Err(ArchiveError::InvalidArchive(format!(
+            "par2: declared file length {out_len} exceeds slice geometry ({geometry} bytes)"
+        )));
+    }
+    // `f.length` is a declared header field: do not reserve it up front.
+    let mut out = Vec::with_capacity(out_len.min(1 << 20));
     for i in 0..f.slices.len() {
         let g = starts[target_idx] + i;
         let block = target_good[i]

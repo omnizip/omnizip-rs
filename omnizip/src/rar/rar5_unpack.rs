@@ -419,7 +419,7 @@ pub fn unpack_lz(
         write_ptr: 0,
         last_write_ptr: 0,
         filters: std::collections::VecDeque::new(),
-        out: Vec::with_capacity(unpacked_size.min(64 << 20) as usize),
+        out: Vec::with_capacity((unpacked_size.min(64 << 20) as usize).min(64 * 1024)),
     };
 
     // Padded copy so bits16/bits32 can safely over-read at the tail;

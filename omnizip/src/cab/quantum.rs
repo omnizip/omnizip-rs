@@ -167,7 +167,7 @@ impl<'a> QuantumDecoder<'a> {
 
     /// Decode the whole folder stream (`output_length` bytes).
     pub fn decode_folder(&mut self, output_length: usize) -> Result<Vec<u8>> {
-        let mut output = Vec::with_capacity(output_length.min(16 << 20));
+        let mut output = Vec::with_capacity(output_length.min(64 * 1024));
         let mut bytes_todo = output_length;
 
         while bytes_todo > 0 {

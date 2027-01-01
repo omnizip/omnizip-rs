@@ -4,6 +4,7 @@
 //! come from the basenames/dirindexes/dirnames triple.
 #![forbid(unsafe_code)]
 
+use crate::archive_core::security::SecurityPolicy;
 use crate::archive_core::{ArchiveEntry, ArchiveError, ArchiveReader};
 use crate::cpio::CpioReader;
 use crate::rpm::{parse_header, parse_lead, tags, Lead, RpmHeader, HEADER_SIGNED_TYPE};
@@ -18,6 +19,9 @@ pub struct RpmReader {
     payload_offset: usize,
     /// Lazily decompressed cpio: (entry list, per-index data).
     payload: Option<(Vec<ArchiveEntry>, Vec<Vec<u8>>)>,
+    /// Bounded-read policy for payload decompression; `None` keeps the
+    /// permissive legacy behavior of `from_bytes` / `open`.
+    policy: Option<SecurityPolicy>,
 }
 
 impl RpmReader {
@@ -47,7 +51,32 @@ impl RpmReader {
             header,
             payload_offset: offset,
             payload: None,
+            policy: None,
         })
+    }
+
+    /// Parse an RPM from raw bytes and apply a bounded-read policy.
+    ///
+    /// The compressed CPIO payload is decompressed with the policy's
+    /// stream-output limit (per-entry / total / ratio), so a tiny RPM
+    /// carrying a compression bomb is rejected before its expansion is
+    /// allocated.
+    ///
+    /// # Errors
+    ///
+    /// Parse errors, or [`ArchiveError::Security`] on a budget breach.
+    pub fn from_bytes_with_policy(
+        data: &[u8],
+        policy: &SecurityPolicy,
+    ) -> Result<Self, ArchiveError> {
+        let mut reader = Self::from_bytes(data)?;
+        reader.policy = Some(policy.clone());
+        Ok(reader)
+    }
+
+    /// Apply (or replace) the bounded-read policy.
+    pub fn set_policy(&mut self, policy: &SecurityPolicy) {
+        self.policy = Some(policy.clone());
     }
 
     /// Open an RPM from disk.
@@ -117,16 +146,49 @@ impl RpmReader {
             .data
             .get(self.payload_offset..)
             .ok_or_else(|| ArchiveError::InvalidArchive("RPM payload missing".into()))?;
-        let decompressed = match self.payload_compressor().as_str() {
-            "gzip" => crate::archive_core::formats::gzip::decompress(raw)
-                .map_err(|e| ArchiveError::InvalidArchive(format!("gzip payload: {e}")))?,
-            "bzip2" => crate::archive_core::formats::bzip2_file::decompress(raw)
-                .map_err(|e| ArchiveError::InvalidArchive(format!("bzip2 payload: {e}")))?,
-            "xz" | "lzma" => crate::lzma::xz_decompress(raw)
-                .map_err(|e| ArchiveError::InvalidArchive(format!("xz payload: {e}")))?,
-            "zstd" => crate::zstd::decompress(raw, u32::MAX)
-                .map_err(|e| ArchiveError::InvalidArchive(format!("zstd payload: {e}")))?,
-            "none" => raw.to_vec(),
+        let limit = self
+            .policy
+            .as_ref()
+            .and_then(|p| p.stream_output_limit(raw.len() as u64))
+            .map(|l| usize::try_from(l).unwrap_or(usize::MAX));
+        let compressor = self.payload_compressor();
+        let decompressed = match compressor.as_str() {
+            "gzip" => match limit {
+                Some(cap) => crate::archive_core::formats::gzip::decompress_with_limit(raw, cap),
+                None => crate::archive_core::formats::gzip::decompress(raw),
+            }
+            .map_err(|e| payload_codec_error("gzip", e))?,
+            "bzip2" => match limit {
+                Some(cap) => {
+                    crate::archive_core::formats::bzip2_file::decompress_with_limit(raw, cap)
+                }
+                None => crate::archive_core::formats::bzip2_file::decompress(raw),
+            }
+            .map_err(|e| payload_codec_error("bzip2", e))?,
+            "xz" | "lzma" => match limit {
+                Some(cap) => crate::lzma::xz_decompress_with_limit(raw, cap)
+                    .map_err(|e| payload_codec_error("xz", e))?,
+                None => {
+                    crate::lzma::xz_decompress(raw).map_err(|e| payload_codec_error("xz", e))?
+                }
+            },
+            "zstd" => match limit {
+                Some(cap) => crate::zstd::decompress_with_limit(raw, cap)
+                    .map_err(|e| payload_codec_error("zstd", e))?,
+                None => crate::zstd::decompress(raw, u32::MAX)
+                    .map_err(|e| payload_codec_error("zstd", e))?,
+            },
+            "none" => {
+                if let Some(cap) = limit {
+                    if raw.len() > cap {
+                        return Err(ArchiveError::Security(format!(
+                            "RPM payload is {} bytes, over the {cap}-byte read limit",
+                            raw.len()
+                        )));
+                    }
+                }
+                raw.to_vec()
+            }
             other => {
                 return Err(ArchiveError::UnsupportedFeature {
                     reason: format!("payload compressor '{other}' not supported"),
@@ -177,6 +239,15 @@ pub struct PackageInfo {
     pub build_time: u32,
 }
 
+fn payload_codec_error(prefix: &str, err: impl std::fmt::Display) -> ArchiveError {
+    let msg = err.to_string();
+    if msg.contains("-byte limit") {
+        ArchiveError::Security(format!("{prefix} payload: {msg}"))
+    } else {
+        ArchiveError::InvalidArchive(format!("{prefix} payload: {msg}"))
+    }
+}
+
 impl ArchiveReader for RpmReader {
     fn entries(&mut self) -> Result<Vec<ArchiveEntry>, ArchiveError> {
         self.load_payload()?;
@@ -191,6 +262,36 @@ impl ArchiveReader for RpmReader {
             .get(index)
             .cloned()
             .ok_or_else(|| ArchiveError::InvalidArchive(format!("no entry {index}")))
+    }
+
+    fn set_extraction_policy(&mut self, policy: &SecurityPolicy) -> Result<(), ArchiveError> {
+        if self.policy.is_none() {
+            self.policy = Some(policy.clone());
+        }
+        Ok(())
+    }
+
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        self.load_payload()?;
+        let limit = budget.remaining_stream_limit(policy);
+        let name = self
+            .payload
+            .as_ref()
+            .and_then(|(entries, _)| entries.get(index))
+            .map(|e| e.name.clone())
+            .ok_or_else(|| ArchiveError::InvalidArchive(format!("no entry {index}")))?;
+        let body = self
+            .payload
+            .as_ref()
+            .and_then(|(_, bodies)| bodies.get(index))
+            .ok_or_else(|| ArchiveError::InvalidArchive(format!("no entry {index}")))?;
+        crate::archive_core::ensure_within_limit(&name, body.len() as u64, limit)?;
+        Ok(body.clone())
     }
 }
 

@@ -66,7 +66,7 @@ pub fn decompress_full(data: &[u8]) -> Result<Vec<u8>> {
 
     let mut cursor = FULL_HEADER_SIZE;
     let mut remaining = target_size;
-    let mut out = Vec::with_capacity(target_size.min(64 * 1024 * 1024));
+    let mut out = Vec::with_capacity(target_size.min(64 * 1024));
     while remaining > 0 {
         let block = data
             .get(cursor..cursor + BLOCK_HEADER_SIZE)
@@ -135,7 +135,7 @@ pub fn decompress_incremental(patch: &[u8], base: &[u8]) -> Result<Vec<u8>> {
     let mut cursor = PATCH_HEADER_SIZE;
     let mut base_cursor = 0usize;
     let mut remaining = target_size;
-    let mut out = Vec::with_capacity(target_size.min(64 * 1024 * 1024));
+    let mut out = Vec::with_capacity(target_size.min(64 * 1024));
     while remaining > 0 {
         let block =
             patch

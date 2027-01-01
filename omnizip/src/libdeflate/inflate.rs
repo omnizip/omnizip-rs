@@ -82,7 +82,15 @@ pub fn inflate_with_consumed(input: &[u8], expected_len: usize) -> Result<(Vec<u
     inflate_with_consumed_limit(input, expected_len, None)
 }
 
-fn inflate_with_consumed_limit(
+/// Like [`inflate_with_limit`] but also reports how many input bytes the
+/// DEFLATE stream consumed. `max_output` of `None` applies only the
+/// internal 1032× expansion safety bound.
+///
+/// # Errors
+///
+/// Returns [`Error`] on malformed/truncated input, or when the output
+/// would exceed `max_output` (or the internal safety bound).
+pub fn inflate_with_consumed_limit(
     input: &[u8],
     expected_len: usize,
     max_output: Option<usize>,
@@ -98,7 +106,12 @@ fn inflate_with_consumed_limit(
     // When the caller's cap is the binding limit, report it in errors
     // so bounded archive reads surface a clear "N-byte limit" message.
     let caller_cap = max_output.filter(|&cap| cap < safety);
-    let mut out = Vec::with_capacity(expected_len.min(max_out));
+    // `expected_len` is an untrusted header hint: cap the initial
+    // reserve so a lying archive cannot force a large allocation
+    // before a single byte is decoded. The Vec grows as real output
+    // is produced.
+    const MAX_INITIAL_CAPACITY: usize = 1 << 20;
+    let mut out = Vec::with_capacity(expected_len.min(max_out).min(MAX_INITIAL_CAPACITY));
 
     loop {
         let bfinal = reader.read_bits(1)?;

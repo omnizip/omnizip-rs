@@ -93,6 +93,34 @@ pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, crate::archive_core::Arch
     Ok(out)
 }
 
+/// Like [`zlib_decompress`] but refuses to produce more than
+/// `max_output` bytes (bounded reads: XAR TOC and compressed entries).
+///
+/// # Errors
+///
+/// [`ArchiveError::InvalidArchive`] on malformed input, or
+/// [`ArchiveError::Security`] when the output would exceed `max_output`.
+pub fn zlib_decompress_limited(
+    data: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, crate::archive_core::ArchiveError> {
+    use crate::archive_core::ArchiveError;
+    if data.len() < 6 || data[0] & 0x0F != 8 {
+        return inflate_all_limited(data, max_output);
+    }
+    let body = &data[2..data.len() - 4];
+    let stored = u32::from_be_bytes(
+        data[data.len() - 4..]
+            .try_into()
+            .map_err(|_| ArchiveError::InvalidArchive("xar: bad zlib trailer".into()))?,
+    );
+    let out = inflate_all_limited(body, max_output)?;
+    if adler32(&out) != stored {
+        return Err(ArchiveError::Checksum("xar: zlib adler32 mismatch".into()));
+    }
+    Ok(out)
+}
+
 fn inflate_all(data: &[u8]) -> Result<Vec<u8>, crate::archive_core::ArchiveError> {
     use crate::archive_core::ArchiveError;
     // The hint only sizes the first allocation; inflate's expansion
@@ -102,6 +130,22 @@ fn inflate_all(data: &[u8]) -> Result<Vec<u8>, crate::archive_core::ArchiveError
     let hint = (data.len() * 6).max(64);
     crate::libdeflate::inflate::inflate(data, hint)
         .map_err(|e| ArchiveError::InvalidArchive(format!("inflate: {e}")))
+}
+
+fn inflate_all_limited(
+    data: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, crate::archive_core::ArchiveError> {
+    use crate::archive_core::ArchiveError;
+    let hint = (data.len() * 6).max(64);
+    crate::libdeflate::inflate::inflate_with_limit(data, hint, max_output).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("-byte limit") {
+            ArchiveError::Security(format!("xar inflate: {msg}"))
+        } else {
+            ArchiveError::InvalidArchive(format!("inflate: {e}"))
+        }
+    })
 }
 
 /// RFC 1950 adler32.

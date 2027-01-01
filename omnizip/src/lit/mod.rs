@@ -483,15 +483,31 @@ impl Lit {
     /// [`Error::Unsupported`] for DRM sections and structure errors for
     /// missing or malformed section metadata.
     pub fn section_data(&self, section_id: usize) -> Result<Vec<u8>> {
+        self.section_data_limited(section_id, None)
+    }
+
+    /// [`Self::section_data`] with a hard cap on the decoded output.
+    /// Declared section sizes are checked before allocation and the
+    /// LZX chunks are decoded at most up to the cap.
+    pub fn section_data_limited(
+        &self,
+        section_id: usize,
+        max_output: Option<usize>,
+    ) -> Result<Vec<u8>> {
         if section_id == 0 {
             let start = usize::try_from(self.content_offset).unwrap_or(usize::MAX);
-            return self
-                .data
-                .get(start..)
-                .map(<[u8]>::to_vec)
-                .ok_or(Error::UnexpectedEof {
-                    what: "LIT section 0 content",
-                });
+            let data = self.data.get(start..).ok_or(Error::UnexpectedEof {
+                what: "LIT section 0 content",
+            })?;
+            if let Some(limit) = max_output {
+                if data.len() > limit {
+                    return Err(Error::Parse(format!(
+                        "LIT section 0 is {} bytes, over the {limit}-byte read limit",
+                        data.len()
+                    )));
+                }
+            }
+            return Ok(data.to_vec());
         }
         let section = self
             .sections
@@ -511,7 +527,7 @@ impl Lit {
             });
         }
         if section.compressed {
-            return self.decode_lzx_section(section);
+            return self.decode_lzx_section(section, max_output);
         }
         let dir = self.directory.as_ref().ok_or(Error::InvalidField {
             field: "LIT directory",
@@ -524,7 +540,11 @@ impl Lit {
         self.entry_bytes(entry)
     }
 
-    fn decode_lzx_section(&self, section: &LitSection) -> Result<Vec<u8>> {
+    fn decode_lzx_section(
+        &self,
+        section: &LitSection,
+        max_output: Option<usize>,
+    ) -> Result<Vec<u8>> {
         let dir = self.directory.as_ref().ok_or(Error::InvalidField {
             field: "LIT directory",
             value: 0,
@@ -555,13 +575,21 @@ impl Lit {
         if uncompressed_length == 0 {
             return Ok(Vec::new());
         }
+        if let Some(limit) = max_output {
+            if uncompressed_length > limit {
+                return Err(Error::Parse(format!(
+                    "LIT section {} declares {uncompressed_length} uncompressed bytes, over the {limit}-byte read limit",
+                    section.name
+                )));
+            }
+        }
         let reset_interval = section.reset_interval as usize;
         let mut points = Vec::with_capacity(section.reset_table.len() + 1);
         points.push(0usize);
         for &point in &section.reset_table {
             points.push(point as usize);
         }
-        let mut out = Vec::with_capacity(uncompressed_length.min(16 << 20));
+        let mut out = Vec::with_capacity(uncompressed_length.min(64 * 1024));
         let mut remaining = uncompressed_length;
         for (idx, &start) in points.iter().enumerate() {
             let end = points
@@ -658,12 +686,30 @@ impl Lit {
     /// [`Error::Unsupported`] for DRM-encrypted files and structure
     /// errors for missing entries.
     pub fn extract_file(&self, internal_name: &str) -> Result<Vec<u8>> {
+        self.extract_file_with_limit(internal_name, None)
+    }
+
+    /// [`Self::extract_file`] with a hard cap on the decoded section
+    /// stream and returned file (`None` keeps legacy unbounded reads).
+    pub fn extract_file_with_limit(
+        &self,
+        internal_name: &str,
+        max_output: Option<usize>,
+    ) -> Result<Vec<u8>> {
         let Some(entry) = self.find(internal_name) else {
             return Err(Error::Unsupported {
                 what: format!("LIT file not found: {internal_name}"),
             });
         };
         if entry.section == 0 {
+            if let Some(limit) = max_output {
+                if usize::try_from(entry.size).unwrap_or(usize::MAX) > limit {
+                    return Err(Error::Parse(format!(
+                        "LIT file '{internal_name}' declares {} bytes, over the {limit}-byte read limit",
+                        entry.size
+                    )));
+                }
+            }
             return self.entry_bytes(entry);
         }
         let section = self
@@ -687,7 +733,7 @@ impl Lit {
                 });
             }
         }
-        let data = self.section_data(entry.section as usize)?;
+        let data = self.section_data_limited(entry.section as usize, max_output)?;
         let start = usize::try_from(entry.offset).map_err(|_| Error::InvalidField {
             field: "LIT entry offset",
             value: 0,
@@ -696,6 +742,13 @@ impl Lit {
             field: "LIT entry size",
             value: 0,
         })?;
+        if let Some(limit) = max_output {
+            if len > limit {
+                return Err(Error::Parse(format!(
+                    "LIT file '{internal_name}' declares {len} bytes, over the {limit}-byte read limit"
+                )));
+            }
+        }
         let end = start.checked_add(len).ok_or(Error::InvalidField {
             field: "LIT entry size",
             value: 0,

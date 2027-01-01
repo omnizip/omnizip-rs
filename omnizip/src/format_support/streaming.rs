@@ -120,6 +120,18 @@ impl StreamParser {
     ///
     /// Returns a parse error for undetected/corrupt formats.
     pub fn new(data: &[u8]) -> Result<Self> {
+        Self::new_with_limit(data, None)
+    }
+
+    /// [`Self::new`] with a hard cap on each decoded file/folder
+    /// stream (`max_output` is passed to the CAB/CHM extractors so a
+    /// hostile declared size cannot allocate past it).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`], plus an error when a decoded stream exceeds
+    /// `max_output`.
+    pub fn new_with_limit(data: &[u8], max_output: Option<usize>) -> Result<Self> {
         let format = detect_format(data);
         if !matches!(format, FormatKind::Cab | FormatKind::Chm) {
             return Err(Error::InvalidSignature {
@@ -133,7 +145,8 @@ impl StreamParser {
         let files = match format {
             FormatKind::Cab => {
                 let cabinet = Cabinet::parse(data.to_vec())?;
-                let extracted = cabinet.extract_all()?;
+                let limit = max_output.map(|l| u64::try_from(l).unwrap_or(u64::MAX));
+                let extracted = cabinet.extract_all_with_limit(limit)?;
                 let mut contents: Vec<Vec<u8>> = vec![Vec::new(); cabinet.files.len()];
                 for (index, content) in extracted {
                     if let Some(slot) = contents.get_mut(index) {
@@ -156,7 +169,7 @@ impl StreamParser {
             }
             FormatKind::Chm => {
                 let chm = Chm::parse(data.to_vec())?;
-                let extracted = chm.extract_all()?;
+                let extracted = chm.extract_all_with_limit(max_output)?;
                 chm.files
                     .iter()
                     .zip(extracted)

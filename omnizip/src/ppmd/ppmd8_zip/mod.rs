@@ -188,9 +188,9 @@ pub(crate) fn decompress(
 ) -> Result<Vec<u8>, Error> {
     validate(order, mem_size, restore)?;
     let mut decoder = ppmd::PPMd8::new_decoder(data, order, mem_size, restore)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(out_len)
-        .map_err(|_| Error::MemoryAllocation)?;
+    // `out_len` is a declared size from the header: reserve a bounded
+    // starter capacity rather than trusting it up front.
+    let mut out = Vec::with_capacity(out_len.min(1 << 20));
     for _ in 0..out_len {
         let sym = decoder.decode_symbol().map_err(Error::IoError)?;
         if sym < 0 {

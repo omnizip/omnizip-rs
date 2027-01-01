@@ -745,20 +745,35 @@ impl Rar5Reader {
     }
 
     /// Packed bytes for an entry, decrypted when the entry carries a
-    /// CRYPT record and a password is available.
-    fn entry_packed(&self, index: usize) -> Result<Vec<u8>, ArchiveError> {
+    /// CRYPT record and a password is available. When `max_packed` is
+    /// set, the stored payload is checked against it before copying.
+    fn entry_packed(&self, index: usize, max_packed: Option<u64>) -> Result<Vec<u8>, ArchiveError> {
         let e = &self.entries[index];
         let raw = self
             .arena
             .get(e.data.0..e.data.1)
             .ok_or_else(|| ArchiveError::InvalidArchive("rar5: data out of bounds".into()))?;
+        if let Some(limit) = max_packed {
+            if raw.len() as u64 > limit {
+                return Err(ArchiveError::Security(format!(
+                    "rar5: entry '{}' packed data ({} bytes) exceeds the {limit}-byte compressed payload limit",
+                    e.name,
+                    raw.len()
+                )));
+            }
+        }
         match (&e.crypt, &self.password) {
             (Some(info), Some(pw)) => {
-                let mut plain = crate::rar::rar5_crypto::decrypt_entry(pw, info, raw)?;
-                if plain.len() > e.unpacked_size as usize {
-                    // LZ streams read their own block sizes; keep as-is.
+                let plain = crate::rar::rar5_crypto::decrypt_entry(pw, info, raw)?;
+                if let Some(limit) = max_packed {
+                    if plain.len() as u64 > limit {
+                        return Err(ArchiveError::Security(format!(
+                            "rar5: entry '{}' decrypted data ({} bytes) exceeds the read limit",
+                            e.name,
+                            plain.len()
+                        )));
+                    }
                 }
-                let _ = &mut plain;
                 Ok(plain)
             }
             (Some(_), None) => Err(ArchiveError::Security(format!(
@@ -772,7 +787,7 @@ impl Rar5Reader {
     /// Decode LZ entries in archive order up to `index`, maintaining
     /// the shared solid window; returns entry `index`'s bytes.
     fn decode_solid_prefix(&mut self, index: usize) -> Result<Vec<u8>, ArchiveError> {
-        self.decode_solid_prefix_with_cap(index, self.max_solid_folder_size)?;
+        self.decode_solid_prefix_with_cap(index, self.max_solid_folder_size, None)?;
         Ok(self
             .cached
             .as_ref()
@@ -782,13 +797,15 @@ impl Rar5Reader {
     }
 
     /// [`Self::decode_solid_prefix`] with an explicit dictionary-window
-    /// cap, returning `()` so callers can take the cached entry instead
-    /// of cloning it. The window is checked against `cap` BEFORE
-    /// `unpack_lz` allocates it.
+    /// cap and optional per-entry declared/decoded size cap, returning
+    /// `()` so callers can take the cached entry instead of cloning it.
+    /// The window is checked against `cap` BEFORE `unpack_lz` allocates
+    /// it.
     fn decode_solid_prefix_with_cap(
         &mut self,
         index: usize,
         cap: Option<u64>,
+        max_entry: Option<u64>,
     ) -> Result<(), ArchiveError> {
         if index < self.consumed {
             if let Some((i, ref data)) = self.cached {
@@ -812,7 +829,22 @@ impl Rar5Reader {
                     e.window_size as u64,
                     &format!("rar5: solid dictionary window for '{}'", e.name),
                 )?;
-                let packed = self.entry_packed(i)?;
+                if let Some(limit) = max_entry {
+                    if e.unpacked_size > limit {
+                        return Err(ArchiveError::Security(format!(
+                            "rar5: entry '{}' declares {} uncompressed bytes, over the {limit}-byte read limit",
+                            e.name, e.unpacked_size
+                        )));
+                    }
+                    if e.window_size as u64 > limit {
+                        return Err(ArchiveError::Security(format!(
+                            "rar5: entry '{}' window ({} bytes) exceeds the {limit}-byte read limit",
+                            e.name, e.window_size
+                        )));
+                    }
+                }
+                let packed_cap = max_entry.map(crate::archive_core::compressed_payload_cap);
+                let packed = self.entry_packed(i, packed_cap)?;
                 // The bit reader legitimately looks ahead past the last
                 // block into whatever follows; keep those real bytes.
                 let tail = self
@@ -837,6 +869,15 @@ impl Rar5Reader {
                 state.solid_offset += state.last_advance;
                 self.solid = state;
                 let out = res?;
+                if let Some(limit) = max_entry {
+                    if out.len() as u64 > limit {
+                        return Err(ArchiveError::Security(format!(
+                            "rar5: entry '{}' decoded {} bytes, over the {limit}-byte read limit",
+                            e.name,
+                            out.len()
+                        )));
+                    }
+                }
                 let keys = self.keys_for(i);
                 verify_hashes(
                     &e.name,
@@ -861,8 +902,9 @@ impl Rar5Reader {
         &mut self,
         index: usize,
         cap: Option<u64>,
+        max_entry: Option<u64>,
     ) -> Result<Vec<u8>, ArchiveError> {
-        self.decode_solid_prefix_with_cap(index, cap)?;
+        self.decode_solid_prefix_with_cap(index, cap, max_entry)?;
         Ok(self
             .cached
             .take()
@@ -912,6 +954,26 @@ impl ArchiveReader for Rar5Reader {
     }
 
     fn read_entry(&mut self, index: usize) -> Result<Vec<u8>, ArchiveError> {
+        self.read_entry_limited(index, None)
+    }
+
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &crate::archive_core::security::SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let limit = budget.remaining_stream_limit(policy);
+        self.read_entry_limited(index, limit)
+    }
+}
+
+impl Rar5Reader {
+    fn read_entry_limited(
+        &mut self,
+        index: usize,
+        max_entry: Option<u64>,
+    ) -> Result<Vec<u8>, ArchiveError> {
         let entry = self
             .entries
             .get(index)
@@ -922,6 +984,14 @@ impl ArchiveReader for Rar5Reader {
             return Ok(Vec::new());
         }
         if let Some(target) = &e.symlink_target {
+            if let Some(limit) = max_entry {
+                if target.len() as u64 > limit {
+                    return Err(ArchiveError::Security(format!(
+                        "rar5: entry '{}' symlink target exceeds the {limit}-byte read limit",
+                        e.name
+                    )));
+                }
+            }
             return Ok(target.as_bytes().to_vec());
         }
         if e.encrypted && (e.crypt.is_none() || self.password.is_none()) {
@@ -930,9 +1000,18 @@ impl ArchiveReader for Rar5Reader {
                 e.name
             )));
         }
+        if let Some(limit) = max_entry {
+            if e.unpacked_size > limit {
+                return Err(ArchiveError::Security(format!(
+                    "rar5: entry '{}' declares {} uncompressed bytes, over the {limit}-byte read limit",
+                    e.name, e.unpacked_size
+                )));
+            }
+        }
         if e.method == 0 {
             self.consumed = self.consumed.max(index + 1);
-            let raw = self.entry_packed(index)?;
+            let packed_cap = max_entry.map(crate::archive_core::compressed_payload_cap);
+            let raw = self.entry_packed(index, packed_cap)?;
             let keys = self.keys_for(index);
             verify_hashes(
                 &e.name,
@@ -942,10 +1021,26 @@ impl ArchiveReader for Rar5Reader {
                 keys.as_ref(),
                 &raw,
             )?;
-            let raw = &raw[..raw.len().min(e.unpacked_size as usize)];
+            let size = usize::try_from(e.unpacked_size).unwrap_or(usize::MAX);
+            let raw = &raw[..raw.len().min(size)];
+            if let Some(limit) = max_entry {
+                if raw.len() as u64 > limit {
+                    return Err(ArchiveError::Security(format!(
+                        "rar5: entry '{}' is {} bytes, over the {limit}-byte read limit",
+                        e.name,
+                        raw.len()
+                    )));
+                }
+            }
             return Ok(raw.to_vec());
         }
-        let out = self.decode_solid_prefix(index)?;
+        self.decode_solid_prefix_with_cap(index, self.max_solid_folder_size, max_entry)?;
+        let out = self
+            .cached
+            .as_ref()
+            .filter(|(i, _)| *i == index)
+            .map(|(_, d)| d.clone())
+            .unwrap_or_default();
         let keys = self.keys_for(index);
         verify_hashes(
             &e.name,
@@ -1002,9 +1097,11 @@ impl ArchiveReader for Rar5Reader {
                     e.name
                 )));
             }
+            let max_entry = budget.remaining_stream_limit(policy);
             let data = if e.method == 0 {
                 self.consumed = self.consumed.max(index + 1);
-                let raw = self.entry_packed(index)?;
+                let packed_cap = max_entry.map(crate::archive_core::compressed_payload_cap);
+                let raw = self.entry_packed(index, packed_cap)?;
                 let keys = self.keys_for(index);
                 verify_hashes(
                     &e.name,
@@ -1017,7 +1114,8 @@ impl ArchiveReader for Rar5Reader {
                 let end = raw.len().min(e.unpacked_size as usize);
                 raw[..end].to_vec()
             } else {
-                let out = self.take_solid_entry_with_cap(index, policy.max_solid_folder_size)?;
+                let out =
+                    self.take_solid_entry_with_cap(index, policy.max_solid_folder_size, max_entry)?;
                 let keys = self.keys_for(index);
                 verify_hashes(
                     &e.name,

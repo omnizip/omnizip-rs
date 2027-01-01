@@ -50,10 +50,16 @@ impl TarReader {
             };
             cursor += HEADER_SIZE;
 
-            let data_len = raw.size as usize;
-            let padded = data_len + padding_len(data_len);
+            let data_len = usize::try_from(raw.size)
+                .map_err(|_| ArchiveError::InvalidArchive("tar entry size out of range".into()))?;
+            let padded = data_len
+                .checked_add(padding_len(data_len))
+                .ok_or_else(|| ArchiveError::InvalidArchive("tar entry size overflow".into()))?;
+            let body_end = cursor.checked_add(padded).ok_or_else(|| {
+                ArchiveError::InvalidArchive("tar entry body offset overflow".into())
+            })?;
             let body = data
-                .get(cursor..cursor + padded)
+                .get(cursor..body_end)
                 .ok_or_else(|| ArchiveError::InvalidArchive("truncated entry body".into()))?;
 
             match raw.typeflag {
@@ -133,7 +139,7 @@ impl TarReader {
                 }
             }
 
-            cursor += padded;
+            cursor = body_end;
         }
 
         if pending_pax_sparse.is_some() {
@@ -628,7 +634,32 @@ impl ArchiveReader for TarReader {
             .spans
             .get(index)
             .ok_or_else(|| ArchiveError::InvalidArchive(format!("no entry {index}")))?;
-        Ok(self.data[*offset..*offset + *len].to_vec())
+        let end = offset
+            .checked_add(*len)
+            .ok_or_else(|| ArchiveError::InvalidArchive("tar entry span overflow".into()))?;
+        self.data
+            .get(*offset..end)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| ArchiveError::InvalidArchive("tar entry body out of bounds".into()))
+    }
+
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &crate::archive_core::security::SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let limit = budget.remaining_stream_limit(policy);
+        let (name, declared, span_len) = {
+            let entry = self
+                .entries
+                .get(index)
+                .ok_or_else(|| ArchiveError::InvalidArchive(format!("no entry {index}")))?;
+            let span_len = self.spans.get(index).map_or(0, |&(_, len)| len as u64);
+            (entry.name.clone(), entry.size.unwrap_or(span_len), span_len)
+        };
+        crate::archive_core::ensure_within_limit(&name, declared.max(span_len), limit)?;
+        self.read_entry(index)
     }
 }
 

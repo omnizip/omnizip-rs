@@ -308,6 +308,36 @@ impl SecurityPolicy {
         enforce_solid_folder_size(self.max_solid_folder_size, size, what)
     }
 
+    /// Largest output a whole-stream decoder may produce for an input of
+    /// `compressed_bytes` under this policy: the tightest of the
+    /// per-entry cap, the archive-wide total cap and the ratio allowance
+    /// (with its grace floor). Used by readers whose metadata or payload
+    /// must be decoded before individual entries are known (RPM payload
+    /// CPIO, XAR TOC, 7z encoded header) so expansion is bounded before
+    /// it is allocated.
+    ///
+    /// Returns `None` only when every relevant cap is disabled.
+    #[must_use]
+    pub fn stream_output_limit(&self, compressed_bytes: u64) -> Option<u64> {
+        let mut limit: Option<u64> = None;
+        let mut tighten = |cap: u64| {
+            limit = Some(limit.map_or(cap, |current| current.min(cap)));
+        };
+        if let Some(cap) = self.max_entry_size {
+            tighten(cap);
+        }
+        if let Some(cap) = self.max_total_size {
+            tighten(cap);
+        }
+        if let Some(ratio) = self.max_ratio {
+            let allowed = compressed_bytes
+                .saturating_mul(ratio)
+                .max(self.ratio_grace_bytes);
+            tighten(allowed);
+        }
+        limit
+    }
+
     /// Enforce [`Self::max_ratio`] with the [`Self::ratio_grace_bytes`]
     /// floor: outputs at or below the floor always pass, so small
     /// archives never false-positive; above it, `decompressed_bytes`
@@ -492,6 +522,32 @@ impl ExtractionBudget {
             })?;
         }
         Ok(())
+    }
+
+    /// Like [`Self::remaining_stream_limit`] but without the per-entry
+    /// cap: the remaining archive-wide total and ratio allowance. Used
+    /// for solid multi-entry folders (7z, RAR) whose whole-block decode
+    /// legitimately spans several entries yet must stay within the
+    /// shared extraction budget.
+    #[must_use]
+    pub fn remaining_total_limit(&self, policy: &SecurityPolicy) -> Option<u64> {
+        let mut limit: Option<u64> = None;
+        let mut tighten = |cap: u64| {
+            limit = Some(limit.map_or(cap, |current| current.min(cap)));
+        };
+        if let Some(total) = policy.max_total_size {
+            tighten(total);
+        }
+        if self.ratio_tracked() {
+            if let Some(ratio) = policy.max_ratio {
+                let allowed = self
+                    .input_bytes()
+                    .saturating_mul(ratio)
+                    .max(policy.ratio_grace_bytes);
+                tighten(allowed);
+            }
+        }
+        limit.map(|cap| cap.saturating_sub(self.decompressed_bytes()))
     }
 
     /// Largest number of additional decompressed bytes a single

@@ -462,6 +462,23 @@ impl ArchiveReader for WarcReader {
             .map(|record| record.block.clone())
             .ok_or_else(|| ArchiveError::InvalidArchive(format!("no WARC record {index}")))
     }
+
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &crate::archive_core::security::SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let limit = budget.remaining_stream_limit(policy);
+        let declared = self
+            .records
+            .get(index)
+            .ok_or_else(|| ArchiveError::InvalidArchive(format!("no WARC record {index}")))?
+            .block
+            .len() as u64;
+        crate::archive_core::ensure_within_limit(&format!("WARC record {index}"), declared, limit)?;
+        self.read_entry(index)
+    }
 }
 
 /// Builds a WARC file deterministically.

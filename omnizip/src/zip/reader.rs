@@ -497,14 +497,18 @@ impl ArchiveReader for ZipReader {
         // Symlink targets live in the entry body; resolve them now so
         // the unified model carries them. Metadata listing must not
         // consume the read budget, so decode bounded by the per-entry
-        // cap only (never charging the cumulative budget).
+        // cap only (never charging the cumulative budget). Without a
+        // policy, bound the metadata decode by the symlink-target cap
+        // so a hostile entry body cannot expand unbounded during
+        // listing.
         for i in 0..self.entries.len() {
             let needs_target = matches!(
                 &self.entries[i].entry.kind,
                 crate::archive_core::EntryKind::Symlink(t) if t.is_empty()
             );
             if needs_target {
-                if let Ok(body) = self.read_entry_inner_with(i, false) {
+                let limit = self.decode_limit(false).or(Some(MAX_SYMLINK_TARGET_DECODE));
+                if let Ok(body) = self.read_entry_with_limit(i, limit) {
                     if let crate::archive_core::EntryKind::Symlink(ref mut empty) =
                         self.entries[i].entry.kind
                     {
@@ -519,7 +523,20 @@ impl ArchiveReader for ZipReader {
     fn read_entry(&mut self, index: usize) -> Result<Vec<u8>, ArchiveError> {
         self.read_entry_inner(index)
     }
+
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &crate::archive_core::security::SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        self.read_entry_bounded_inner(index, policy, budget)
+    }
 }
+
+/// Per-entry cap on the symlink-target body decoded during metadata
+/// listing when no reader policy is configured.
+const MAX_SYMLINK_TARGET_DECODE: usize = 64 * 1024;
 
 #[cfg(test)]
 mod tests {
@@ -755,9 +772,62 @@ impl crate::archive_core::ParallelReader for ZipReader {
     fn read_entry_shared(&self, index: usize) -> Result<Vec<u8>, ArchiveError> {
         self.read_entry_inner(index)
     }
+
+    fn read_entry_shared_bounded(
+        &self,
+        index: usize,
+        policy: &crate::archive_core::security::SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        self.read_entry_bounded_inner(index, policy, budget)
+    }
 }
 
 impl ZipReader {
+    /// Decode one entry with an explicit output cap (used by
+    /// [`ArchiveReader::read_entry_bounded`] when no internal policy is
+    /// configured): declared size and compressed payload are validated
+    /// before allocation and the cap is passed into the decoder.
+    fn read_entry_with_limit(
+        &self,
+        index: usize,
+        max_output: Option<usize>,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let (data_start, csize, _method, flags) = self.raw_entry(index)?;
+        let end = data_start
+            .checked_add(csize)
+            .ok_or_else(|| ArchiveError::InvalidArchive("entry size overflow".into()))?;
+        let raw = self
+            .data
+            .get(data_start..end)
+            .ok_or_else(|| ArchiveError::InvalidArchive("truncated entry data".into()))?;
+        let st = &self.entries[index];
+        st.decode_payload(raw, flags, self.password.as_deref(), max_output)
+    }
+
+    fn read_entry_bounded_inner(
+        &self,
+        index: usize,
+        policy: &crate::archive_core::security::SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let outer_limit = budget.remaining_stream_limit(policy);
+        if self.policy.is_some() {
+            // The reader's own bounded-read policy already passed the
+            // cap into the decoders; enforce the caller's remaining
+            // budget on the result as well.
+            let data = self.read_entry_inner(index)?;
+            crate::archive_core::ensure_within_limit(
+                &format!("entry {index}"),
+                data.len() as u64,
+                outer_limit,
+            )?;
+            return Ok(data);
+        }
+        let limit = outer_limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
+        self.read_entry_with_limit(index, limit)
+    }
+
     /// The maximum number of bytes a read may produce under the active
     /// policy (per-entry cap, remaining total budget and ratio
     /// allowance combined). `None` when no policy is active.

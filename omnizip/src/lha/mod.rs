@@ -172,6 +172,22 @@ impl ArchiveReader for LhaReader {
         }
         Ok(output)
     }
+
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &crate::archive_core::security::SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let limit = budget.remaining_stream_limit(policy);
+        let (name, declared) = self
+            .headers
+            .get(index)
+            .map(|h| (h.name.clone(), h.orig_size))
+            .ok_or_else(|| ArchiveError::InvalidArchive(format!("no LHA entry {index}")))?;
+        crate::archive_core::ensure_within_limit(&name, declared, limit)?;
+        self.read_entry(index)
+    }
 }
 
 #[cfg(test)]

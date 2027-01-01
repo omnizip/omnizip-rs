@@ -709,7 +709,9 @@ impl Ppmd8Model {
 
     /// Decode exactly `len` bytes from the decoder.
     pub fn decode_stream(&mut self, dec: &mut ArithDecoder, len: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(len);
+        // `len` may come from an untrusted declared size: cap the
+        // initial reserve and grow with actual decoded output.
+        let mut out = Vec::with_capacity(len.min(1 << 20));
         while out.len() < len {
             let byte = self.decode_byte_bits(dec);
             self.update_run_state(byte);

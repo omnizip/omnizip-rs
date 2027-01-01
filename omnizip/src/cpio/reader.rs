@@ -112,7 +112,9 @@ impl CpioReader {
                     rdev_minor: Some(rdev & 0xFF),
                 });
                 spans.push((body_start, filesize));
-                cursor = body_start + filesize;
+                cursor = body_start
+                    .checked_add(filesize)
+                    .ok_or_else(|| ArchiveError::InvalidArchive("cpio body overflow".into()))?;
                 continue;
             }
             if magic == b"070701" {
@@ -154,7 +156,10 @@ impl CpioReader {
 
             let padded_hdr = HEADER_SIZE + namesize;
             let pad = pad4(padded_hdr);
-            let body_start = name_start + namesize + pad;
+            let body_start = name_start
+                .checked_add(namesize)
+                .and_then(|v| v.checked_add(pad))
+                .ok_or_else(|| ArchiveError::InvalidArchive("cpio body overflow".into()))?;
             let body_pad = pad4(filesize);
             let body_end = body_start
                 .checked_add(filesize)
@@ -241,7 +246,32 @@ impl ArchiveReader for CpioReader {
             .get(index)
             .copied()
             .ok_or_else(|| ArchiveError::InvalidArchive(format!("no cpio entry {index}")))?;
-        Ok(self.data.get(start..start + len).unwrap_or(&[]).to_vec())
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| ArchiveError::InvalidArchive("cpio entry span overflow".into()))?;
+        self.data
+            .get(start..end)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| ArchiveError::InvalidArchive("cpio entry body out of bounds".into()))
+    }
+
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &crate::archive_core::security::SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let limit = budget.remaining_stream_limit(policy);
+        let (name, declared, span_len) = {
+            let entry = self
+                .entries
+                .get(index)
+                .ok_or_else(|| ArchiveError::InvalidArchive(format!("no cpio entry {index}")))?;
+            let span_len = self.spans.get(index).map_or(0, |&(_, len)| len as u64);
+            (entry.name.clone(), entry.size.unwrap_or(span_len), span_len)
+        };
+        crate::archive_core::ensure_within_limit(&name, declared.max(span_len), limit)?;
+        self.read_entry(index)
     }
 }
 

@@ -291,7 +291,7 @@ impl<'a> LzxDecoder<'a> {
 
     /// Decode the whole folder stream: `output_length` bytes total.
     pub fn decode_folder(&mut self) -> Result<Vec<u8>> {
-        let mut output = Vec::with_capacity(self.output_length.min(16 << 20));
+        let mut output = Vec::with_capacity(self.output_length.min(64 * 1024));
         if self.output_length > 0 {
             // Intel filesize header, once per stream (Ruby: top of decompress).
             if !self.header_read {

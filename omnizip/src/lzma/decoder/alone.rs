@@ -34,6 +34,37 @@ const UNKNOWN_SIZE: u64 = u64::MAX;
 /// Returns [`LzmaError::Corrupt`] on header truncation, invalid property
 /// bytes, or any decoder-side corruption.
 pub fn lzma_alone_decompress(input: &[u8]) -> Result<Vec<u8>, LzmaError> {
+    let (lc, lp, pb, dict_size, uncompressed_size, stream) = parse_alone_header(input)?;
+    let mut decoder = Lzma1Decoder::new(lc, lp, pb, dict_size);
+    decoder.decode(stream, uncompressed_size, true)
+}
+
+/// Like [`lzma_alone_decompress`] but refuses to produce more than
+/// `max_output` bytes. The declared size is checked before decoding and
+/// unknown-size (EOPM-terminated) streams stop at the cap, so a hostile
+/// header cannot allocate beyond the bound. Invalid property bytes are
+/// reported as [`LzmaError::Corrupt`] instead of panicking.
+///
+/// # Errors
+///
+/// Same as [`lzma_alone_decompress`], plus a limit error when the
+/// output would exceed `max_output`.
+pub fn lzma_alone_decompress_with_limit(
+    input: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, LzmaError> {
+    let (lc, lp, pb, dict_size, uncompressed_size, stream) = parse_alone_header(input)?;
+    if lc + lp > 8 {
+        return Err(LzmaError::Corrupt {
+            reason: format!("invalid LZMA properties: lc={lc} + lp={lp} > 8"),
+        });
+    }
+    let mut decoder = Lzma1Decoder::new(lc, lp, pb, dict_size);
+    let cap = u64::try_from(max_output).unwrap_or(u64::MAX);
+    decoder.decode_with_limit(stream, uncompressed_size, true, cap)
+}
+
+fn parse_alone_header(input: &[u8]) -> Result<(u32, u32, u32, u32, Option<u64>, &[u8]), LzmaError> {
     if input.len() < HEADER_SIZE {
         return Err(LzmaError::Corrupt {
             reason: format!(
@@ -60,9 +91,14 @@ pub fn lzma_alone_decompress(input: &[u8]) -> Result<Vec<u8>, LzmaError> {
         Some(raw_size)
     };
 
-    let stream = &input[HEADER_SIZE..];
-    let mut decoder = Lzma1Decoder::new(lc, lp, pb, dict_size);
-    decoder.decode(stream, uncompressed_size, true)
+    Ok((
+        lc,
+        lp,
+        pb,
+        dict_size,
+        uncompressed_size,
+        &input[HEADER_SIZE..],
+    ))
 }
 
 #[cfg(test)]

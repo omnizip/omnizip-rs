@@ -570,7 +570,7 @@ impl Rar4Reader {
     /// Decode entries in archive order up to `index`, keeping the
     /// solid unpacker state correct; returns entry `index`'s bytes.
     fn decode_prefix(&mut self, index: usize) -> Result<Vec<u8>, ArchiveError> {
-        self.decode_prefix_with_cap(index, self.max_solid_folder_size)?;
+        self.decode_prefix_with_cap(index, self.max_solid_folder_size, None)?;
         Ok(self
             .cached
             .as_ref()
@@ -579,14 +579,16 @@ impl Rar4Reader {
             .unwrap_or_default())
     }
 
-    /// [`Self::decode_prefix`] with an explicit dictionary-window cap,
-    /// returning `()` so callers can take the cached entry instead of
-    /// cloning it. The window is checked against `cap` BEFORE the
-    /// unpacker allocates it.
+    /// [`Self::decode_prefix`] with an explicit dictionary-window cap
+    /// and an optional per-entry declared/decoded size cap, returning
+    /// `()` so callers can take the cached entry instead of cloning it.
+    /// The window is checked against `cap` BEFORE the unpacker
+    /// allocates it.
     fn decode_prefix_with_cap(
         &mut self,
         index: usize,
         cap: Option<u64>,
+        max_entry: Option<u64>,
     ) -> Result<(), ArchiveError> {
         if index < self.consumed {
             if let Some((i, ref data)) = self.cached {
@@ -604,7 +606,7 @@ impl Rar4Reader {
             let out = if self.entries[i].is_dir {
                 Some(Vec::new())
             } else {
-                match self.decode_entry_with_cap(i, cap) {
+                match self.decode_entry_with_cap(i, cap, max_entry) {
                     Ok(out) => Some(out),
                     Err(err) if i == index => return Err(err),
                     // A failing member before the requested one must not
@@ -632,8 +634,9 @@ impl Rar4Reader {
         &mut self,
         index: usize,
         cap: Option<u64>,
+        max_entry: Option<u64>,
     ) -> Result<Vec<u8>, ArchiveError> {
-        self.decode_prefix_with_cap(index, cap)?;
+        self.decode_prefix_with_cap(index, cap, max_entry)?;
         Ok(self
             .cached
             .take()
@@ -643,13 +646,14 @@ impl Rar4Reader {
     }
 
     fn decode_entry(&mut self, index: usize) -> Result<Vec<u8>, ArchiveError> {
-        self.decode_entry_with_cap(index, self.max_solid_folder_size)
+        self.decode_entry_with_cap(index, self.max_solid_folder_size, None)
     }
 
     fn decode_entry_with_cap(
         &mut self,
         index: usize,
         cap: Option<u64>,
+        max_entry: Option<u64>,
     ) -> Result<Vec<u8>, ArchiveError> {
         let e = self.entries[index].clone();
         if e.split_open {
@@ -662,6 +666,27 @@ impl Rar4Reader {
                 "rar4: entry '{}' is encrypted; password required",
                 e.name
             )));
+        }
+        if let Some(limit) = max_entry {
+            if e.unpacked_size > limit {
+                return Err(ArchiveError::Security(format!(
+                    "rar4: entry '{}' declares {} uncompressed bytes, over the {limit}-byte read limit",
+                    e.name, e.unpacked_size
+                )));
+            }
+            if e.method != RAR4_METHOD_STORE && e.window_size as u64 > limit {
+                return Err(ArchiveError::Security(format!(
+                    "rar4: entry '{}' window ({} bytes) exceeds the {limit}-byte read limit",
+                    e.name, e.window_size
+                )));
+            }
+            let packed_len = e.data.1.saturating_sub(e.data.0) as u64;
+            if packed_len > crate::archive_core::compressed_payload_cap(limit) {
+                return Err(ArchiveError::Security(format!(
+                    "rar4: entry '{}' packed data ({packed_len} bytes) exceeds the {limit}-byte read limit",
+                    e.name
+                )));
+            }
         }
         let mut packed = self
             .arena
@@ -701,7 +726,8 @@ impl Rar4Reader {
                     other => other,
                 })?
         };
-        if out.len() < e.unpacked_size as usize {
+        let entry_size = usize::try_from(e.unpacked_size).unwrap_or(usize::MAX);
+        if out.len() < entry_size {
             return Err(ArchiveError::InvalidArchive(format!(
                 "rar4: entry '{}': decoded {} of {} bytes",
                 e.name,
@@ -709,7 +735,16 @@ impl Rar4Reader {
                 e.unpacked_size
             )));
         }
-        out.truncate(e.unpacked_size as usize);
+        if let Some(limit) = max_entry {
+            if out.len() as u64 > limit {
+                return Err(ArchiveError::Security(format!(
+                    "rar4: entry '{}' decoded {} bytes, over the {limit}-byte read limit",
+                    e.name,
+                    out.len()
+                )));
+            }
+        }
+        out.truncate(entry_size);
         if let Some(crc) = e.crc32 {
             let computed = crate::archive_core::crc32(&out);
             if computed != crc {
@@ -764,6 +799,26 @@ impl ArchiveReader for Rar4Reader {
     }
 
     fn read_entry(&mut self, index: usize) -> Result<Vec<u8>, ArchiveError> {
+        self.read_entry_limited(index, None)
+    }
+
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &crate::archive_core::security::SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let limit = budget.remaining_stream_limit(policy);
+        self.read_entry_limited(index, limit)
+    }
+}
+
+impl Rar4Reader {
+    fn read_entry_limited(
+        &mut self,
+        index: usize,
+        max_entry: Option<u64>,
+    ) -> Result<Vec<u8>, ArchiveError> {
         let e = self
             .entries
             .get(index)
@@ -771,15 +826,29 @@ impl ArchiveReader for Rar4Reader {
         if e.is_dir {
             return Ok(Vec::new());
         }
+        if let Some(limit) = max_entry {
+            if e.unpacked_size > limit {
+                return Err(ArchiveError::Security(format!(
+                    "rar4: entry '{}' declares {} uncompressed bytes, over the {limit}-byte read limit",
+                    e.name, e.unpacked_size
+                )));
+            }
+        }
         // Store and unknown-version entries decode directly; LZ paths
         // go through the ordered solid prefix.
         if e.method == RAR4_METHOD_STORE
             && !matches!(e.unp_ver, 15 | 20 | 26 | 29 | 36)
             && !e.encrypted
         {
-            return self.decode_entry(index);
+            return self.decode_entry_with_cap(index, self.max_solid_folder_size, max_entry);
         }
-        self.decode_prefix(index)
+        self.decode_prefix_with_cap(index, self.max_solid_folder_size, max_entry)?;
+        Ok(self
+            .cached
+            .as_ref()
+            .filter(|(i, _)| *i == index)
+            .map(|(_, d)| d.clone())
+            .unwrap_or_default())
     }
 
     /// Sequential bounded-memory extraction: entries decode in archive
@@ -817,13 +886,14 @@ impl ArchiveReader for Rar4Reader {
                 .ok_or_else(|| ArchiveError::InvalidArchive(format!("rar4: no entry {index}")))?
                 .clone();
             let cap = policy.max_solid_folder_size;
+            let max_entry = budget.remaining_stream_limit(policy);
             let data = if e.method == RAR4_METHOD_STORE
                 && !matches!(e.unp_ver, 15 | 20 | 26 | 29 | 36)
                 && !e.encrypted
             {
-                self.decode_entry_with_cap(index, cap)?
+                self.decode_entry_with_cap(index, cap, max_entry)?
             } else {
-                self.take_prefix_entry_with_cap(index, cap)?
+                self.take_prefix_entry_with_cap(index, cap, max_entry)?
             };
             write_entry_secured(output_dir, policy, &budget, safe, entry, Some(&data))?;
         }

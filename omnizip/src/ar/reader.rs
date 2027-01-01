@@ -150,11 +150,33 @@ impl ArchiveReader for ArReader {
             .get(index)
             .copied()
             .ok_or_else(|| ArchiveError::InvalidArchive(format!("no ar entry {index}")))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| ArchiveError::InvalidArchive("ar member span overflow".into()))?;
         Ok(self
             .data
-            .get(start..start + len)
+            .get(start..end)
             .ok_or_else(|| ArchiveError::InvalidArchive("truncated ar member data".into()))?
             .to_vec())
+    }
+
+    fn read_entry_bounded(
+        &mut self,
+        index: usize,
+        policy: &crate::archive_core::security::SecurityPolicy,
+        budget: &crate::archive_core::security::ExtractionBudget,
+    ) -> Result<Vec<u8>, ArchiveError> {
+        let limit = budget.remaining_stream_limit(policy);
+        let (name, declared, span_len) = {
+            let entry = self
+                .entries
+                .get(index)
+                .ok_or_else(|| ArchiveError::InvalidArchive(format!("no ar entry {index}")))?;
+            let span_len = self.spans.get(index).map_or(0, |&(_, len)| len as u64);
+            (entry.name.clone(), entry.size.unwrap_or(span_len), span_len)
+        };
+        crate::archive_core::ensure_within_limit(&name, declared.max(span_len), limit)?;
+        self.read_entry(index)
     }
 }
 
