@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Use distinct dictionary bytes in dcz mismatch assertion by @[object]
+- Use non-word test dictionary bytes in dcz test by @[object]
+- Add Zstandard seekable format, patch-from and RFC 9842 dcz framing by @[object]
+- Add ZIP methods 98/99/91 boundaries and sparse TAR validation ([#1030](https://github.com/omnizip/omnizip-rs/pull/1030)) by @[object]
+- Pass Option password in 7z filter encryption test by @[object]
+- Fix moved plain length in solid 7z filter branch by @[object]
+- Fix 7z writer filtered data clone type by @[object]
+- Add 7z writer Delta/BCJ filter pipeline and document RAR boundary by @[object]
+
+### Other
+
 - Add opt-in Tokio async I/O adapters ([#1034](https://github.com/omnizip/omnizip-rs/pull/1034)) by @[object]
 - Fix Windows mtree verify test by omitting Unix-only symlink entry by @[object]
 - Fix LHA CRC test target and BSD ar interop expectation by @[object]
