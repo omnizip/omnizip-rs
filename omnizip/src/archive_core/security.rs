@@ -6,7 +6,7 @@
 
 use crate::archive_core::error::ArchiveError;
 use crate::archive_core::ArchiveEntry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -307,8 +307,8 @@ impl SecurityPolicy {
 /// case tables (e.g. NTFS invariant upper-case) are not modelled.
 #[derive(Debug, Default)]
 pub struct PathCollisionTracker {
-    exact: HashSet<String>,
-    folded: HashMap<String, String>,
+    exact: BTreeSet<String>,
+    folded: BTreeMap<String, String>,
 }
 
 impl PathCollisionTracker {

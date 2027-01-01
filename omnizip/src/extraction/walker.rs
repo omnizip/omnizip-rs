@@ -319,7 +319,7 @@ fn extract_ole(data: &[u8], sink: &mut WalkSink<'_>) -> Result<()> {
         }
     }
     let reader = crate::ole::reader::OleReader::from_bytes(data)?;
-    let mut lookups: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut lookups: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut dumped = Vec::new();
     for (name, is_dir, _size) in reader.stream_paths() {
         if is_dir {
@@ -357,8 +357,8 @@ fn extract_msi_files(data: &[u8]) -> std::result::Result<Vec<ExtractedFile>, ()>
     }
     let ole = crate::ole::reader::OleReader::from_bytes(data).map_err(|_| ())?;
     let streams = ole.stream_paths();
-    let mut by_key: std::collections::HashMap<&str, &crate::ole::msi::MsiFileEntry> =
-        std::collections::HashMap::new();
+    let mut by_key: std::collections::BTreeMap<&str, &crate::ole::msi::MsiFileEntry> =
+        std::collections::BTreeMap::new();
     for entry in &entries {
         by_key.insert(entry.file_key.as_str(), entry);
     }
