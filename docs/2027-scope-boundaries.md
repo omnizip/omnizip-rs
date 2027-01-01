@@ -94,10 +94,13 @@ Still deferred: ZIP methods 91 (ZEE preliminary), 95 (XZ), 98 (PPMd), 99
 (LZFSE), sparse TAR verification, and LHA compression output beyond
 stored `-lh0-` (plus `-lh1-`–`-lh4-`/`-lzs-` decoding).
 
-### UDF, SquashFS, WIM and RAR 7 fixtures (`#991`)
+### UDF, SquashFS, WIM and RAR 7 fixtures (`#991`, `#1032`)
 
 Read-only UDF/SquashFS/WIM support and RAR 7 long-range fixtures are deferred
-for the same effort/attack-surface reasons. The existing RAR5 corpus and
+for the same effort/attack-surface reasons. `docs/FORMAT-READERS-SCOPING.md`
+records the permanent scoping decision and the prerequisites (fixture corpus,
+bounded metadata/block handling, fuzz targets, CLI/API integration, and LZO /
+LZX / XPRESS / LZMS codecs) for revisiting them. The existing RAR5 corpus and
 Windows/7-Zip fixtures remain the priority; new format work is additive and
 must not destabilize current readers.
 
