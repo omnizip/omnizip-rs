@@ -17,6 +17,8 @@ lits = "lits"
 indx = "indx"
 flate = "flate"
 CNA = "CNA"
+OPF = "OPF"
+opf = "opf"
 
 # Exclude binary dictionary files and generated tables
 [files]
