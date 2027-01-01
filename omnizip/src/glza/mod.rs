@@ -273,6 +273,53 @@ impl Codec for GlzaCodec {
         }
         Ok(out)
     }
+
+    fn default_fast_level(&self) -> u8 {
+        0
+    }
+
+    fn default_balanced_level(&self) -> u8 {
+        0
+    }
+
+    fn default_max_ratio_level(&self) -> u8 {
+        0
+    }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        crate::codecs::Capabilities {
+            // GLZA has a single fixed grammar encoder; the level is ignored.
+            min_level: 0,
+            max_level: 0,
+            streaming: false,
+            parallel_batch: true,
+            has_static_dictionary: false,
+            content_type_aware: false,
+            approx_throughput_mbps: 1,
+        }
+    }
+}
+
+/// GLZA memory budget: the grammar builder works one chunk at a time
+/// (chunks above [`MAX_GLZA_CHUNK_SIZE`] are compressed independently).
+/// The prefix-doubling suffix array holds ~20 B/byte of arrays and the
+/// grammar replacements another ~40 B/byte; the decompressor expands one
+/// chunk into symbol/rule structures.
+impl crate::codecs::MemoryBudget for GlzaCodec {
+    fn estimated_compress_memory(&self, input_len: usize, _level: CompressionLevel) -> usize {
+        let chunk = input_len.min(MAX_GLZA_CHUNK_SIZE);
+        input_len
+            .saturating_add(input_len / 2)
+            .saturating_add(chunk.saturating_mul(64))
+            .saturating_add(64 * 1024)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        let chunk = original_len.min(MAX_GLZA_CHUNK_SIZE);
+        original_len
+            .saturating_add(chunk.saturating_mul(8))
+            .saturating_add(64 * 1024)
+    }
 }
 
 #[cfg(test)]

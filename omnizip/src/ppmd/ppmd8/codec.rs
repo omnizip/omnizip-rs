@@ -112,6 +112,54 @@ impl Codec for Ppmd8Codec {
             reason: e.to_string(),
         })
     }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        crate::codecs::Capabilities {
+            min_level: 0,
+            max_level: 22,
+            streaming: false,
+            parallel_batch: true,
+            has_static_dictionary: false,
+            content_type_aware: false,
+            approx_throughput_mbps: 3,
+        }
+    }
+}
+
+/// PPMd8 memory budget: the bounded context trie (`max_nodes` × ~40 B,
+/// capped by the 64 MiB default budget) and the flat `BitModel` table
+/// (`table_slots` × 4 B, derived from `max_nodes`) plus input/output.
+impl crate::codecs::MemoryBudget for Ppmd8Codec {
+    fn estimated_compress_memory(&self, input_len: usize, level: CompressionLevel) -> usize {
+        let order = usize::from(Self::level_to_order(level));
+        let max_nodes = (DEFAULT_MEMORY_BUDGET_BYTES / BYTES_PER_NODE).max(10_000);
+        // Each input byte creates at most `order` contexts.
+        let nodes = input_len.saturating_mul(order).min(max_nodes);
+        let slots = (max_nodes.min(1 << 20) / 4)
+            .next_power_of_two()
+            .clamp(1 << 12, 1 << 20);
+        let models_bytes = slots * 4; // BitModel is two u16 counters
+        input_len
+            .saturating_add(input_len / 2)
+            .saturating_add(nodes.saturating_mul(BYTES_PER_NODE))
+            .saturating_add(models_bytes)
+            .saturating_add(4096)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        let max_nodes = (DEFAULT_MEMORY_BUDGET_BYTES / BYTES_PER_NODE).max(10_000);
+        // Assume up to order 8 contexts per decoded byte, capped by the
+        // node budget enforced by RESTART restoration.
+        let nodes = original_len.saturating_mul(8).min(max_nodes);
+        let slots = (max_nodes.min(1 << 20) / 4)
+            .next_power_of_two()
+            .clamp(1 << 12, 1 << 20);
+        let models_bytes = slots * 4;
+        original_len
+            .saturating_add(nodes.saturating_mul(BYTES_PER_NODE))
+            .saturating_add(models_bytes)
+            .saturating_add(4096)
+    }
 }
 
 /// Compress `input` with the given `max_order` using the PPMd8 model.

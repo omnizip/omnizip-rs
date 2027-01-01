@@ -77,6 +77,33 @@ impl Codec for Deflate64Codec {
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
         self.decompress_with_limit(compressed, expected_len, usize::MAX)
     }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        crate::codecs::Capabilities {
+            min_level: MIN_LEVEL,
+            max_level: MAX_LEVEL,
+            // No streaming encoder/decoder implementation.
+            streaming: false,
+            parallel_batch: true,
+            has_static_dictionary: false,
+            content_type_aware: false,
+            approx_throughput_mbps: 40,
+        }
+    }
+}
+
+/// Deflate64 memory budget: the token stream (8 B/token worst case), the
+/// 64 KiB hash-chain / BT4 match-finder tables, the optimal-parse DP
+/// arrays per 128 KiB block, and the wire output buffer.
+impl crate::codecs::MemoryBudget for Deflate64Codec {
+    fn estimated_compress_memory(&self, input_len: usize, _level: CompressionLevel) -> usize {
+        input_len.saturating_mul(10).saturating_add(4 * 1024 * 1024)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        // inflate64 output buffer + Huffman tables / 64 KiB history window.
+        original_len.saturating_add(128 * 1024).saturating_add(4096)
+    }
 }
 
 impl Deflate64Codec {

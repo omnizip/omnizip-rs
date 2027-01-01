@@ -4,12 +4,25 @@
 //! 64 MiB), a chunked file reader, plus a memory budget manager
 //! (`MemoryManager`, 256 MiB default) with allocate/release
 //! accounting and disk-spill strategy.
+//!
+//! # Bounded-memory file API
+//!
+//! [`compress_file`] and [`decompress_file`] are file-to-file codec
+//! helpers with an explicit memory budget: input and output are moved
+//! through [`ChunkedReader`] and [`ChunkedFileWriter`], frame buffers are
+//! accounted by [`MemoryManager`], and a logical chunk that does not fit
+//! the budget is staged on disk (`SpillStrategy::Disk`) and encoded in
+//! smaller frames — or rejected (`SpillStrategy::Error`). The framed
+//! container (`OZCK` v1) is deterministic and self-describing; see
+//! [`ChunkedFileOptions`] for the budget semantics.
 
 #![forbid(unsafe_code)]
 
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+use crate::codecs::{Codec, CodecId, CompressionLevel, OmnizipError};
 
 /// Default chunk size (the Ruby `Writer::DEFAULT_CHUNK_SIZE`).
 pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024 * 1024;
@@ -49,6 +62,7 @@ pub enum SpillStrategy {
 pub struct MemoryManager {
     max: usize,
     live: usize,
+    peak: usize,
     temp_dir: Option<PathBuf>,
     strategy: SpillStrategy,
     spilled: Vec<PathBuf>,
@@ -61,6 +75,7 @@ impl MemoryManager {
         Self {
             max,
             live: 0,
+            peak: 0,
             temp_dir: None,
             strategy: SpillStrategy::Disk,
             spilled: Vec::new(),
@@ -93,6 +108,9 @@ impl MemoryManager {
     pub fn allocate(&mut self, size: usize) -> Result<Allocation, MemoryError> {
         if self.live.saturating_add(size) <= self.max {
             self.live += size;
+            if self.live > self.peak {
+                self.peak = self.live;
+            }
             return Ok(Allocation::Memory { size });
         }
         match self.strategy {
@@ -151,6 +169,18 @@ impl MemoryManager {
     #[must_use]
     pub fn live(&self) -> usize {
         self.live
+    }
+
+    /// High-water mark of bytes reserved since construction.
+    #[must_use]
+    pub fn peak(&self) -> usize {
+        self.peak
+    }
+
+    /// Configured budget (`MemoryManager::new(max)`).
+    #[must_use]
+    pub fn budget(&self) -> usize {
+        self.max
     }
 
     /// Budget headroom, floored at 0 (the Ruby `available`).
@@ -520,6 +550,705 @@ impl ChunkedReader {
     }
 }
 
+// ============================================================================
+// Bounded-memory chunked file codec API
+// ============================================================================
+
+/// Magic bytes at the start of an `OZCK` chunked file.
+pub const CHUNKED_FILE_MAGIC: [u8; 4] = *b"OZCK";
+/// Current chunked file format version.
+pub const CHUNKED_FILE_VERSION: u8 = 1;
+/// Fixed header length: magic (4) + version (1) + wire-format id (2 LE) +
+/// level (1) + logical chunk size (4 LE) + reserved (4 zero bytes).
+pub const CHUNKED_FILE_HEADER_LEN: usize = 16;
+/// Per-frame header length: compressed length (4 LE) + plain length (4 LE).
+pub const CHUNKED_FILE_FRAME_HEADER_LEN: usize = 8;
+
+/// Fixed per-frame overhead budgeted for codec headers/tables (16 KiB).
+const FRAME_OVERHEAD: usize = 16 * 1024;
+/// Minimum compressed-frame expansion headroom (1 KiB) for tiny frames.
+const MIN_FRAME_HEADROOM: usize = 1024;
+/// Compression expansion headroom cap for large frames (64 KiB).
+const MAX_FRAME_HEADROOM: usize = 64 * 1024;
+
+/// Options for [`compress_file`] / [`decompress_file`].
+///
+/// # Memory budget
+///
+/// `memory_budget` bounds the resident bytes the helper reserves through
+/// [`MemoryManager`] for frame buffers. A frame of `p` plaintext bytes is
+/// budgeted as `p` (plaintext) + `p + p/8 + clamp(p, 1 KiB, 64 KiB)`
+/// (compressed form, 12.5 % expansion + header headroom) + 16 KiB fixed
+/// overhead, plus a small streaming copy window (`budget / 16`, capped at
+/// 64 KiB).
+///
+/// When the logical `chunk_size` does not fit that budget:
+///
+/// - [`SpillStrategy::Disk`] stages the logical chunk in a tracked temp
+///   file (`MemoryManager::spill_to_disk`) and encodes it in smaller
+///   frames that do fit, so resident memory stays within the budget while
+///   the chunk is read from/written to disk.
+/// - [`SpillStrategy::Error`] returns [`ChunkedFileError::Memory`] before
+///   creating the output file.
+///
+/// Decompression requires the budget to hold one frame (plaintext +
+/// compressed + overhead); a file written with a larger budget is rejected
+/// with a memory error rather than exceeding the caller's budget.
+#[derive(Clone, Debug)]
+pub struct ChunkedFileOptions {
+    /// Compression level passed to the codec encoder.
+    pub level: CompressionLevel,
+    /// Logical plaintext chunk size used when framing (0 → [`DEFAULT_CHUNK_SIZE`]).
+    pub chunk_size: usize,
+    /// Resident frame-buffer budget in bytes (0 → [`DEFAULT_MAX_MEMORY`]).
+    pub memory_budget: usize,
+    /// What to do when a logical chunk exceeds the memory budget.
+    pub strategy: SpillStrategy,
+    /// Directory for spill files (defaults to the OS temp dir).
+    pub temp_dir: Option<PathBuf>,
+}
+
+impl ChunkedFileOptions {
+    /// Options at `level` with default chunk size (64 MiB), default
+    /// budget (256 MiB) and [`SpillStrategy::Disk`].
+    #[must_use]
+    pub fn new(level: CompressionLevel) -> Self {
+        Self {
+            level,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            memory_budget: DEFAULT_MAX_MEMORY,
+            strategy: SpillStrategy::Disk,
+            temp_dir: None,
+        }
+    }
+
+    /// Set the logical plaintext chunk size (0 selects the default).
+    #[must_use]
+    pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
+        self.chunk_size = chunk_size;
+        self
+    }
+
+    /// Set the resident frame-buffer budget in bytes (0 selects the default).
+    #[must_use]
+    pub fn with_memory_budget(mut self, memory_budget: usize) -> Self {
+        self.memory_budget = memory_budget;
+        self
+    }
+
+    /// Set the overflow strategy.
+    #[must_use]
+    pub fn with_strategy(mut self, strategy: SpillStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    /// Set the spill-file directory.
+    #[must_use]
+    pub fn with_temp_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.temp_dir = Some(dir.into());
+        self
+    }
+
+    fn normalized(&self) -> Result<(usize, usize), ChunkedFileError> {
+        let chunk_size = if self.chunk_size == 0 {
+            DEFAULT_CHUNK_SIZE
+        } else {
+            self.chunk_size
+        };
+        let budget = if self.memory_budget == 0 {
+            DEFAULT_MAX_MEMORY
+        } else {
+            self.memory_budget
+        };
+        if u32::try_from(chunk_size).is_err() {
+            return Err(ChunkedFileError::InvalidOptions(format!(
+                "chunk_size {chunk_size} exceeds u32::MAX"
+            )));
+        }
+        Ok((chunk_size, budget))
+    }
+}
+
+impl Default for ChunkedFileOptions {
+    fn default() -> Self {
+        Self::new(CompressionLevel::default())
+    }
+}
+
+/// Statistics from one [`compress_file`] / [`decompress_file`] call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChunkedFileStats {
+    /// Frames written (compress) or read (decompress).
+    pub chunks: usize,
+    /// Bytes read from the input file (header and frame headers included
+    /// on decompression).
+    pub input_bytes: u64,
+    /// Bytes written to the output file (header and frame headers
+    /// included on compression).
+    pub output_bytes: u64,
+    /// Sum of frame plaintext lengths.
+    pub plaintext_bytes: u64,
+    /// Sum of frame compressed-payload lengths (headers excluded).
+    pub compressed_payload_bytes: u64,
+    /// Logical chunks staged on disk under [`SpillStrategy::Disk`].
+    pub spilled_chunks: usize,
+    /// Peak resident bytes accounted by [`MemoryManager`] (`<= memory_budget`).
+    pub peak_memory_bytes: usize,
+}
+
+/// Errors from the chunked file APIs.
+#[derive(Debug, thiserror::Error)]
+pub enum ChunkedFileError {
+    /// Filesystem I/O failed.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// The memory budget or spill policy rejected an allocation.
+    #[error(transparent)]
+    Memory(#[from] MemoryError),
+    /// The codec encoder/decoder failed.
+    #[error(transparent)]
+    Codec(#[from] OmnizipError),
+    /// Options are invalid for this container.
+    #[error("invalid chunked file options: {0}")]
+    InvalidOptions(String),
+    /// The framed stream is malformed or truncated.
+    #[error("chunked file format error: {0}")]
+    Format(String),
+    /// The file was written for a different codec wire format.
+    #[error("codec mismatch: file uses wire format {found}, codec is {expected}")]
+    CodecMismatch {
+        /// Wire format the caller's codec produces.
+        expected: CodecId,
+        /// Wire format recorded in the file header.
+        found: CodecId,
+    },
+}
+
+/// Streaming copy window for the file APIs: `budget / 16`, capped at 64 KiB.
+fn copy_window(budget: usize) -> usize {
+    (budget / 16).clamp(1, 64 * 1024)
+}
+
+/// Budgeted resident bytes for one frame of `plain_len` plaintext bytes.
+fn frame_resident(plain_len: usize) -> usize {
+    let compressed_headroom = plain_len
+        .saturating_add(plain_len / 8)
+        .saturating_add(plain_len.clamp(MIN_FRAME_HEADROOM, MAX_FRAME_HEADROOM));
+    plain_len
+        .saturating_add(compressed_headroom)
+        .saturating_add(FRAME_OVERHEAD)
+}
+
+/// Largest plaintext frame size whose [`frame_resident`] fits `budget`
+/// alongside the [`copy_window`].
+fn max_frame_plain(budget: usize) -> usize {
+    let window = copy_window(budget);
+    // p <= 1 KiB: resident = (17/8)p + 16 KiB + 1 KiB (+ window).
+    let small_fixed = FRAME_OVERHEAD
+        .saturating_add(MIN_FRAME_HEADROOM)
+        .saturating_add(window);
+    if budget <= small_fixed.saturating_add(17) {
+        return 0;
+    }
+    let p = budget.saturating_sub(small_fixed).saturating_mul(8) / 17;
+    if p <= MIN_FRAME_HEADROOM {
+        return p;
+    }
+    // 1 KiB < p <= 64 KiB: resident = (25/8)p + 16 KiB (+ window).
+    let mid_fixed = FRAME_OVERHEAD.saturating_add(window);
+    if budget <= mid_fixed.saturating_add(25) {
+        return 0;
+    }
+    let p = budget.saturating_sub(mid_fixed).saturating_mul(8) / 25;
+    if p <= MAX_FRAME_HEADROOM {
+        return p;
+    }
+    // p > 64 KiB: resident = (17/8)p + 16 KiB + 64 KiB (+ window).
+    let large_fixed = mid_fixed.saturating_add(MAX_FRAME_HEADROOM);
+    if budget <= large_fixed.saturating_add(17) {
+        return 0;
+    }
+    budget.saturating_sub(large_fixed).saturating_mul(8) / 17
+}
+
+fn encode_file_header(
+    codec: &dyn Codec,
+    level: u8,
+    chunk_size: usize,
+) -> Result<[u8; CHUNKED_FILE_HEADER_LEN], ChunkedFileError> {
+    let chunk_u32 = u32::try_from(chunk_size).map_err(|_| {
+        ChunkedFileError::InvalidOptions(format!("chunk_size {chunk_size} exceeds u32::MAX"))
+    })?;
+    let mut header = [0u8; CHUNKED_FILE_HEADER_LEN];
+    header[0..4].copy_from_slice(&CHUNKED_FILE_MAGIC);
+    header[4] = CHUNKED_FILE_VERSION;
+    header[5..7].copy_from_slice(&codec.wire_format().as_u16().to_le_bytes());
+    header[7] = level;
+    header[8..12].copy_from_slice(&chunk_u32.to_le_bytes());
+    // bytes 12..16 are reserved zero.
+    Ok(header)
+}
+
+fn write_frame(
+    writer: &mut ChunkedFileWriter,
+    compressed: &[u8],
+    plain_len: usize,
+) -> Result<(), ChunkedFileError> {
+    let compressed_len = u32::try_from(compressed.len()).map_err(|_| {
+        ChunkedFileError::Format(format!(
+            "compressed frame length {} exceeds u32::MAX",
+            compressed.len()
+        ))
+    })?;
+    let plain_u32 = u32::try_from(plain_len).map_err(|_| {
+        ChunkedFileError::Format(format!(
+            "plaintext frame length {plain_len} exceeds u32::MAX"
+        ))
+    })?;
+    let mut header = [0u8; CHUNKED_FILE_FRAME_HEADER_LEN];
+    header[0..4].copy_from_slice(&compressed_len.to_le_bytes());
+    header[4..8].copy_from_slice(&plain_u32.to_le_bytes());
+    writer.write_chunk(&header)?;
+    writer.write_chunk(compressed)?;
+    Ok(())
+}
+
+/// Emit one frame from an in-memory plaintext slice, accounting it through
+/// `manager` and updating `stats`.
+fn emit_frame(
+    codec: &dyn Codec,
+    plain: &[u8],
+    level: CompressionLevel,
+    writer: &mut ChunkedFileWriter,
+    manager: &mut MemoryManager,
+    stats: &mut ChunkedFileStats,
+) -> Result<(), ChunkedFileError> {
+    let plain_len = plain.len();
+    let reserved = match manager.allocate(frame_resident(plain_len))? {
+        Allocation::Memory { size } => size,
+        Allocation::Disk { path } => {
+            let _ = manager.release_file(&path);
+            return Err(MemoryError {
+                reason: format!(
+                    "frame of {plain_len} bytes does not fit the {} byte memory budget",
+                    manager.budget()
+                ),
+            }
+            .into());
+        }
+    };
+    let compressed = codec.compress(plain, level)?;
+    write_frame(writer, &compressed, plain_len)?;
+    stats.chunks += 1;
+    stats.plaintext_bytes = stats.plaintext_bytes.saturating_add(plain_len as u64);
+    stats.compressed_payload_bytes = stats
+        .compressed_payload_bytes
+        .saturating_add(compressed.len() as u64);
+    stats.input_bytes = stats.input_bytes.saturating_add(plain_len as u64);
+    stats.output_bytes = stats
+        .output_bytes
+        .saturating_add((CHUNKED_FILE_FRAME_HEADER_LEN + compressed.len()) as u64);
+    manager.release(reserved);
+    Ok(())
+}
+
+/// Compress `input` to `output` with an explicit memory budget.
+///
+/// The output is a deterministic `OZCK` v1 stream: a 16-byte header
+/// (magic, version, codec wire-format id, level, logical chunk size,
+/// reserved) followed by frames of `[compressed_len u32][plain_len u32]`
+/// and the codec-compressed payload of each chunk. Each chunk is encoded
+/// as an independent codec stream (like [`ChunkedStreamEncoder`] for
+/// codecs that concatenate, but explicitly framed so any codec's output
+/// can be decoded chunk by chunk).
+///
+/// Memory for frame buffers is reserved through [`MemoryManager`]; when a
+/// logical chunk exceeds the budget and `options.strategy` is
+/// [`SpillStrategy::Disk`], the chunk is spilled to a tracked temp file
+/// and encoded in smaller frames sized to fit the budget. With
+/// [`SpillStrategy::Error`] the call fails with
+/// [`ChunkedFileError::Memory`] before creating `output`.
+///
+/// On an error raised after the header is written, a partially written
+/// `output` file may remain; callers should discard it.
+///
+/// # Errors
+///
+/// I/O errors, codec errors, memory-budget violations, and invalid options.
+pub fn compress_file(
+    codec: &dyn Codec,
+    input: &Path,
+    output: &Path,
+    options: &ChunkedFileOptions,
+) -> Result<ChunkedFileStats, ChunkedFileError> {
+    let (chunk_size, budget) = options.normalized()?;
+    let frame_max = max_frame_plain(budget);
+    if frame_max == 0 {
+        return Err(MemoryError {
+            reason: format!("memory budget {budget} is too small to hold a single frame buffer"),
+        }
+        .into());
+    }
+    let spill_mode = chunk_size > frame_max;
+    if spill_mode && options.strategy == SpillStrategy::Error {
+        return Err(MemoryError {
+            reason: format!(
+                "chunk size {chunk_size} needs about {} resident bytes, exceeding memory budget {budget}",
+                frame_resident(chunk_size)
+            ),
+        }
+        .into());
+    }
+
+    let mut manager = MemoryManager::new(budget).strategy(options.strategy);
+    if let Some(dir) = &options.temp_dir {
+        manager = manager.temp_dir(dir);
+    }
+    let mut writer = ChunkedFileWriter::new(output, chunk_size);
+    let header = encode_file_header(codec, options.level.as_u8(), chunk_size)?;
+    writer.write_chunk(&header)?;
+    let mut stats = ChunkedFileStats {
+        input_bytes: 0,
+        output_bytes: CHUNKED_FILE_HEADER_LEN as u64,
+        ..ChunkedFileStats::default()
+    };
+
+    let outcome: Result<(), ChunkedFileError> = (|| {
+        if !spill_mode {
+            let mut reader = ChunkedReader::from_path(input, chunk_size)?;
+            while let Some(chunk) = reader.next_chunk()? {
+                emit_frame(
+                    codec,
+                    &chunk,
+                    options.level,
+                    &mut writer,
+                    &mut manager,
+                    &mut stats,
+                )?;
+            }
+        } else {
+            // Disk-spill path: read the input in `copy_window` pieces, stage
+            // each logical `chunk_size` chunk in a tracked temp file, then
+            // encode it in `frame_max` frames that fit the budget.
+            let window = copy_window(budget);
+            let copy_reserve = match manager.allocate(window)? {
+                Allocation::Memory { size } => size,
+                Allocation::Disk { .. } => {
+                    return Err(MemoryError {
+                        reason: format!("copy window {window} does not fit memory budget {budget}"),
+                    }
+                    .into());
+                }
+            };
+            let mut reader = ChunkedReader::from_path(input, window)?;
+            let mut pending: Vec<u8> = Vec::new();
+            let mut at_eof = false;
+            loop {
+                if pending.is_empty() && at_eof {
+                    break;
+                }
+                let spill_path = manager.spill_to_disk(&[])?;
+                let mut spill = fs::File::create(&spill_path)?;
+                let mut written = 0usize;
+                while written < chunk_size {
+                    if pending.is_empty() {
+                        match reader.next_chunk()? {
+                            Some(chunk) => pending = chunk,
+                            None => {
+                                at_eof = true;
+                                break;
+                            }
+                        }
+                    }
+                    let take = (chunk_size - written).min(pending.len());
+                    spill.write_all(&pending[..take])?;
+                    written += take;
+                    pending.drain(..take);
+                }
+                spill.flush()?;
+                drop(spill);
+                if written == 0 {
+                    let _ = manager.release_file(&spill_path)?;
+                    break;
+                }
+                stats.spilled_chunks += 1;
+                let mut spill_file = fs::File::open(&spill_path)?;
+                loop {
+                    let mut buf = Vec::with_capacity(frame_max);
+                    let filled = (&mut spill_file)
+                        .take(frame_max as u64)
+                        .read_to_end(&mut buf)?;
+                    if filled == 0 {
+                        break;
+                    }
+                    emit_frame(
+                        codec,
+                        &buf,
+                        options.level,
+                        &mut writer,
+                        &mut manager,
+                        &mut stats,
+                    )?;
+                    if filled < frame_max {
+                        break;
+                    }
+                }
+                let _ = manager.release_file(&spill_path)?;
+            }
+            manager.release(copy_reserve);
+        }
+        Ok(())
+    })();
+
+    match outcome {
+        Ok(()) => {
+            writer.close()?;
+            stats.peak_memory_bytes = manager.peak();
+            manager.cleanup();
+            Ok(stats)
+        }
+        Err(error) => {
+            manager.cleanup();
+            Err(error)
+        }
+    }
+}
+
+/// Buffered exact reader over a [`ChunkedReader`] (keeps the read window
+/// bounded while parsing header/frame fields).
+struct ChunkedInput {
+    reader: ChunkedReader,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ChunkedInput {
+    fn new(path: &Path, window: usize) -> io::Result<Self> {
+        Ok(Self {
+            reader: ChunkedReader::from_path(path, window)?,
+            buf: Vec::new(),
+            pos: 0,
+        })
+    }
+
+    /// Unread bytes left in the file (buffered + not yet read).
+    fn available(&self) -> u64 {
+        let buffered = self.buf.len().saturating_sub(self.pos) as u64;
+        buffered.saturating_add(self.reader.remaining())
+    }
+
+    /// Fill `out`; returns `Ok(false)` only on a clean EOF with zero bytes
+    /// read, and a format error on a partial read.
+    fn read_exact_or_eof(&mut self, out: &mut [u8]) -> Result<bool, ChunkedFileError> {
+        let mut filled = 0usize;
+        while filled < out.len() {
+            if self.pos >= self.buf.len() {
+                match self.reader.next_chunk()? {
+                    Some(chunk) => {
+                        self.buf = chunk;
+                        self.pos = 0;
+                    }
+                    None => {
+                        if filled == 0 {
+                            return Ok(false);
+                        }
+                        return Err(ChunkedFileError::Format(format!(
+                            "truncated chunked file: expected {} more bytes",
+                            out.len() - filled
+                        )));
+                    }
+                }
+            }
+            let n = (self.buf.len() - self.pos).min(out.len() - filled);
+            out[filled..filled + n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            filled += n;
+        }
+        Ok(true)
+    }
+}
+
+/// Decompress an `OZCK` stream produced by [`compress_file`] back to
+/// `output`, reading one frame at a time under the same memory-budget
+/// model.
+///
+/// The codec must produce the same wire format recorded in the header
+/// (`codec.wire_format()`); alternative implementations of the same
+/// format (for example `LibdeflateCodec` and `DeflateCodec`) interoperate.
+/// `codec.decompress` is always driven with the exact frame plaintext
+/// length as `expected_len`.
+///
+/// On an error raised after the first frame is written, a partially
+/// written `output` file may remain; callers should discard it.
+///
+/// # Errors
+///
+/// I/O errors, codec errors, malformed/truncated streams, a codec wire
+/// format mismatch, and frames that do not fit `options.memory_budget`.
+pub fn decompress_file(
+    codec: &dyn Codec,
+    input: &Path,
+    output: &Path,
+    options: &ChunkedFileOptions,
+) -> Result<ChunkedFileStats, ChunkedFileError> {
+    let (chunk_size, budget) = options.normalized()?;
+    let window = copy_window(budget);
+    if max_frame_plain(budget) == 0 {
+        return Err(MemoryError {
+            reason: format!("memory budget {budget} is too small to hold a single frame buffer"),
+        }
+        .into());
+    }
+    let mut manager = MemoryManager::new(budget).strategy(options.strategy);
+    if let Some(dir) = &options.temp_dir {
+        manager = manager.temp_dir(dir);
+    }
+    let mut input_reader = ChunkedInput::new(input, window)?;
+    let mut header = [0u8; CHUNKED_FILE_HEADER_LEN];
+    if !input_reader.read_exact_or_eof(&mut header)? {
+        return Err(ChunkedFileError::Format(
+            "missing OZCK chunked file header".into(),
+        ));
+    }
+    if header[0..4] != CHUNKED_FILE_MAGIC {
+        return Err(ChunkedFileError::Format("bad magic (expected OZCK)".into()));
+    }
+    if header[4] != CHUNKED_FILE_VERSION {
+        return Err(ChunkedFileError::Format(format!(
+            "unsupported version {} (expected {CHUNKED_FILE_VERSION})",
+            header[4]
+        )));
+    }
+    let file_codec = CodecId::new(u16::from_le_bytes([header[5], header[6]]));
+    if codec.wire_format() != file_codec {
+        return Err(ChunkedFileError::CodecMismatch {
+            expected: codec.wire_format(),
+            found: file_codec,
+        });
+    }
+    let file_chunk_size =
+        u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    if file_chunk_size == 0 {
+        return Err(ChunkedFileError::Format(
+            "header chunk size must be non-zero".into(),
+        ));
+    }
+    if header[12..16] != [0u8; 4][..] {
+        return Err(ChunkedFileError::Format(
+            "reserved header bytes must be zero".into(),
+        ));
+    }
+    let mut stats = ChunkedFileStats {
+        input_bytes: CHUNKED_FILE_HEADER_LEN as u64,
+        ..ChunkedFileStats::default()
+    };
+    let mut writer = ChunkedFileWriter::new(output, chunk_size);
+
+    let outcome: Result<(), ChunkedFileError> = (|| {
+        loop {
+            let mut frame_header = [0u8; CHUNKED_FILE_FRAME_HEADER_LEN];
+            if !input_reader.read_exact_or_eof(&mut frame_header)? {
+                break;
+            }
+            let compressed_len = u32::from_le_bytes([
+                frame_header[0],
+                frame_header[1],
+                frame_header[2],
+                frame_header[3],
+            ]) as usize;
+            let plain_len = u32::from_le_bytes([
+                frame_header[4],
+                frame_header[5],
+                frame_header[6],
+                frame_header[7],
+            ]) as usize;
+            if compressed_len == 0 || plain_len == 0 {
+                return Err(ChunkedFileError::Format(
+                    "frame lengths must be non-zero".into(),
+                ));
+            }
+            if plain_len > file_chunk_size {
+                return Err(ChunkedFileError::Format(format!(
+                    "frame plain length {plain_len} exceeds header chunk size {file_chunk_size}"
+                )));
+            }
+            if compressed_len as u64 > input_reader.available() {
+                return Err(ChunkedFileError::Format(format!(
+                    "truncated frame: declared {compressed_len} compressed bytes exceed the remaining input"
+                )));
+            }
+            let resident = plain_len
+                .saturating_add(compressed_len)
+                .saturating_add(FRAME_OVERHEAD);
+            if resident > budget {
+                return Err(MemoryError {
+                    reason: format!(
+                        "frame needs {resident} resident bytes, exceeding memory budget {budget}; decode with a larger budget"
+                    ),
+                }
+                .into());
+            }
+            let reserved = match manager.allocate(resident)? {
+                Allocation::Memory { size } => size,
+                Allocation::Disk { .. } => {
+                    return Err(MemoryError {
+                        reason: format!(
+                            "frame of {plain_len} plaintext bytes does not fit memory budget {budget}"
+                        ),
+                    }
+                    .into());
+                }
+            };
+            let mut compressed = vec![0u8; compressed_len];
+            if !input_reader.read_exact_or_eof(&mut compressed)? {
+                return Err(ChunkedFileError::Format("truncated frame payload".into()));
+            }
+            let plain_u32 = u32::try_from(plain_len).map_err(|_| {
+                ChunkedFileError::Format(format!(
+                    "plaintext frame length {plain_len} exceeds u32::MAX"
+                ))
+            })?;
+            let plain = codec.decompress(&compressed, plain_u32)?;
+            if plain.len() != plain_len {
+                return Err(ChunkedFileError::Format(format!(
+                    "codec returned {} plaintext bytes for a frame declaring {plain_len}",
+                    plain.len()
+                )));
+            }
+            writer.write_chunk(&plain)?;
+            stats.chunks += 1;
+            stats.input_bytes = stats
+                .input_bytes
+                .saturating_add((CHUNKED_FILE_FRAME_HEADER_LEN + compressed_len) as u64);
+            stats.output_bytes = stats.output_bytes.saturating_add(plain_len as u64);
+            stats.plaintext_bytes = stats.plaintext_bytes.saturating_add(plain_len as u64);
+            stats.compressed_payload_bytes = stats
+                .compressed_payload_bytes
+                .saturating_add(compressed_len as u64);
+            manager.release(reserved);
+        }
+        Ok(())
+    })();
+
+    match outcome {
+        Ok(()) => {
+            if stats.output_bytes == 0 {
+                // Ensure an empty output file exists for a header-only stream.
+                writer.write_chunk(&[])?;
+            }
+            writer.close()?;
+            stats.peak_memory_bytes = manager.peak();
+            manager.cleanup();
+            Ok(stats)
+        }
+        Err(error) => {
+            manager.cleanup();
+            Err(error)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,6 +1313,22 @@ mod tests {
         let err = m.allocate(1).unwrap_err();
         assert!(err.reason.contains("Memory limit exceeded"));
         assert_eq!(m.live(), 100); // nothing reserved on error
+    }
+
+    #[test]
+    fn memory_manager_tracks_peak_and_budget() {
+        let mut m = MemoryManager::new(100);
+        assert_eq!(m.budget(), 100);
+        assert_eq!(m.peak(), 0);
+        m.allocate(40).unwrap();
+        m.allocate(50).unwrap();
+        m.release(30);
+        m.allocate(20).unwrap();
+        assert_eq!(m.live(), 80);
+        assert_eq!(m.peak(), 90);
+        m.cleanup();
+        assert_eq!(m.live(), 0);
+        assert_eq!(m.peak(), 90); // high-water mark survives cleanup
     }
 
     #[test]

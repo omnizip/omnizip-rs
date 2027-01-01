@@ -263,6 +263,38 @@ impl Codec for Ppmd7Codec {
             reason: e.to_string(),
         })
     }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        crate::codecs::Capabilities {
+            min_level: 0,
+            max_level: 22,
+            streaming: false,
+            parallel_batch: true,
+            has_static_dictionary: false,
+            content_type_aware: false,
+            approx_throughput_mbps: 5,
+        }
+    }
+}
+
+/// PPMd7 memory budget: the arena selected by [`mem_size_for`] under the
+/// default 80 MiB budget (shrunk to a power of two sized to the input when
+/// the input is small), plus the input and compressed-output buffers.
+impl crate::codecs::MemoryBudget for Ppmd7Codec {
+    fn estimated_compress_memory(&self, input_len: usize, _level: CompressionLevel) -> usize {
+        let arena = mem_size_for(input_len, DEFAULT_MEMORY_BUDGET_BYTES) as usize;
+        input_len
+            .saturating_add(input_len / 2)
+            .saturating_add(arena)
+            .saturating_add(4096)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        // The arena size travels in the container header; budget the
+        // default-budget selection for an input of this size.
+        let arena = mem_size_for(original_len, DEFAULT_MEMORY_BUDGET_BYTES) as usize;
+        original_len.saturating_add(arena).saturating_add(4096)
+    }
 }
 
 /// Reusable PPMd7 compressor that caches the Ppmd7 arena across calls.

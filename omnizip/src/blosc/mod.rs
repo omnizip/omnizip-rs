@@ -296,6 +296,51 @@ impl Codec for BloscCodec {
         // correctness.
         decompress(compressed)
     }
+
+    fn default_fast_level(&self) -> u8 {
+        0
+    }
+
+    fn default_balanced_level(&self) -> u8 {
+        0
+    }
+
+    fn default_max_ratio_level(&self) -> u8 {
+        0
+    }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        crate::codecs::Capabilities {
+            // BLOSC2 container: fixed item size/shuffle and inner LZ4; the
+            // level is ignored.
+            min_level: 0,
+            max_level: 0,
+            streaming: false,
+            parallel_batch: true,
+            has_static_dictionary: false,
+            content_type_aware: false,
+            approx_throughput_mbps: 400,
+        }
+    }
+}
+
+/// BLOSC2 memory budget: the shuffle copy (1× input), the LZ4 block
+/// (≈1× input) plus its 16 KiB hash table, and the assembled container;
+/// decoding holds the shuffled body and the unshuffled plaintext.
+impl crate::codecs::MemoryBudget for BloscCodec {
+    fn estimated_compress_memory(&self, input_len: usize, _level: CompressionLevel) -> usize {
+        input_len
+            .saturating_mul(3)
+            .saturating_add(16 * 1024)
+            .saturating_add(4096)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        original_len
+            .saturating_mul(2)
+            .saturating_add(16 * 1024)
+            .saturating_add(4096)
+    }
 }
 
 // ---------------------------------------------------------------------------

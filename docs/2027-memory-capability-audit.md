@@ -179,11 +179,28 @@ section-level optimization target.
 - [next] Pre-validate declared sizes/ratios and pass decoder limits in
   `ArchiveReader::extract_to` for all formats; add allocator-counting hostile
   tests.
-- [next] Populate `Capabilities`/`MemoryBudget` for every codec and require
-  coverage in a test.
-- [next] Fix/rename `format_support::streaming`, integrate or remove stranded
-  `MemoryManager`/`ChunkedFileWriter` paths, and add macOS/Windows RSS and
-  benchmark regression gates.
+- [done] Populate `Capabilities`/`MemoryBudget` for every built-in codec:
+  each codec overrides `capabilities()` with its real level range,
+  streaming availability, static-dictionary/content-type flags and
+  ballpark throughput (Zstd/LZMA/LZ4-HC streaming flags and Zstd content
+  awareness corrected), and implements `MemoryBudget` with level-aware
+  structure estimates for compress and decompress. Coverage test
+  `omnizip/tests/codec_capabilities.rs`; per-codec matrix and memory
+  models in [`codec-capabilities.md`](codec-capabilities.md) (#1089).
+- [done] Fix `format_support::streaming` and integrate the chunked
+  memory-spill APIs: `StreamingArchive` is a path-backed bounded-memory
+  CAB/CHM reader (metadata + one folder/section at a time, chunked writes;
+  `Chm::visit_files` yields borrowed slices), the legacy `StreamParser` is
+  documented as in-memory and its `extract_streaming` no longer copies
+  each whole file; `codecs::chunked::{compress_file, decompress_file}`
+  wrap any `Codec` in the deterministic `OZCK` v1 framed container with
+  `ChunkedFileOptions` memory budget and `MemoryManager` disk spill via
+  `ChunkedReader`/`ChunkedFileWriter`. Tests in
+  `omnizip/tests/streaming_archive.rs` and `omnizip/tests/chunked_file.rs`
+  cover bounded peak accounting, spill cleanup and round-trip parity
+  (#1091).
+- [next] Add macOS/Windows RSS measurement and automated benchmark memory
+  regression gates.
 - [later] Evaluate UDF/SquashFS/WIM, full sparse reconstruction, ZEE and
   remaining ZIP/7z/RAR boundaries only with fixture corpora and bounded
   designs; keep the existing scoping document honest.

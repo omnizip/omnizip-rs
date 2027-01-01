@@ -199,6 +199,50 @@ impl Codec for FlacCodec {
     fn decompress(&self, compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, OmnizipError> {
         decompress(compressed)
     }
+
+    fn default_fast_level(&self) -> u8 {
+        0
+    }
+
+    fn default_balanced_level(&self) -> u8 {
+        0
+    }
+
+    fn default_max_ratio_level(&self) -> u8 {
+        0
+    }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        crate::codecs::Capabilities {
+            // FLAC has a single fixed frame encoder; the level is ignored.
+            min_level: 0,
+            max_level: 0,
+            streaming: false,
+            parallel_batch: true,
+            has_static_dictionary: false,
+            content_type_aware: false,
+            approx_throughput_mbps: 50,
+        }
+    }
+}
+
+/// FLAC memory budget: the encoder deinterleaves the PCM into one `i32`
+/// vector per channel (2 channels × 4 B per 4-byte stereo frame = 2× the
+/// input) and buffers the encoded bitstream; the decoder reverses this.
+impl crate::codecs::MemoryBudget for FlacCodec {
+    fn estimated_compress_memory(&self, input_len: usize, _level: CompressionLevel) -> usize {
+        input_len
+            .saturating_mul(3)
+            .saturating_add(64 * 1024)
+            .saturating_add(4096)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        original_len
+            .saturating_mul(2)
+            .saturating_add(64 * 1024)
+            .saturating_add(4096)
+    }
 }
 
 /// Reusable FLAC compressor that caches the deinterleave scratch

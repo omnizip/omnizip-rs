@@ -244,7 +244,9 @@ impl Codec for LzmaCodec {
         crate::codecs::Capabilities {
             min_level: 0,
             max_level: 9,
-            streaming: false,
+            // LzmaStreamingEncoder / LzmaStreamingDecoder, plus the
+            // concatenated-member streaming_encoder.
+            streaming: true,
             parallel_batch: true,
             // Preset-dictionary (warm-start) compression via
             // `compress_with_prefix` / `decompress_with_prefix`.
@@ -255,19 +257,49 @@ impl Codec for LzmaCodec {
     }
 }
 
-/// LZMA memory budget: input + output + window + match-finder.
-/// Window = 1 << (level + 16) for levels 0..9.
+/// LZMA memory budget: the level's dictionary/matcher tables (from
+/// [`LzmaCodec::options_for_level`]) plus input/output buffers and the
+/// parser tables (`use_optimal_parser` allocates per-position match lists
+/// and DP nodes).
 impl crate::codecs::MemoryBudget for LzmaCodec {
     fn estimated_compress_memory(
         &self,
         input_len: usize,
         level: crate::codecs::CompressionLevel,
     ) -> usize {
-        let lv = level.as_u8().min(9);
-        let window_log: u32 = 16 + lv as u32;
-        let window = 1usize << window_log;
-        let chain = 256 * 4; // max_chain * sizeof(u32)
-        input_len + input_len / 2 + window + chain
+        let opts = Self::options_for_level(level);
+        let dict = opts.dict_size as usize;
+        // HashChainMatchFinder: head = 2^hash_log u32 entries, prev =
+        // min(dict, max(input, 1024)) rounded to a power of two, u32.
+        let hash_log = crate::lzma::encoder::match_finder::lzma_hash_log(opts.dict_size);
+        let head = (1usize << hash_log).saturating_mul(4);
+        let prev = dict
+            .min(input_len.max(1024))
+            .next_power_of_two()
+            .saturating_mul(4);
+        let parse = if level.as_u8() >= OPTIMAL_PARSER_LEVEL_THRESHOLD {
+            // Optimal parser: per-position DP `Node` (~64 B) and match
+            // lists (`Vec<Vec<..>>` = 24 B/position).
+            input_len.saturating_mul(96)
+        } else {
+            input_len.saturating_mul(24)
+        };
+        input_len
+            .saturating_add(input_len / 2)
+            .saturating_add(head)
+            .saturating_add(prev)
+            .saturating_add(parse)
+            .saturating_add(4096)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        // The decoder allocates the stream's dictionary buffer; budget the
+        // largest dictionary a level can request (level 9 → 64 MiB).
+        let max_dict = Self::options_for_level(CompressionLevel::new(9)).dict_size as usize;
+        original_len
+            .saturating_add(max_dict)
+            .saturating_add(64 * 1024)
+            .saturating_add(4096)
     }
 }
 

@@ -192,6 +192,46 @@ impl Codec for LzfseCodec {
     fn default_max_ratio_level(&self) -> u8 {
         9
     }
+
+    fn capabilities(&self) -> crate::codecs::Capabilities {
+        crate::codecs::Capabilities {
+            min_level: LEVEL_MIN,
+            max_level: LEVEL_MAX,
+            // LzfseStreamingEncoder / LzfseStreamingDecoder.
+            streaming: true,
+            parallel_batch: true,
+            has_static_dictionary: false,
+            content_type_aware: false,
+            approx_throughput_mbps: 150,
+        }
+    }
+}
+
+/// LZFSE encoder workspace per 1 MiB chunk: the match/literal buffers
+/// (3 × 10 000 u32 + 40 000 u8) and the two 16 384 × 4 u32 hash-history
+/// tables (≈ 700 KiB), plus the streaming chunk buffer.
+const ENCODE_WORKSPACE_BYTES: usize = 2 * 1024 * 1024;
+/// LZFSE decoder workspace: the bounded history window (256 KiB) plus the
+/// max literal buffer (40 KiB) and FSE frequency tables.
+const DECODE_WORKSPACE_BYTES: usize = 512 * 1024;
+
+/// LZFSE memory budget: input + output + one 1 MiB chunk's match-finder
+/// and hash-history workspace (scaled down for inputs below one chunk).
+impl crate::codecs::MemoryBudget for LzfseCodec {
+    fn estimated_compress_memory(&self, input_len: usize, _level: CompressionLevel) -> usize {
+        let workspace =
+            ENCODE_WORKSPACE_BYTES.min(input_len.saturating_div(4).saturating_add(64 * 1024));
+        input_len
+            .saturating_add(input_len / 2)
+            .saturating_add(workspace)
+            .saturating_add(4096)
+    }
+
+    fn estimated_decompress_memory(&self, original_len: usize) -> usize {
+        original_len
+            .saturating_add(DECODE_WORKSPACE_BYTES)
+            .saturating_add(4096)
+    }
 }
 
 #[cfg(test)]
