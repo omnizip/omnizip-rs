@@ -48,28 +48,33 @@ remaining budget) and xz decompression (`xz_decompress_with_limit`,
 which rejects over-budget LZMA2 chunks from their declared sizes before
 decoding them).
 
-## dirfd-relative no-follow writes (deferred)
+## dirfd-relative no-follow writes: accepted-risk decision
 
-`extract_to` currently rejects symlink ancestors with a pre-write
+`extract_to` rejects symlink ancestors with a pre-write
 `symlink_metadata` walk of every path component (`ensure_no_symlink_ancestor`,
 including the final component) before calling `std::fs::create_dir_all` /
 `std::fs::write`. This leaves a TOCTOU window between the check and the
 write.
 
-Dirfd-relative no-follow writes (`openat`/`openat2` with `O_NOFOLLOW` /
-`RESOLVE_BENEATH`) are **not** implemented here:
+The project accepts this residual risk rather than adding dirfd-relative
+no-follow writes (`openat`/`openat2` with `O_NOFOLLOW`/`RESOLVE_BENEATH`)
+for now. The decision is recorded permanently here:
 
 - The workspace is `#![forbid(unsafe_code)]`, and `std` exposes no
   `*at`/dirfd APIs; `std::os::unix::fs::OpenOptionsExt` can set
-  `O_NOFOLLOW` only through a numeric flag via `libc` constants, and
-  `rustix`/`cap-std` would add a new runtime dependency.
+  `O_NOFOLLOW` only through a numeric flag via libc constants, and
+  `rustix`/`cap-std` would add a new runtime dependency to the library.
 - Closing the race completely needs a capability-style descriptor walk
   (open root once, open each component with `O_NOFOLLOW | O_DIRECTORY`,
-  create final file with `O_CREAT | O_EXCL | O_NOFOLLOW` relative to the
-  parent descriptor). That is a dependency/requirements decision for the
-  crate owner; until then the lexical checks remain the safe-Rust
-  boundary and callers extracting untrusted archives should target a
-  fresh directory with no concurrent writers.
+  create the final file with `O_CREAT | O_EXCL | O_NOFOLLOW` relative to
+  the parent descriptor), which is a dependency/requirements decision.
+- The accepted boundary: callers extracting untrusted archives should
+  extract into a fresh directory that has no concurrent writers. All
+  lexical, path-collision, symlink-target, size, ratio, entry-count and
+  shared-budget checks remain enforced in safe Rust. Revisit this
+  decision only if an owner-approved dependency or a safe-Rust dirfd
+  abstraction becomes available; cross-platform parity (including
+  Windows) would also need a separate design.
 
 ## FFI
 
