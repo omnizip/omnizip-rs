@@ -111,13 +111,26 @@ def redirect_unified_entry(entry):
 
     Everything else in the entry (default-features, features, optional)
     stays as written, so feature resolution matches the real manifest.
+    A version requirement is replaced by the path (not kept beside it):
+    a path dependency's version field must match the workspace version,
+    and a downstream pin from an older major line must not block the
+    against-this-workspace gate after a major release.
     """
     if any(re.search(r"\bpath\s*=", line) for line in entry):
         return entry
+    if any(re.search(r'\bversion\s*=\s*"[^"]*"', line) for line in entry):
+        return [
+            re.sub(r'\bversion\s*=\s*"[^"]*"', f'path = "{path}"', line)
+            for line in entry
+        ]
     first = entry[0]
     brace = first.find("{")
     if brace != -1:
-        entry[0] = first[: brace + 1] + f' path = "{path}",' + first[brace + 1 :]
+        before, after = first[: brace + 1], first[brace + 1 :]
+        if re.fullmatch(r"\s*\}", after):
+            entry[0] = f'{before} path = "{path}" }}'
+        else:
+            entry[0] = before + f' path = "{path}",' + after
         return entry
     return [
         re.sub(r'version\s*=\s*"[^"]*"', f'path = "{path}"', line)
