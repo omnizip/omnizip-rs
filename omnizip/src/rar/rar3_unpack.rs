@@ -69,11 +69,16 @@ impl InBuf30 {
     }
 
     /// 16 bits from the current position (MSB first).
+    ///
+    /// Missing bytes past the end of the sliding buffer read as zero,
+    /// matching [`get_char`](Self::get_char)'s end-of-input byte, so a
+    /// malformed stream cannot index out of bounds.
     pub fn getbits(&self) -> u32 {
         let a = self.in_addr;
-        let mut field = u32::from(self.buf[a]) << 16;
-        field |= u32::from(self.buf[a + 1]) << 8;
-        field |= u32::from(self.buf[a + 2]);
+        let b0 = self.buf.get(a).copied().unwrap_or(0);
+        let b1 = self.buf.get(a.wrapping_add(1)).copied().unwrap_or(0);
+        let b2 = self.buf.get(a.wrapping_add(2)).copied().unwrap_or(0);
+        let field = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
         (field >> (8 - self.in_bit)) & 0xFFFF
     }
 
@@ -109,7 +114,7 @@ impl InBuf30 {
             data_size = self.read_top;
         }
         let space = MAX_SIZE - data_size;
-        let mut count = space.min(self.src.len() - self.src_pos);
+        let mut count = space.min(self.src.len().saturating_sub(self.src_pos));
         if self.encrypted {
             count &= !15;
         }
@@ -1161,10 +1166,17 @@ impl Unpacker30 {
         if length == 0 {
             return false;
         }
-        let mut code = vec![0u8; length as usize];
-        for b in &mut code {
-            if self.inp.in_addr as isize >= self.inp.read_top as isize - 1 {
-                self.inp.unp_read_buf();
+        let code_len = length as usize;
+        let mut code = vec![0u8; code_len];
+        for (index, b) in code.iter_mut().enumerate() {
+            // Match unrar's ReadVMCode: refill when only one byte is
+            // left; a missing buffer aborts unless this is the final
+            // byte of the VM code (where one byte is enough).
+            if self.inp.in_addr as isize >= self.inp.read_top as isize - 1
+                && !self.inp.unp_read_buf()
+                && index + 1 < code_len
+            {
+                return false;
             }
             *b = (self.inp.getbits() >> 8) as u8;
             self.inp.addbits(8);

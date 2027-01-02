@@ -372,6 +372,7 @@ fn malformed_archive_headers_never_panic() {
 const FUZZ_CRASH_RAR: &[u8] = include_bytes!("fixtures/fuzz_regressions/rar.bin");
 const FUZZ_CRASH_CAB: &[u8] = include_bytes!("fixtures/fuzz_regressions/cab.bin");
 const FUZZ_CRASH_RPM: &[u8] = include_bytes!("fixtures/fuzz_regressions/rpm.bin");
+const FUZZ_CRASH_RAR_VM_CODE: &[u8] = include_bytes!("fixtures/fuzz_regressions/rar_vm_code.bin");
 #[cfg(feature = "brotli")]
 const FUZZ_CRASH_BROTLI: &[u8] =
     include_bytes!("fixtures/fuzz_regressions/brotli_decode_no_panic.bin");
@@ -420,6 +421,16 @@ fn nightly_fuzz_crash_inputs_never_panic() {
     let _ = omnizip::rpm::parse_header(rpm, 0);
     let _ = omnizip::rpm::parse_header(rpm, 96);
     if let Ok(reader) = omnizip::rpm::reader::RpmReader::from_bytes(rpm) {
+        exercise_reader(reader);
+    }
+
+    // #1125: RAR3 VM code longer than the remaining input; the byte
+    // loop ignored a failed refill and walked past the sliding buffer.
+    let rar_vm = FUZZ_CRASH_RAR_VM_CODE;
+    if let Ok(reader) = omnizip::rar::rar5::Rar5Reader::from_bytes(rar_vm) {
+        exercise_reader(reader);
+    }
+    if let Ok(reader) = omnizip::rar::rar3::Rar4Reader::from_bytes(rar_vm) {
         exercise_reader(reader);
     }
 }
