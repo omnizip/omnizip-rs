@@ -15,7 +15,7 @@ path = "src/lib.rs"
 tempfile = "3"
 
 [dependencies]
-omnizip = { path = "../../omnizip", version = "0.21.171" }
+omnizip = { path = "../../omnizip", version = "1.0.0" }
 
 [lints]
 workspace = true

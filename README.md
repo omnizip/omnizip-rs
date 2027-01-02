@@ -19,7 +19,7 @@ inside `omnizip-ffi`).
 
 ```toml
 [dependencies]
-omnizip = "0.21"
+omnizip = "1.0"
 ```
 
 The default feature set includes every module. Tailor the build with
@@ -27,7 +27,7 @@ The default feature set includes every module. Tailor the build with
 
 ```toml
 [dependencies]
-omnizip = { version = "0.21", default-features = false, features = ["zstd", "zip"] }
+omnizip = { version = "1.0", default-features = false, features = ["zstd", "zip"] }
 ```
 
 Modules (each is a Cargo feature; cross-module needs are pulled in
@@ -348,7 +348,7 @@ opt-in Cargo feature, `tokio`, enables `omnizip::async_io`:
 
 ```toml
 [dependencies]
-omnizip = { version = "0.21", features = ["tokio"] }
+omnizip = { version = "1.0", features = ["tokio"] }
 ```
 
 - **Async streaming decoders** over any `tokio::io::AsyncRead` — gzip
@@ -405,6 +405,24 @@ The language runtimes build on the same engine: the Ruby gem rides the
 `omnizip-ffi` cdylib via prebuilt platform gems, Python wraps it through
 PyO3, and the TypeScript package compiles it to WebAssembly. Releases go
 to crates.io via OIDC trusted publishing.
+
+## Versioning
+
+Omnizip uses [Semantic Versioning](https://semver.org/) per package. The
+1.0.0 release is a lockstep release train: the Rust engine (`omnizip`,
+`omnizip-ffi`), Python, TypeScript and Ruby packages all publish `1.0.0`
+on engine `1.0.0`.
+
+After 1.0.0, engine changes bump the engine version and every runtime
+package that bundles the same engine. A runtime-only iteration bumps that
+binding's patch version independently — for example Ruby `1.0.1` still
+bundling engine `1.0.0`. The exact engine version is recorded in package
+metadata/SBOM and exposed in code (`omnizip::version()`, FFI
+`ozip_version()`, Ruby `Omnizip.engine_version`, Python
+`omnizip.__engine_version__`, TypeScript `engineVersion()`), so runtime
+iteration numbers are never encoded in the package version. Composite
+`{engine}-{runtime}` versions (hyphenated SemVer pre-releases) and
+four-part versions such as `1.0.0.1` are not valid SemVer and are not used.
 
 ## Workspace layout
 

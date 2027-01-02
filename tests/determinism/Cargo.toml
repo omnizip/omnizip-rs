@@ -16,10 +16,10 @@ name = "archive_determinism"
 path = "archive_determinism.rs"
 
 [dev-dependencies]
-omnizip-bench = { path = "../../omnizip-bench", version = "0.21.102" }
+omnizip-bench = { path = "../../omnizip-bench", version = "1.0.0" }
 
 [lints]
 workspace = true
 
 [dependencies]
-omnizip = { path = "../../omnizip", version = "0.21.171" }
+omnizip = { path = "../../omnizip", version = "1.0.0" }
