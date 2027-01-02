@@ -28,7 +28,7 @@ jobs:
           python-version: "3.11"
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "3.4"
+          ruby-version: "4.1"
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
