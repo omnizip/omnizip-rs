@@ -1411,13 +1411,13 @@
   ],
   "metadata": {
     "component": {
-      "bom-ref": "pkg:cargo/omnizip@1.0.0",
+      "bom-ref": "pkg:cargo/omnizip@1.0.1",
       "name": "omnizip",
-      "purl": "pkg:cargo/omnizip@1.0.0",
+      "purl": "pkg:cargo/omnizip@1.0.1",
       "type": "application",
-      "version": "1.0.0"
+      "version": "1.0.1"
     },
-    "timestamp": "2027-01-02T01:52:26Z",
+    "timestamp": "2027-01-02T11:35:00Z",
     "tools": [
       {
         "name": "scripts/generate_sbom.py",
@@ -1426,7 +1426,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:1004d159-b47f-5353-a418-848bc99abc45",
+  "serialNumber": "urn:uuid:0299b05f-25f6-5ab1-a1e3-d9f9efb93271",
   "specVersion": "1.5",
   "version": 1
 }
