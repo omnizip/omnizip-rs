@@ -135,11 +135,11 @@
       "version": "0.3.0"
     },
     {
-      "bom-ref": "pkg:cargo/cc@1.16.0",
+      "bom-ref": "pkg:cargo/cc@1.17.0",
       "name": "cc",
-      "purl": "pkg:cargo/cc@1.16.0",
+      "purl": "pkg:cargo/cc@1.17.0",
       "type": "library",
-      "version": "1.16.0"
+      "version": "1.17.0"
     },
     {
       "bom-ref": "pkg:cargo/cfg-if@1.0.5",
@@ -310,11 +310,11 @@
       "version": "2.5.0"
     },
     {
-      "bom-ref": "pkg:cargo/find-msvc-tools@0.1.18",
+      "bom-ref": "pkg:cargo/find-msvc-tools@0.1.19",
       "name": "find-msvc-tools",
-      "purl": "pkg:cargo/find-msvc-tools@0.1.18",
+      "purl": "pkg:cargo/find-msvc-tools@0.1.19",
       "type": "library",
-      "version": "0.1.18"
+      "version": "0.1.19"
     },
     {
       "bom-ref": "pkg:cargo/flate2@1.2.0",
@@ -359,11 +359,11 @@
       "version": "0.3.34"
     },
     {
-      "bom-ref": "pkg:cargo/fuzz-smoke@0.21.164",
+      "bom-ref": "pkg:cargo/fuzz-smoke@1.0.0",
       "name": "fuzz-smoke",
-      "purl": "pkg:cargo/fuzz-smoke@0.21.164",
+      "purl": "pkg:cargo/fuzz-smoke@1.0.0",
       "type": "library",
-      "version": "0.21.164"
+      "version": "1.0.0"
     },
     {
       "bom-ref": "pkg:cargo/getrandom@0.2.17",
@@ -590,60 +590,60 @@
       "version": "0.2.19"
     },
     {
-      "bom-ref": "pkg:cargo/omnizip-bench@0.21.164",
+      "bom-ref": "pkg:cargo/omnizip-bench@1.0.0",
       "name": "omnizip-bench",
-      "purl": "pkg:cargo/omnizip-bench@0.21.164",
+      "purl": "pkg:cargo/omnizip-bench@1.0.0",
       "type": "library",
-      "version": "0.21.164"
+      "version": "1.0.0"
     },
     {
-      "bom-ref": "pkg:cargo/omnizip-benchmarks@0.21.164",
+      "bom-ref": "pkg:cargo/omnizip-benchmarks@1.0.0",
       "name": "omnizip-benchmarks",
-      "purl": "pkg:cargo/omnizip-benchmarks@0.21.164",
+      "purl": "pkg:cargo/omnizip-benchmarks@1.0.0",
       "type": "library",
-      "version": "0.21.164"
+      "version": "1.0.0"
     },
     {
-      "bom-ref": "pkg:cargo/omnizip-conformance@0.21.164",
+      "bom-ref": "pkg:cargo/omnizip-conformance@1.0.0",
       "name": "omnizip-conformance",
-      "purl": "pkg:cargo/omnizip-conformance@0.21.164",
+      "purl": "pkg:cargo/omnizip-conformance@1.0.0",
       "type": "library",
-      "version": "0.21.164"
+      "version": "1.0.0"
     },
     {
-      "bom-ref": "pkg:cargo/omnizip-determinism@0.21.164",
+      "bom-ref": "pkg:cargo/omnizip-determinism@1.0.0",
       "name": "omnizip-determinism",
-      "purl": "pkg:cargo/omnizip-determinism@0.21.164",
+      "purl": "pkg:cargo/omnizip-determinism@1.0.0",
       "type": "library",
-      "version": "0.21.164"
+      "version": "1.0.0"
     },
     {
-      "bom-ref": "pkg:cargo/omnizip-differential@0.21.164",
+      "bom-ref": "pkg:cargo/omnizip-differential@1.0.0",
       "name": "omnizip-differential",
-      "purl": "pkg:cargo/omnizip-differential@0.21.164",
+      "purl": "pkg:cargo/omnizip-differential@1.0.0",
       "type": "library",
-      "version": "0.21.164"
+      "version": "1.0.0"
     },
     {
-      "bom-ref": "pkg:cargo/omnizip-ffi@0.21.164",
+      "bom-ref": "pkg:cargo/omnizip-ffi@1.0.0",
       "name": "omnizip-ffi",
-      "purl": "pkg:cargo/omnizip-ffi@0.21.164",
+      "purl": "pkg:cargo/omnizip-ffi@1.0.0",
       "type": "library",
-      "version": "0.21.164"
+      "version": "1.0.0"
     },
     {
-      "bom-ref": "pkg:cargo/omnizip-property@0.21.164",
+      "bom-ref": "pkg:cargo/omnizip-property@1.0.0",
       "name": "omnizip-property",
-      "purl": "pkg:cargo/omnizip-property@0.21.164",
+      "purl": "pkg:cargo/omnizip-property@1.0.0",
       "type": "library",
-      "version": "0.21.164"
+      "version": "1.0.0"
     },
     {
-      "bom-ref": "pkg:cargo/omnizip-security-tests@0.21.164",
+      "bom-ref": "pkg:cargo/omnizip-security-tests@1.0.0",
       "name": "omnizip-security-tests",
-      "purl": "pkg:cargo/omnizip-security-tests@0.21.164",
+      "purl": "pkg:cargo/omnizip-security-tests@1.0.0",
       "type": "library",
-      "version": "0.21.164"
+      "version": "1.0.0"
     },
     {
       "bom-ref": "pkg:cargo/once_cell@1.21.4",
@@ -667,11 +667,11 @@
       "version": "11.1.5"
     },
     {
-      "bom-ref": "pkg:cargo/ozip@0.21.164",
+      "bom-ref": "pkg:cargo/ozip@1.0.0",
       "name": "ozip",
-      "purl": "pkg:cargo/ozip@0.21.164",
+      "purl": "pkg:cargo/ozip@1.0.0",
       "type": "library",
-      "version": "0.21.164"
+      "version": "1.0.0"
     },
     {
       "bom-ref": "pkg:cargo/pbkdf2@0.13.0",
@@ -968,18 +968,18 @@
       "version": "3.27.0"
     },
     {
-      "bom-ref": "pkg:cargo/thiserror@2.0.30",
+      "bom-ref": "pkg:cargo/thiserror@2.0.31",
       "name": "thiserror",
-      "purl": "pkg:cargo/thiserror@2.0.30",
+      "purl": "pkg:cargo/thiserror@2.0.31",
       "type": "library",
-      "version": "2.0.30"
+      "version": "2.0.31"
     },
     {
-      "bom-ref": "pkg:cargo/thiserror-impl@2.0.30",
+      "bom-ref": "pkg:cargo/thiserror-impl@2.0.31",
       "name": "thiserror-impl",
-      "purl": "pkg:cargo/thiserror-impl@2.0.30",
+      "purl": "pkg:cargo/thiserror-impl@2.0.31",
       "type": "library",
-      "version": "2.0.30"
+      "version": "2.0.31"
     },
     {
       "bom-ref": "pkg:cargo/tinystr@0.8.5",
@@ -994,6 +994,13 @@
       "purl": "pkg:cargo/tokio@1.55.1",
       "type": "library",
       "version": "1.55.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/tokio-macros@2.7.2",
+      "name": "tokio-macros",
+      "purl": "pkg:cargo/tokio-macros@2.7.2",
+      "type": "library",
+      "version": "2.7.2"
     },
     {
       "bom-ref": "pkg:cargo/toml_datetime@1.1.3+spec-1.1.0",
@@ -1404,13 +1411,13 @@
   ],
   "metadata": {
     "component": {
-      "bom-ref": "pkg:cargo/omnizip@0.21.164",
+      "bom-ref": "pkg:cargo/omnizip@1.0.0",
       "name": "omnizip",
-      "purl": "pkg:cargo/omnizip@0.21.164",
+      "purl": "pkg:cargo/omnizip@1.0.0",
       "type": "application",
-      "version": "0.21.164"
+      "version": "1.0.0"
     },
-    "timestamp": "2027-01-01T04:07:37Z",
+    "timestamp": "2027-01-02T01:52:26Z",
     "tools": [
       {
         "name": "scripts/generate_sbom.py",
@@ -1419,7 +1426,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:a09a1c9b-96e2-5963-ba8b-0dddb2c36adc",
+  "serialNumber": "urn:uuid:1004d159-b47f-5353-a418-848bc99abc45",
   "specVersion": "1.5",
   "version": 1
 }
