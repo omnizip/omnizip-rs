@@ -14,7 +14,7 @@ name = "ozip"
 path = "src/main.rs"
 
 [dependencies]
-omnizip = { path = "../omnizip", version = "1.0.0" }
+omnizip = { path = "../omnizip", version = "1.0.1" }
 
 [lints]
 workspace = true

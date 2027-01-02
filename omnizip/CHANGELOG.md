@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Bound RAR3 VM code refill and getbits reads ([#1125](https://github.com/omnizip/omnizip-rs/pull/1125)) by @[object]
+
 ### Added
 
 - Add bounded-output decode APIs (#1116 part 1) by @[object]
